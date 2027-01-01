@@ -868,3 +868,41 @@ fn a_plugin_column_sorts_inside_the_groups(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// The narrowest a column can be.
+const NARROW: f32 = 48.;
+
+#[gpui::test]
+fn attachment_icons_are_in_one_line_whatever_their_number(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.state.update(r.cx, |st, cx| {
+        st.set_group_by(GroupBy::None, cx);
+        st.column_widths.insert("attachmentCount".into(), NARROW);
+    });
+    r.wait_for_full_load();
+    r.state.update(r.cx, |st, cx| {
+        for (row, count) in [1, 2, 88].into_iter().enumerate() {
+            st.items[row].attachment_count = count;
+        }
+        cx.notify();
+    });
+    r.settle();
+    r.redraw();
+
+    let at = |r: &mut Rig, selector: &'static str| {
+        r.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not shown"))
+    };
+    let first = at(&mut r, "table-att-icon-0");
+    let button = at(&mut r, "table-att-btn-0");
+    for name in ["table-att-btn-1", "table-att-btn-2"] {
+        assert_eq!(at(&mut r, name).size.width, button.size.width, "a click beside the icon selects the paper");
+    }
+    let icons = [("table-att-icon-0", "table-att-count-0"), ("table-att-icon-1", "table-att-count-1"), ("table-att-icon-2", "table-att-count-2")];
+    for (icon, count) in icons {
+        let (icon, count) = (at(&mut r, icon), at(&mut r, count));
+        assert_eq!(icon.left(), first.left());
+        assert!(count.left() >= icon.right());
+        // The narrowest column still has room for two digits.
+        assert!(count.right() <= icon.center().x + px(NARROW / 2.), "{count:?}");
+    }
+}

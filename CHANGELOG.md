@@ -1,8 +1,6 @@
 # Changelog
 
-Notable user-facing changes to Zinc are tracked here under `## [Unreleased]` and promoted into a versioned heading on release.
-
-Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) (originally introduced to Zinc by Andrea Alberti, @alberti42). Releases `0.1.0` through `0.1.2` shipped under the name Zotero Next; notes for `0.1.0`–`0.2.5` are preserved from their GitHub Releases (minus installation instructions).
+Notable user-facing changes to Zinc are tracked here under `## [Unreleased]
 
 ## [Unreleased]
 
