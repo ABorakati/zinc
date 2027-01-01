@@ -146,6 +146,7 @@ impl RowCacheKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ListObserveSnapshot {
     rows_key: RowCacheKey,
+    customise: (bool, bool),
     groups_len: usize,
     items_ptr: usize,
     selected_len: usize,
@@ -375,6 +376,7 @@ impl ListObserveSnapshot {
 
         Self {
             rows_key: RowCacheKey::from_state(st),
+            customise: (st.customise_open, st.customise_more),
             groups_len: st.groups.len(),
             items_ptr: st.items.as_ptr() as usize,
             selected_len: st.selected_keys.len(),
@@ -1651,6 +1653,10 @@ impl ItemsPaneView {
     fn open_selected_primary(&mut self, cx: &mut Context<Self>) {
         let mut open_url: Option<String> = None;
         self.state.update(cx, |st, cx| {
+            if st.ranked_results_shown() {
+                fulltext::open_selected_hit(st, cx);
+                return;
+            }
             let Some(ref key) = st.primary_selected.clone() else {
                 return;
             };
@@ -2000,41 +2006,6 @@ impl Render for ItemsPaneView {
     }
 }
 
-fn open_semantic_hit_pdf(
-    st: &mut AppState,
-    item_key: &str,
-    matched_att_key: Option<&str>,
-    hit_title: &str,
-    page_idx: usize,
-    query: &str,
-    cx: &mut Context<AppState>,
-) {
-    let q_opt = (!query.trim().is_empty()).then(|| query.trim().to_owned());
-    st.pending_reader_jump = Some((item_key.to_owned(), page_idx, q_opt));
-
-    if let Some(att_key) = matched_att_key.filter(|k| !k.is_empty()) {
-        st.open_attachment_tab(att_key, hit_title, item_key, cx);
-        return;
-    }
-
-    if let Some(att_key) = st.main_file_of(item_key) {
-        st.open_attachment_tab(&att_key, hit_title, item_key, cx);
-        return;
-    }
-
-    if let Some(att_key) = st.selected_detail.as_ref().and_then(|d| {
-        d.children
-            .iter()
-            .find(|c| c.item_type == "attachment")
-            .map(|c| c.key.clone())
-    }) {
-        st.open_attachment_tab(&att_key, hit_title, item_key, cx);
-        return;
-    }
-
-    st.run_menu_action(MenuAction::OpenItemPrimary(item_key.to_owned()), cx);
-}
-
 fn semantic_match_badge(
     has_lexical: bool,
     has_semantic: bool,
@@ -2323,15 +2294,13 @@ fn semantic_hit(state: &Entity<AppState>, idx: usize, theme: &ThemeTokens, cx: &
             cx.stop_propagation();
             state_pdf.update(cx, |st, cx| {
                 st.select_item(key_pdf.clone(), idx, false, false, cx);
-                open_semantic_hit_pdf(
-                    st,
-                    &key_pdf,
-                    att_key_pdf.as_deref(),
-                    &hit_title_pdf,
-                    page_idx,
-                    &query_pdf,
-                    cx,
-                );
+                fulltext::open_hit_pdf(st,
+                &key_pdf,
+                att_key_pdf.as_deref(),
+                &hit_title_pdf,
+                page_idx,
+                &query_pdf,
+                cx,);
             });
         })
         .child(icon("file-text", 13., open_pdf_fg))
@@ -2482,15 +2451,13 @@ fn semantic_hit(state: &Entity<AppState>, idx: usize, theme: &ThemeTokens, cx: &
             state_click.update(cx, |st, cx| {
                 st.select_item(key_click.clone(), idx, false, ctrl, cx);
                 if ev.click_count() >= 2 && !ctrl {
-                    open_semantic_hit_pdf(
-                        st,
-                        &key_click,
-                        att_key_click.as_deref(),
-                        &hit_title_click,
-                        page_idx,
-                        &query_click,
-                        cx,
-                    );
+                    fulltext::open_hit_pdf(st,
+                    &key_click,
+                    att_key_click.as_deref(),
+                    &hit_title_click,
+                    page_idx,
+                    &query_click,
+                    cx,);
                 }
             });
         })

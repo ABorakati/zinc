@@ -1285,7 +1285,7 @@ pub(crate) fn tag_tooltip(
     move |_window, cx| cx.new(|_| CardTooltip(text.clone())).into()
 }
 
-fn item_citekey(item: &ItemSummary) -> Option<String> {
+pub(crate) fn item_citekey(item: &ItemSummary) -> Option<String> {
     if let Some(ck) = field_str_ref(item, "citationKey") {
         return Some(ck.to_owned());
     }

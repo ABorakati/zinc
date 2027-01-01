@@ -14,6 +14,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 
 - **The keyboard works in full-text and semantic results:** the arrow keys, `Home`, `End` and `Ctrl+A` go by the results on screen. Before, they selected papers that the results did not show, and a command for several papers could change those.
+- **`Enter` on a search result:** it opens the PDF at the page of the match, like a double-click. Before, it opened the first page.
+- **Customise List View:** the panel opens and closes at once. Before, this could wait until something else changed in the list.
+- **Citation Key column in Classic:** it also shows a key that is written as `citation key:` in the **Extra** field, like List does.
 - **The list always shows your last change:** a paper that you deleted while the list was being refreshed could come back on screen, and an edit could show its old text.
 - **Results stay up to date while you search:** after you edit a note, papers that no longer match leave the results. Semantic search no longer finds papers that are in the Trash or in another library, and without a text it no longer blocks sorting and switching collections.
 - **A search in the Trash no longer erases other papers:** full-text and semantic search also found papers that were not in the Trash. Deleting one of them there erased it for good after the usual question. Now they find only what is in the Trash, and nothing else can be deleted permanently.

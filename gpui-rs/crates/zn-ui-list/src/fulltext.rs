@@ -414,7 +414,33 @@ fn fulltext_hit(state: &Entity<AppState>, idx: usize, theme: &ThemeTokens, cx: &
     div().w_full().px(px(10.)).py(px(2.)).child(card).into_any_element()
 }
 
-fn open_hit_pdf(
+/// Opens the selected result at the page of the match.
+pub(crate) fn open_selected_hit(st: &mut AppState, cx: &mut gpui::Context<AppState>) {
+    let Some(key) = st.primary_selected.clone() else {
+        return;
+    };
+    let found = if st.is_semantic_results_mode() {
+        st.hybrid_search_hits.iter().find(|hit| hit.key == key).map(|hit| {
+            (hit.title.clone(), hit.matched_attachment_key.clone(), hit.matched_page.map_or(0, |page| page.saturating_sub(1) as usize))
+        })
+    } else {
+        st.fulltext_hits.iter().find(|hit| hit.key == key).map(|hit| {
+            let page = match hit.matched_page {
+                Some(page) => page.saturating_sub(1) as usize,
+                None => extract_page_index(&parse_snippet(&hit.snippet).0),
+            };
+            (hit.title.clone(), hit.matched_attachment_key.clone(), page)
+        })
+    };
+    let Some((title, attachment, page)) = found else {
+        return;
+    };
+    let title = if title.trim().is_empty() { zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string() } else { title };
+    let query = st.filter_query.trim().to_owned();
+    open_hit_pdf(st, &key, attachment.as_deref(), &title, page, &query, cx);
+}
+
+pub(crate) fn open_hit_pdf(
     st: &mut AppState,
     item_key: &str,
     matched_att_key: Option<&str>,

@@ -407,23 +407,6 @@ fn plugin_table_col(st: &AppState, column: &PluginColumnDef) -> Option<TableCol>
     })
 }
 
-fn extract_citation_key(item: &ItemSummary) -> Option<String> {
-    if let Some(ck) = field_str(item, "citationKey") {
-        return Some(ck);
-    }
-    if let Some(extra) = field_str(item, "extra") {
-        for line in extra.lines() {
-            if let Some(rest) = line.trim_start().strip_prefix("Citation Key:") {
-                let trimmed = rest.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
-            }
-        }
-    }
-    None
-}
-
 pub(crate) fn cell_text(st: &AppState, column_id: &str, item: &ItemSummary) -> String {
     if is_plugin_column_id(column_id) {
         return st.plugin_cell_text(column_id, &item.key);
@@ -441,7 +424,7 @@ pub(crate) fn cell_text(st: &AppState, column_id: &str, item: &ItemSummary) -> S
         "year" => item.year.map(|y| y.to_string()).unwrap_or_default(),
         "publication" => item.publication.clone().unwrap_or_default(),
         "itemType" => localized_item_type_label(&item.item_type).to_string(),
-        "citationKey" => extract_citation_key(item).unwrap_or_default(),
+        "citationKey" => crate::cards::item_citekey(item).unwrap_or_default(),
         "DOI" => field_str(item, "DOI").unwrap_or_default(),
         "tags" => item
             .tags

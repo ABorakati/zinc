@@ -657,6 +657,92 @@ fn each_search_looks_only_where_one_is(cx: &mut TestAppContext) {
     }
 }
 
+/// A search keeps the papers it hides in memory. What changes meanwhile is right when they are back.
+#[gpui::test]
+fn what_changes_behind_a_search_is_shown_after_it(cx: &mut TestAppContext) {
+    use zn_ui_state::QuickSearchMode;
+    let mut r = app_rig(300, cx);
+    for mode in QuickSearchMode::ALL {
+        r.state.update(r.cx, |st, cx| {
+            st.set_qmode(*mode, cx);
+            st.set_filter_query("calibration".into(), cx);
+        });
+        calm(&mut r);
+        let results: std::collections::HashSet<String> = shown(&r).into_iter().collect();
+        let all = r.cx.read(|cx| {
+            let rows = r.state.read(cx).db().query_rows("SELECT key FROM items WHERE parent_key IS NULL AND deleted = 0 ORDER BY key", &[]).unwrap();
+            rows.iter().map(|row| row.get_str("key").unwrap().to_owned()).collect::<Vec<_>>()
+        });
+        let mut hidden = all.iter().filter(|key| !results.contains(*key)).cloned();
+        let (edited, noted, deleted) = (hidden.next().unwrap(), hidden.next().unwrap(), hidden.next().unwrap());
+        let title = format!("New title {mode:?}");
+        r.state.update(r.cx, |st, cx| st.patch_item_field(&edited, "title", serde_json::Value::String(title.clone()), cx));
+        calm(&mut r);
+        let notes = |r: &Rig| r.cx.read(|cx| r.state.read(cx).items.iter().find(|item| item.key == noted).map(|item| item.note_count));
+        r.state.update(r.cx, |st, cx| st.create_child_note(&noted, cx));
+        calm(&mut r);
+        // Another search in between.
+        r.state.update(r.cx, |st, cx| st.set_filter_query("learning".into(), cx));
+        calm(&mut r);
+        r.state.update(r.cx, |st, cx| st.set_items_deleted(std::slice::from_ref(&deleted), true, cx));
+        calm(&mut r);
+        r.state.update(r.cx, |st, cx| st.set_filter_query(String::new(), cx));
+        calm(&mut r);
+        let mut now = shown(&r);
+        now.sort();
+        assert_eq!(now, all.into_iter().filter(|key| *key != deleted).collect::<Vec<_>>(), "{mode:?}");
+        let shown_title = r.cx.read(|cx| r.state.read(cx).items.iter().find(|item| item.key == edited).unwrap().title.clone());
+        assert_eq!(shown_title, title, "{mode:?}");
+        assert!(notes(&r) >= Some(1), "{mode:?}: {:?}", notes(&r));
+    }
+}
+
+#[gpui::test]
+fn enter_opens_a_result_at_the_page_of_the_match(cx: &mut TestAppContext) {
+    use zn_ui_state::QuickSearchMode;
+    let mut r = app_rig(100, cx);
+    for mode in [QuickSearchMode::Fulltext, QuickSearchMode::Semantic] {
+        r.state.update(r.cx, |st, cx| {
+            st.set_qmode(mode, cx);
+            st.set_filter_query("calibration".into(), cx);
+        });
+        calm(&mut r);
+        let key = shown(&r)[1].clone();
+        r.state.update(r.cx, |st, cx| {
+            if mode == QuickSearchMode::Fulltext {
+                st.fulltext_hits[1].matched_page = Some(5);
+            } else {
+                st.hybrid_search_hits[1].matched_page = Some(5);
+            }
+            st.select_item(key.clone(), 1, false, false, cx);
+        });
+        let list = r.cx.read(|cx| gpui::Focusable::focus_handle(r.view.read(cx), cx));
+        r.cx.update(|window, cx| list.focus(window, cx));
+        r.cx.simulate_keystrokes("enter");
+        let jump = r.state.update(r.cx, |st, _| st.pending_reader_jump.take());
+        assert_eq!(jump, Some((key, 4, Some("calibration".into()))), "{mode:?}");
+    }
+}
+
+/// The app draws the list again only when the list says so.
+#[gpui::test]
+fn the_list_is_drawn_again_when_its_options_open(cx: &mut TestAppContext) {
+    let mut r = app_rig(20, cx);
+    calm(&mut r);
+    let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = drawn.clone();
+    let _watch = r.cx.update(|_, cx| cx.observe(&r.view, move |_, _| count.set(count.get() + 1)));
+    for change in [|st: &mut AppState| st.customise_open = true, |st: &mut AppState| st.customise_more = true, |st: &mut AppState| st.customise_open = false] {
+        drawn.set(0);
+        r.state.update(r.cx, |st, cx| {
+            change(st);
+            cx.notify();
+        });
+        r.cx.run_until_parked();
+        assert!(drawn.get() > 0);
+    }
+}
+
 /// Only what is in the Trash can be erased.
 #[gpui::test]
 fn a_paper_that_is_not_in_the_trash_is_never_erased(cx: &mut TestAppContext) {
