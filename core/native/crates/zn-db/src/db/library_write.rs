@@ -38,3 +38,30 @@ impl Drop for LibraryWrite<'_> {
         self.count.fetch_add(change.wrapping_sub(1), Ordering::AcqRel);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::db::rusqlite_backend::RusqliteBackend;
+
+    #[test]
+    fn only_a_call_that_changes_a_row_counts_as_a_change() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let count = AtomicU64::new(0);
+        let run = |sql: &str| {
+            let mut write = LibraryWrite::begin(&count);
+            assert_eq!(count.load(Ordering::Acquire) as u32, 1, "one writes now");
+            LibraryWrite::watch(Some(&mut write), &db, |db| db.query_rows(sql, &[]).unwrap());
+            drop(write);
+            count.load(Ordering::Acquire)
+        };
+        assert_eq!(run("SELECT 1"), 0);
+        assert_eq!(run("CREATE TABLE things(id INTEGER)"), 0);
+        assert_eq!(run("INSERT INTO things VALUES(1) RETURNING id"), 1 << 32);
+        assert_eq!(run("SELECT id FROM things"), 1 << 32);
+        assert_eq!(run("UPDATE things SET id = 2 RETURNING id"), 2 << 32);
+
+        assert_eq!(LibraryWrite::watch(None, &db, |_| 7), 7);
+        assert_eq!(count.load(Ordering::Acquire), 2 << 32);
+    }
+}
