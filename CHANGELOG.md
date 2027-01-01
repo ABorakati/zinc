@@ -6,14 +6,22 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.10.2] - 2027-01-01
+
 ### Added
 
 - **Copy papers to another library (#135, @alberti42):** drag them from the list onto a group or onto **My Library** in the sidebar, or right-click them and choose **Copy to…** to pick a collection. Files, links, annotations and tags are copied too. Notes and AI notes only if you tick them, because everyone in a group can read them. If the paper is there already, you choose: **Merge** adds what is missing and shows you where the two differ, **Overwrite** makes the copy like the original. If Zinc closes in the middle, copy the paper again: Zinc finds the unfinished copy, and **Merge** completes it.
+
+  ![The window in which you choose the library and the collection for the copy](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.10.2-copy-to.webp)
+
 - **Undo for more changes (#139, @alberti42):** you can now undo taking papers out of a collection, a star, and the number keys for coloured tags. The same goes for renaming a file, renaming or moving a collection, deleting a collection with its papers, renaming, merging or deleting a tag, changing its colour, and changing or deleting a saved search.
 
 ### Changed
 
 - **A small panel to customise both views (#130, suggested by @alberti42):** the **Customise** icon now opens the same kind of panel in the List and the Classic view. It lies beside the list and stays open, so you can try several options and see each change at once. Click outside or press Esc to close it.
+
+  ![The Customise panel beside the list](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.10.2-customise.webp)
+
 - **More fields in both views:** under **More fields** you can now show volume, issue, pages, series, place, ISBN, call number and more, as columns in the Classic view and in a line of their own on the cards of the List view. Fields that plugins add, such as a rating, can now be shown in the List view too. You can sort by every field that you have chosen, and volumes, issues and pages are sorted as numbers.
 
 ### Fixed
@@ -24,6 +32,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Press Delete again for the next paper (#138, @alberti42):** after you remove a paper with `Delete` or `Shift+Delete`, Zinc selects the one below it, as a mail program does. Before, nothing was selected and the next `Delete` did nothing. Holding the key removes only one.
 - **Undo no longer takes back the wrong change (#139, @alberti42):** Zinc cannot undo every change, for example a new note or an attached file. `Ctrl+Z` then took back an older change without saying so. Now it changes nothing, says which change it cannot undo, and names the change that the next `Ctrl+Z` takes back. The same when an undo fails: before, no older change could be undone any more. The message after an undo also names the paper.
 - **Stop the search index (#140, @alberti42):** the message of **Rebuild** and **Index missing files** has a **Stop** button, and so has the row in **Settings > Files**. Before, the index could only be stopped by quitting Zinc. If you close the message, it no longer comes back; the status bar shows **Indexing…** until the index is done. The files that Zinc reads by itself after an import show there too, and **Stop** ends that as well.
+
+### Contributors
+
+- **Andrea Alberti (@alberti42):** copying papers to another library (#135), undo that can be trusted (#139), the next paper after Delete (#138), a Stop button for the search index (#140), and attachment icons in one line (#137). He also suggested the panel to customise both views (#130).
+- **@tuoyuangui:** reported the highlights that covered the text, with a PDF that showed it (#134).
 
 ## [0.10.1] - 2027-01-01
 
@@ -1405,7 +1418,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.1...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/ABorakati/zinc/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ABorakati/zinc/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ABorakati/zinc/compare/v0.9.7...v0.10.0
 [0.9.7]: https://github.com/ABorakati/zinc/compare/v0.9.6...v0.9.7
