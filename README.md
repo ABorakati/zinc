@@ -54,6 +54,10 @@ Zinc opens the same kind of library as Zotero and speaks the same connector prot
 
 *Both apps opening the same 12,000 papers on one Windows 11 PC, in real time (Zotero 10.0.11, a test build of Zinc 0.9.2). This library holds papers only. The table above uses a real library, with notes and attachments too.*
 
+![Zotero 11 and Zinc adding a citation in LibreOffice side by side, in real time: Zinc shows the paper after 1.0 s, Zotero after 2.2 s](docs/screenshots/film-cite.gif)
+
+*Both apps adding a citation in LibreOffice on one Linux computer, in real time, from a made-up library of 12,000 papers (Zotero 11.0.1, Zinc 0.10.4). The search is typed at 12 letters a second in both. [All times](#citing-in-libreoffice-zinc-against-zotero-11)*
+
 Start-up is **5.4× faster** to a window (0.34 s warm median, 0.32 to 0.37 s) and **31× faster** to a usable library (0.52 s vs 16.3 s). Searches answer roughly **140 to 260× faster** on a library of the same size: 7.6 ms for a specific term, 7.8 ms for a word found only in notes, and 13.2 ms for a common word matching ~3,700 items. Citations are formatted in pure Rust by [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs) — a 200-citation APA document takes **31 ms** from scratch, against **6.0 s** with the optional `citeproc-js` in Zinc, and changing one item in it takes **4.3 ms** (**0.8 ms** in Vancouver) (see [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)). In the pure-Rust PDF reader, pages use hardware-accelerated GPU rendering (`vello`, with automatic CPU SIMD fallback at about 15 ms for a 2× HiDPI 1224×1584 page) and structured Reading View reflow takes 1.2 ms (down from 5 to 6 s with the old JS document worker).
 
 ### Light
@@ -273,6 +277,22 @@ Both apps opened a library with 12,454 items: Zotero a copy of a real one (82 co
 - **Saving and reference lists**: measured on 24 December 2026 with Zinc v0.9.1 against **Zotero 10.0.11**, with `scripts/bench-connector-vs-zotero.ts`. Both programs started five times with a new, empty library and got identical HTTP requests. Saving one paper sends what the browser button sends, without the web page or a PDF. It leaves out the browser's own work. With each app's own browser button and a 12,000-paper library, one PLOS Medicine article showed up in Zinc (a test build of 0.9.2) 0.5 s after the click that saves, in each of three runs, and in Zotero after 1.2, 1.5 and 3.5 s. Both saved the same details, without the PDF. The reference lists come from the same local API in both programs, and all 200 references per style came out the same. Zinc was 7.5 times faster in IEEE and 5.2 times in Nature too. Saving 25 papers in one request varied too much to give one figure (180 to 705 ms in Zotero, 26 to 348 ms in Zinc).
 - **Sizes**: the program folder (`C:\Program Files\Zotero`; Zinc v0.9.0's full installed folder, including `connector/zinc-host.exe` and the Word add-in, is **204 MB**, or **170 MB** for `zinc-gpui.exe` + `vendor/` alone; downloadable `Zinc-win-Portable.zip` is **78 MB**) and the real library database file (`zotero.sqlite` at 175 MB vs Zinc's real 12,454-item SQLite library with FTS5 tables at 399 MB). The made-up benchmark library is **306 MB**.
 - **Isolation**: Zotero ran from a new profile (`-profile`, `-no-remote`) on a copy with sync, updates and background renaming off. Zinc ran with `ZN_AUTOMATION=1`, isolated `APPDATA`/`LOCALAPPDATA`, and a throwaway copy on port 23919 with sync off. Neither real library was modified.
+
+### Citing in LibreOffice: Zinc against Zotero 11
+
+From the click on **Add/Edit Citation** in LibreOffice Writer, with **Zotero 11.0.1** and **Zinc 0.10.4**, each with the same made-up library of 12,000 papers. The middle result, with the slowest run in brackets.
+
+| Measure | Zotero 11.0.1 | Zinc 0.10.4 |
+| --- | --- | --- |
+| Short document: citation window on screen | 0.19 s (0.36) | 0.13 s (0.15) |
+| Short document: you can type | 0.21 s (0.37) | 0.16 s (0.17) |
+| Short document: you can type, first time after a start | 0.42 s (0.48) | 0.26 s (0.27) |
+| Short document: the paper you search for is shown | 2.18 s (2.33) | 1.03 s (1.05) |
+| 200 citations: you can type | 0.22 s (0.27) | 0.13 s (0.18) |
+| 200 citations: from Enter until the document is finished | 0.75 s (0.77) | 0.33 s (0.37) |
+| 200 citations: the same for the first citation after a start | 1.54 s (1.62) | 0.39 s (0.45) |
+
+*How measured:* on 2 January 2027 on one Linux computer (X11, LibreOffice 26.8.4). A program clicks, types 12 letters a second and photographs the screen about 600 times a second, in the same way for both apps. Short document: 20 later citations and 5 first ones with Zotero, 10 and 3 with Zinc. 200 citations with a bibliography in APA, 25 pages: 10 and 3 with both. "Finished" is the last message between the app and LibreOffice; both use Zotero's LibreOffice extension. Zinc searches with every letter, and Zotero waits for a pause in typing, which explains most of the difference in the search. Word on Windows was not measured again: its [times](#the-word-add-in) are for Zotero 10.
 
 ### Zinc on its own
 
