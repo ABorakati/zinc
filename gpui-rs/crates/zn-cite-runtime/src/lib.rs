@@ -25,6 +25,7 @@ mod resilience_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod shermes_worker;
 mod styles;
+mod subtitles;
 mod without_numbers;
 #[cfg(target_arch = "wasm32")]
 mod web_citeproc;
@@ -53,6 +54,7 @@ use zn_cite_format::{
 pub use cite_session::{
     BibliographyDetail, BibliographyEntry, CiteSessionErrorKind, CiteSessionKey,
     CiteSessionUpdate, CiteStyleSummary, ClusterChange, ClusterRef, session_error_kind,
+    style_bibliography_params,
 };
 pub use citeproc_install::{
     CITEPROC_JS_FILENAME, CITEPROC_JS_TARBALL_SHA256, CITEPROC_JS_TARBALL_URL,
@@ -81,7 +83,8 @@ pub use styles::{library_styles_dir, set_library_styles_dir};
 use csl_convert::normalize_item_for_bbt;
 #[cfg(not(target_arch = "wasm32"))]
 use js_host::CiteprocHost;
-use styles::StyleRegistry;
+use styles::{EngineStyle, StyleRegistry};
+use subtitles::Subtitles;
 #[cfg(not(target_arch = "wasm32"))]
 pub use styles::discover_citeproc_js;
 
@@ -392,19 +395,6 @@ pub(crate) fn csl_items_to_citeproc_rs_map(mut csl_items: Vec<Value>) -> HashMap
     items_map
 }
 
-/// Converts raw Zotero or CSL-JSON items into the id-keyed map citeproc-rs expects.
-pub(crate) fn items_to_citeproc_rs_map(
-    items: &[Value],
-    include_paper_urls: bool,
-) -> HashMap<String, Value> {
-    csl_items_to_citeproc_rs_map(
-        items
-            .iter()
-            .map(|item| zotero_item_to_csl_json_with(item, include_paper_urls))
-            .collect(),
-    )
-}
-
 /// Maps one Zinc citation cluster (with its locators, affixes, flags and note index) to the
 /// citeproc-rs document citation input, under `citation_id`.
 pub(crate) fn cluster_to_citeproc_rs_input(
@@ -631,12 +621,23 @@ impl CiteRuntime {
         style.clone_into(&mut self.quick_copy_style.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    /// Converts library items to CSL-JSON for formatting, with this runtime's URL setting.
-    pub(crate) fn library_items_to_csl(&self, items: &[Value]) -> Vec<Value> {
+    /// Converts library items to CSL-JSON for formatting, with this runtime's URL setting and the changes to titles that
+    /// the style needs ([`EngineStyle::subtitles`]).
+    pub(crate) fn library_items_to_csl(
+        &self,
+        items: &[Value],
+        subtitles: Option<Subtitles>,
+    ) -> Vec<Value> {
         let include = self.include_paper_urls();
         items
             .iter()
-            .map(|item| zotero_item_to_csl_json_with(item, include))
+            .map(|item| {
+                let mut csl = zotero_item_to_csl_json_with(item, include);
+                if let (Some(subtitles), Some(csl)) = (subtitles, csl.as_object_mut()) {
+                    subtitles.apply(csl);
+                }
+                csl
+            })
             .collect()
     }
 
@@ -817,9 +818,9 @@ impl CiteRuntime {
     #[cfg(not(target_arch = "wasm32"))]
     fn prewarm_blocking(&self, style_id: &str, locale: Option<&str>) -> Result<()> {
         // Same style + locale choice as the document session, so the warm engine is the one used.
-        let (style_xml, lang) = self.styles.resolve_style_and_locale(style_id, locale)?;
-        let locale_xml = self.styles.locale_xml(&lang);
-        self.with_citeproc(|worker| worker.prewarm(&style_xml, &locale_xml))
+        let style = self.styles.engine_style(style_id, locale)?;
+        let locale_xml = self.styles.locale_xml(&style.locale);
+        self.with_citeproc(|worker| worker.prewarm(&style.xml, &locale_xml))
             .ok_or_else(|| anyhow!("citeproc-js worker unavailable"))?
     }
 
@@ -891,8 +892,8 @@ impl CiteRuntime {
         &self,
         style_id: &str,
         download_if_missing: bool,
-    ) -> Result<(String, String)> {
-        match self.styles.resolve_style(style_id) {
+    ) -> Result<EngineStyle> {
+        match self.styles.engine_style(style_id, None) {
             Ok(resolved) => Ok(resolved),
             Err(first_err) => {
                 let trimmed = style_id.trim();
@@ -901,7 +902,7 @@ impl CiteRuntime {
                 }
                 download_and_install_repo_style(trimmed)
                     .map_err(|e| anyhow::Error::new(StyleDownloadError(e)))?;
-                self.styles.resolve_style(style_id)
+                self.styles.engine_style(style_id, None)
             }
         }
     }
@@ -930,13 +931,12 @@ impl CiteRuntime {
             "rtf" => "rtf",
             other => return Err(anyhow!("unsupported output format '{other}'")),
         };
-        let (style_xml, default_locale) =
-            self.resolve_style_or_download(style_id, download_if_missing)?;
-        let csl_items: Vec<Value> = self.library_items_to_csl(items);
+        let style = self.resolve_style_or_download(style_id, download_if_missing)?;
+        let csl_items = self.library_items_to_csl(items, style.subtitles);
         if csl_items.is_empty() {
             return Ok(String::new());
         }
-        match self.run_zinc_format(&style_xml, &default_locale, csl_items, mode_norm, fmt_norm)? {
+        match self.run_zinc_format(&style.xml, &style.locale, csl_items, mode_norm, fmt_norm)? {
             // A reference list in text or RTF keeps each entry's trailing space, the way
             // citeproc-js writes it; only whitespace around the whole list is dropped.
             Some(out) if mode_norm == "bibliography" && fmt_norm != "html" => {
@@ -1016,11 +1016,12 @@ impl CiteRuntime {
         numbers: bool,
     ) -> Result<FormattedCitation> {
         let started = ElapsedTimer::start();
-        let (mut style_xml, default_locale) = self.styles.resolve_style(style_id)?;
+        let EngineStyle { xml: mut style_xml, locale: default_locale, subtitles } =
+            self.styles.engine_style(style_id, None)?;
         if !numbers && let Some(changed) = without_numbers::without_numbers(&style_xml) {
             style_xml = changed;
         }
-        let csl_items: Vec<Value> = self.library_items_to_csl(items);
+        let csl_items = self.library_items_to_csl(items, subtitles);
 
         if csl_items.is_empty() {
             let effective_engine = match engine {
@@ -1111,8 +1112,9 @@ impl CiteRuntime {
         clusters: &[Vec<String>],
         format: CiteOutputFormat,
     ) -> Result<(Vec<String>, String)> {
-        let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
-        let csl_items: Vec<Value> = self.library_items_to_csl(items);
+        let EngineStyle { xml: style_xml, locale: default_locale, subtitles } =
+            self.styles.engine_style(style_id, None)?;
+        let csl_items = self.library_items_to_csl(items, subtitles);
 
         if clusters.is_empty() {
             return Ok((Vec::new(), String::new()));

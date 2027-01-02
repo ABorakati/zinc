@@ -1898,9 +1898,65 @@ pub struct FormattedBibEntry {
 #[derive(Debug, Clone)]
 pub struct FormattedBibliography {
     pub all: Vec<FormattedBibEntry>,
+    pub layout: BibliographyLayout,
+}
+
+/// How a citation style sets the paragraphs of its reference list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BibliographyLayout {
     pub hanging: bool,
-    pub second_field_align: bool,
+    /// Where the lines after the number of an entry begin.
+    pub second_field_align: Option<SecondFieldAlign>,
+    /// In lines.
+    pub line_spacing: f64,
+    /// In lines.
     pub entry_spacing: f64,
+    /// The characters of the longest number.
+    pub max_offset: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondFieldAlign {
+    /// Under the text of the entry.
+    Flush,
+    /// At the margin, with the number in front of it.
+    Margin,
+}
+
+impl Default for BibliographyLayout {
+    fn default() -> Self {
+        Self {
+            hanging: false,
+            second_field_align: None,
+            line_spacing: 1.0,
+            entry_spacing: 1.0,
+            max_offset: 0,
+        }
+    }
+}
+
+impl BibliographyLayout {
+    /// The arguments of `Document.setBibliographyStyle` after the document, in twips: indent of the first line, indent,
+    /// line spacing, space after an entry, tab stops and their number. The same values as Zotero's.
+    fn style_arguments(&self) -> [Value; 6] {
+        const LINE: f64 = 240.0;
+        const HALF_INCH: i64 = 720;
+        let number_width = 24 + 120 * self.max_offset;
+        let (first_line, indent, tab) = match (self.hanging, self.second_field_align) {
+            (true, _) => (-HALF_INCH, HALF_INCH, None),
+            (false, Some(SecondFieldAlign::Flush)) => (-number_width, number_width, Some(number_width)),
+            (false, Some(SecondFieldAlign::Margin)) => (-number_width, 0, Some(0)),
+            (false, None) => (0, 0, None),
+        };
+        [
+            Value::from(first_line),
+            Value::from(indent),
+            Value::from((LINE * self.line_spacing) as i64),
+            Value::from((LINE * self.entry_spacing) as i64),
+            Value::from(tab.into_iter().collect::<Vec<i64>>()),
+            Value::from(i64::from(tab.is_some())),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4793,25 +4849,13 @@ impl IntegrationState {
                     st.stage = UpdateStage::BiblsSetText;
                     if !bib_style_set {
                         st.bib_style_changed = true;
-                        let indent = if bib.hanging || bib.second_field_align {
-                            720i64
-                        } else {
-                            0i64
-                        };
-                        let entry_spacing = (240.0 * bib.entry_spacing) as i64;
+                        let mut arguments = vec![Value::String(doc_id)];
+                        arguments.extend(bib.layout.style_arguments());
                         tx.prefs.bibliography_style_has_been_set = true;
                         tx.last_command_sent_ms = now_ms;
                         return StepOutput::ClientCommand(ClientCommand {
                             command: "Document.setBibliographyStyle".to_owned(),
-                            arguments: vec![
-                                Value::String(doc_id),
-                                Value::from(-indent),
-                                Value::from(indent),
-                                Value::from(240),
-                                Value::from(entry_spacing),
-                                Value::Array(Vec::new()),
-                                Value::from(0),
-                            ],
+                            arguments,
                         });
                     }
                 }
@@ -5908,9 +5952,7 @@ mod tests {
                 citations: map,
                 bibliography: Some(FormattedBibliography {
                     all: bib_entries,
-                    hanging: false,
-                    second_field_align: false,
-                    entry_spacing: 1.0,
+                    layout: BibliographyLayout::default(),
                 }),
             })
         }
@@ -6680,9 +6722,10 @@ mod tests {
                 citations: map,
                 bibliography: Some(FormattedBibliography {
                     all: entries,
-                    hanging: false,
-                    second_field_align: true,
-                    entry_spacing: 1.0,
+                    layout: BibliographyLayout {
+                        second_field_align: Some(SecondFieldAlign::Flush),
+                        ..Default::default()
+                    },
                 }),
             })
         }

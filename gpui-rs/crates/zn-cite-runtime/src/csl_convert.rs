@@ -364,7 +364,7 @@ fn has_four_digit_year(s: &str) -> bool {
 
 /// Unicode whitespace set matching ECMAScript `\s` / `String.prototype.trim`.
 #[inline]
-fn is_unicode_ws(c: char) -> bool {
+pub(crate) fn is_unicode_ws(c: char) -> bool {
     if c.is_ascii() {
         matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0b}' | '\u{0c}')
     } else {
@@ -385,7 +385,7 @@ fn is_unicode_ws(c: char) -> bool {
 
 /// Line-break characters (`\n`, `\r`, U+2028, U+2029).
 #[inline]
-fn is_line_break(c: char) -> bool {
+pub(crate) fn is_line_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
@@ -399,7 +399,7 @@ fn contains_line_break(s: &str) -> bool {
 }
 
 #[inline]
-fn trim_unicode_ws(s: &str) -> &str {
+pub(crate) fn trim_unicode_ws(s: &str) -> &str {
     s.trim_matches(is_unicode_ws)
 }
 

@@ -39,13 +39,15 @@ use zn_base::traits::SqlBackend;
 use zn_base::types::{ApiRequest, ApiResponse};
 use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
 use zn_cite_runtime::{
-    BibliographyDetail, CiteRuntime, CiteSessionKey, CiteSessionUpdate, ClusterRef,
+    style_bibliography_params, BibliographyDetail, CiteRuntime, CiteSessionKey, CiteSessionUpdate,
+    ClusterRef,
 };
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_zport::integration::{
     handle_integration_request, html_to_runs, parse_prefs_xml, prepare_document_input,
-    style_url_to_id, ClientCommand, DocCitationInput, FormatDocumentOutput, FormattedBibEntry,
-    FormattedBibliography, IntegrationFormatter, IntegrationState, Run, StyleInfo, WireField,
+    style_url_to_id, BibliographyLayout, ClientCommand, DocCitationInput, FormatDocumentOutput,
+    FormattedBibEntry, FormattedBibliography, IntegrationFormatter, IntegrationState, Run,
+    SecondFieldAlign, StyleInfo, WireField,
 };
 
 use super::RouteCtx;
@@ -1339,7 +1341,7 @@ impl IntegrationFormatter for AppFormatter<'_> {
         custom: &BTreeMap<String, Vec<Run>>,
     ) -> CoreResult<FormatDocumentOutput> {
         let id = engine_style_id(style_id);
-        let summary = self.rt.style_summary(id, None).map_err(|_| {
+        let (summary, style_xml) = self.rt.style_summary_and_xml(id, None).map_err(|_| {
             CoreError::InvalidInput(format!("the citation style \"{id}\" is not installed"))
         })?;
         let want_bibliography = summary.has_bibliography;
@@ -1356,9 +1358,7 @@ impl IntegrationFormatter for AppFormatter<'_> {
                 citations: BTreeMap::new(),
                 bibliography: want_bibliography.then(|| FormattedBibliography {
                     all: Vec::new(),
-                    hanging: false,
-                    second_field_align: false,
-                    entry_spacing: 1.0,
+                    layout: layout_of_params(&style_bibliography_params(&style_xml)),
                 }),
             });
         }
@@ -1647,13 +1647,28 @@ fn bibliography_of_parts(
         .collect();
     FormattedBibliography {
         all,
+        layout: layout_of_params(&params),
+    }
+}
+
+/// The layout from the parameters that the formatter gives with a reference list.
+fn layout_of_params(params: &Value) -> BibliographyLayout {
+    let lines = |name: &str| match params.get(name) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(1.0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(1.0),
+        _ => 1.0,
+    };
+    let align = params.get("second-field-align");
+    BibliographyLayout {
         hanging: truthy(params.get("hangingindent")),
-        second_field_align: truthy(params.get("second-field-align")),
-        entry_spacing: match params.get("entryspacing") {
-            Some(Value::Number(n)) => n.as_f64().unwrap_or(1.0),
-            Some(Value::String(s)) => s.trim().parse().unwrap_or(1.0),
-            _ => 1.0,
+        second_field_align: if align.and_then(Value::as_str) == Some("margin") {
+            Some(SecondFieldAlign::Margin)
+        } else {
+            truthy(align).then_some(SecondFieldAlign::Flush)
         },
+        line_spacing: lines("linespacing"),
+        entry_spacing: lines("entryspacing"),
+        max_offset: params.get("maxoffset").and_then(Value::as_i64).unwrap_or(0),
     }
 }
 
@@ -2444,6 +2459,25 @@ mod tests {
     }
 
     #[test]
+    fn a_list_without_entries_has_the_layout_of_its_style() {
+        let rt = CiteRuntime::new();
+        let fmt = formatter(&rt, "");
+        let items = BTreeMap::from([csl("i1", "Surgical anatomy")]);
+        let layout = |style: &str, citations: &[DocCitationInput]| {
+            fmt.format_document("", style, "", citations, &items, &[], &[], &BTreeMap::new())
+                .expect("format")
+                .bibliography
+                .expect("a list")
+                .layout
+        };
+        for style in ["apa", "modern-language-association"] {
+            let empty = layout(style, &[]);
+            assert_eq!(empty, layout(style, &[citation("c1", &["i1"])]), "{style}");
+            assert_eq!((empty.hanging, empty.line_spacing, empty.entry_spacing), (true, 2.0, 0.0), "{style}");
+        }
+    }
+
+    #[test]
     fn format_document_numbers_citations_and_lists_entries_with_edits() {
         let rt = CiteRuntime::new();
         let fmt = formatter(&rt, "");
@@ -2588,9 +2622,7 @@ mod tests {
 
     fn bib_snapshot(b: &FormattedBibliography) -> Value {
         json!({
-            "hanging": b.hanging,
-            "secondFieldAlign": b.second_field_align,
-            "entrySpacing": b.entry_spacing,
+            "layout": format!("{:?}", b.layout),
             "entries": b.all.iter().map(|e| json!({
                 "ids": e.ids,
                 "omitted": e.omitted,

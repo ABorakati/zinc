@@ -157,7 +157,9 @@ fn every_engine_formats_a_six_type_dataset_in_bibliography_and_citation_modes() 
                 bib_html.contains("&amp;") || bib_html.contains("&#38;"),
                 "{label}: {bib_html}"
             );
-            assert!(bib_html.contains("<i>in vitro</i>"), "{label}: {bib_html}");
+            // APA begins a subtitle with a capital
+            let subtitle = if style == "apa" { "In vitro" } else { "in vitro" };
+            assert!(bib_html.contains(&format!("<i>{subtitle}</i>")), "{label}: {bib_html}");
             assert!(bib_html.contains("<i>E. coli</i>"), "{label}: {bib_html}");
 
             // key data of every item type is in the plain text reference list
@@ -183,7 +185,7 @@ fn every_engine_formats_a_six_type_dataset_in_bibliography_and_citation_modes() 
                 "Garcia",
                 "2024",
                 "Alpha & omega",
-                "in vitro",
+                subtitle,
                 "E. coli",
             ] {
                 assert!(

@@ -15,6 +15,8 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::subtitles::Subtitles;
+
 /// Zotero Style Repository index URL (~10,000 CSL styles).
 pub const ZOTERO_STYLES_INDEX_URL: &str = "https://www.zotero.org/styles-files/styles.json";
 
@@ -1122,6 +1124,44 @@ impl StyleRecord {
     }
 }
 
+/// A style as a formatter needs it.
+pub(crate) struct EngineStyle {
+    pub xml: String,
+    pub locale: String,
+    /// How to change the titles of the items for this style.
+    pub subtitles: Option<Subtitles>,
+}
+
+/// A style that can format on its own, found by its id or through a dependent style.
+struct FoundStyle {
+    xml: String,
+    /// The locale that the style, or the dependent style, declares.
+    locale: Option<String>,
+    /// The style, or the dependent style, is one of those with capitals at subtitles.
+    capital_subtitles: bool,
+}
+
+impl FoundStyle {
+    fn new(xml: String) -> Self {
+        Self {
+            locale: extract_default_locale(&xml),
+            capital_subtitles: has_capital_subtitles(&xml),
+            xml,
+        }
+    }
+
+    /// This style, used by a style that only points at it.
+    fn for_dependent(mut self, dependent_xml: &str) -> Self {
+        self.locale = extract_default_locale(dependent_xml).or(self.locale);
+        self.capital_subtitles |= has_capital_subtitles(dependent_xml);
+        self
+    }
+}
+
+fn has_capital_subtitles(style_xml: &str) -> bool {
+    extract_style_id(style_xml).is_some_and(|id| crate::subtitles::applies_to(&id))
+}
+
 #[derive(Debug, Clone)]
 struct StyleRegistryInner {
     styles: BTreeMap<String, StyleRecord>,
@@ -1701,23 +1741,20 @@ impl StyleRegistry {
     pub fn resolve_style(&self, style_id: &str) -> Result<(String, String)> {
         self.ensure_disk_styles_loaded();
         let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let (xml, declared) = guard.resolve_style_depth(style_id, 0)?;
-        Ok((xml, declared.unwrap_or_else(|| "en-US".to_owned())))
+        let found = guard.resolve_style_depth(style_id, 0)?;
+        Ok((found.xml, found.locale.unwrap_or_else(|| "en-US".to_owned())))
     }
 
-    /// Resolve a style and the locale to format it in, as Zotero does: a style that declares a
+    /// A style made ready for a formatter, in the locale to format it in, as Zotero does: a style that declares a
     /// `default-locale` (itself, or as a dependent style) always uses it (Zotero disables the
     /// document's language choice for such styles); otherwise the document's `requested` locale
     /// applies, else US English.
-    pub fn resolve_style_and_locale(
-        &self,
-        style_id: &str,
-        requested: Option<&str>,
-    ) -> Result<(String, String)> {
+    pub fn engine_style(&self, style_id: &str, requested: Option<&str>) -> Result<EngineStyle> {
         self.ensure_disk_styles_loaded();
         let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        let (xml, declared) = guard.resolve_style_depth(style_id, 0)?;
-        let lang = declared
+        let found = guard.resolve_style_depth(style_id, 0)?;
+        let locale = found
+            .locale
             .or_else(|| {
                 requested
                     .map(str::trim)
@@ -1725,7 +1762,15 @@ impl StyleRegistry {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "en-US".to_owned());
-        Ok((xml, lang))
+        let mut xml = found.xml;
+        let subtitles = found.capital_subtitles.then(|| {
+            let (subtitles, changed) = Subtitles::for_style(&xml, &locale);
+            if let Some(changed) = changed {
+                xml = changed;
+            }
+            subtitles
+        });
+        Ok(EngineStyle { xml, locale, subtitles })
     }
 
     /// The CSL locale XML for `lang`: a locale file from a style folder if one matches exactly,
@@ -1768,12 +1813,11 @@ impl StyleRegistry {
 
 impl StyleRegistryInner {
 
-    /// `(style_xml, declared default locale)`.
     fn resolve_style_depth(
         &self,
         style_id: &str,
         depth: usize,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<FoundStyle> {
         if depth > 3 {
             bail!("CSL style '{style_id}' has too many independent-parent indirections");
         }
@@ -1782,17 +1826,14 @@ impl StyleRegistryInner {
             return self.resolve_style_depth("apa", depth + 1);
         }
         if trimmed.starts_with('<') {
-            let loc = extract_default_locale(trimmed);
             if !trimmed.contains("<citation") {
                 if let Some(parent) = extract_independent_parent(trimmed) {
-                    if let Ok((parent_xml, parent_loc)) =
-                        self.resolve_style_depth(&parent, depth + 1)
-                    {
-                        return Ok((parent_xml, loc.or(parent_loc)));
+                    if let Ok(parent) = self.resolve_style_depth(&parent, depth + 1) {
+                        return Ok(parent.for_dependent(trimmed));
                     }
                 }
             }
-            return Ok((trimmed.to_owned(), loc));
+            return Ok(FoundStyle::new(trimmed.to_owned()));
         }
 
         let normalized = trimmed
@@ -1803,7 +1844,6 @@ impl StyleRegistryInner {
         // Check user styles directory dynamically first so newly installed `.csl` files work
         // immediately without restarting the runtime.
         if let Some(xml) = load_dynamic_user_style(&normalized) {
-            let loc = extract_default_locale(&xml);
             let parent = if xml.contains("<citation") {
                 None
             } else {
@@ -1811,33 +1851,29 @@ impl StyleRegistryInner {
             };
             match parent {
                 Some(parent) => {
-                    if let Ok((parent_xml, parent_loc)) =
-                        self.resolve_style_depth(&parent, depth + 1)
-                    {
-                        return Ok((parent_xml, loc.or(parent_loc)));
+                    if let Ok(parent) = self.resolve_style_depth(&parent, depth + 1) {
+                        return Ok(parent.for_dependent(&xml));
                     }
                     // A dependent style (e.g. Zotero's `plos-one.csl`) only points at its parent
                     // and cannot format anything on its own. Its parent is not installed, so fall
                     // through to the bundled style of the same name instead of returning it.
                 }
-                None => return Ok((xml, loc)),
+                None => return Ok(FoundStyle::new(xml)),
             }
         }
 
         if let Some(rec) = self.styles.get(&normalized) {
             if !rec.xml.contains("<citation") {
                 if let Some(parent) = extract_independent_parent(&rec.xml) {
-                    if let Ok((parent_xml, parent_loc)) =
-                        self.resolve_style_depth(&parent, depth + 1)
-                    {
-                        return Ok((parent_xml, extract_default_locale(&rec.xml).or(parent_loc)));
+                    if let Ok(parent) = self.resolve_style_depth(&parent, depth + 1) {
+                        return Ok(parent.for_dependent(&rec.xml));
                     }
                     bail!(
                         "CSL style '{normalized}' is based on '{parent}', which is not installed"
                     );
                 }
             }
-            return Ok((rec.xml.as_ref().to_owned(), extract_default_locale(&rec.xml)));
+            return Ok(FoundStyle::new(rec.xml.as_ref().to_owned()));
         }
 
         // Common aliases & short abbreviations
@@ -1885,11 +1921,10 @@ impl StyleRegistryInner {
         if let Some(xml) = bundled_style_xml(&normalized) {
             if !xml.contains("<citation") {
                 if let Some(parent) = extract_independent_parent(xml) {
-                    let (parent_xml, parent_loc) = self.resolve_style_depth(&parent, depth + 1)?;
-                    return Ok((parent_xml, extract_default_locale(xml).or(parent_loc)));
+                    return Ok(self.resolve_style_depth(&parent, depth + 1)?.for_dependent(xml));
                 }
             }
-            return Ok((xml.to_owned(), extract_default_locale(xml)));
+            return Ok(FoundStyle::new(xml.to_owned()));
         }
 
         bail!("unknown CSL style '{style_id}'")
@@ -2134,7 +2169,6 @@ fn extract_style_title(xml: &str) -> Option<String> {
     None
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn extract_style_id(xml: &str) -> Option<String> {
     let info_start = xml.find("<info")?;
     let info_slice = &xml[info_start..];

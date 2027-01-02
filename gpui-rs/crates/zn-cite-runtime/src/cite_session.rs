@@ -30,8 +30,8 @@ use serde_json::{Value, json};
 
 use crate::{
     CiteRuntime, citeproc_failure_falls_back, cluster_to_citeproc_rs_input,
-    format_citeproc_rs_bibliography, format_citeproc_rs_html, guard_citeproc_rs,
-    items_to_citeproc_rs_map,
+    csl_items_to_citeproc_rs_map, format_citeproc_rs_bibliography, format_citeproc_rs_html,
+    guard_citeproc_rs, styles::EngineStyle, subtitles::Subtitles,
 };
 use zn_cite_format::{CiteCluster, CiteOutputFormat, CiteRuntimeEngine};
 
@@ -178,6 +178,19 @@ fn xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
     Some(head[at..at + len].to_owned())
 }
 
+/// The layout of a style's reference list as [`BibliographyDetail::params`] gives it, for a list that has no entries yet.
+pub fn style_bibliography_params(style_xml: &str) -> Value {
+    let attr = |name: &str| xml_attr(style_xml, "bibliography", name);
+    let lines = |name: &str| attr(name).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(1.0);
+    json!({
+        "hangingindent": attr("hanging-indent").as_deref() == Some("true"),
+        "second-field-align": attr("second-field-align").map_or(Value::Bool(false), Value::String),
+        "linespacing": lines("line-spacing"),
+        "entryspacing": lines("entry-spacing"),
+        "maxoffset": 0,
+    })
+}
+
 fn xml_title(xml: &str) -> Option<String> {
     let info = xml.find("<info")?;
     let rest = &xml[info..];
@@ -307,6 +320,8 @@ impl JsSessionOut {
 /// across edits instead of rebuilding the whole document on every change.
 struct RsSession {
     session: citeproc::ZincDocSession,
+    /// How the style changes the titles of items.
+    subtitles: Option<Subtitles>,
     items: Vec<Value>,
     known_item_ids: HashSet<String>,
     clusters: Vec<CiteCluster>,
@@ -339,8 +354,9 @@ struct FullSession {
 
 #[derive(Clone)]
 enum Backend {
-    /// Lives in the JS engine (Static Hermes worker or browser page).
-    Js,
+    /// Lives in the JS engine (Static Hermes worker or browser page). Here is only how the style changes the titles of
+    /// items.
+    Js(Option<Subtitles>),
     /// Persistent citeproc-rs session; the mutex serializes edits on one document.
     Rs(Arc<Mutex<RsSession>>),
     /// Kept here. The mutex serializes operations on one document: each holds it across its
@@ -509,9 +525,9 @@ impl CiteRuntime {
         op: &str,
     ) -> Result<(CiteSessionUpdate, Backend)> {
         if engine == CiteRuntimeEngine::CiteprocJs {
-            let (style_xml, locale) =
-                self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
-            let csl: Vec<Value> = self.library_items_to_csl(items);
+            let EngineStyle { xml: style_xml, locale, subtitles } =
+                self.styles.engine_style(&key.style_id, key.locale.as_deref())?;
+            let csl = self.library_items_to_csl(items, subtitles);
             let args = json!({
                 "key": skey,
                 "styleXml": style_xml,
@@ -526,7 +542,8 @@ impl CiteRuntime {
             if let Some(res) = js_session_call(self, op, &args) {
                 match res.and_then(|raw| parse_out(&raw)) {
                     Ok(out) => {
-                        return Ok((out.into_update(CiteRuntimeEngine::CiteprocJs), Backend::Js));
+                        let update = out.into_update(CiteRuntimeEngine::CiteprocJs);
+                        return Ok((update, Backend::Js(subtitles)));
                     }
                     Err(err) => {
                         // A page script from before this operation existed answers "unknown
@@ -565,9 +582,9 @@ impl CiteRuntime {
                     return Err(anyhow!("ZN_SESSION_BAD: duplicate citation id {}", c.id));
                 }
             }
-            let (style_xml, lang) =
-                self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
-            let items_map = items_to_citeproc_rs_map(items, self.include_paper_urls());
+            let EngineStyle { xml: style_xml, locale: lang, subtitles } =
+                self.styles.engine_style(&key.style_id, key.locale.as_deref())?;
+            let items_map = csl_items_to_citeproc_rs_map(self.library_items_to_csl(items, subtitles));
             let known_item_ids: HashSet<String> = items_map.keys().cloned().collect();
             let req = self.build_citeproc_rs_doc_request(
                 &style_xml,
@@ -606,6 +623,7 @@ impl CiteRuntime {
                     };
                     let rs = RsSession {
                         session,
+                        subtitles,
                         items: items.to_vec(),
                         known_item_ids,
                         clusters: clusters.to_vec(),
@@ -683,8 +701,8 @@ impl CiteRuntime {
         let skey = key.as_string();
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
-                Backend::Js => {
-                    let csl: Vec<Value> = self.library_items_to_csl(items);
+                Backend::Js(subtitles) => {
+                    let csl = self.library_items_to_csl(items, subtitles);
                     let args = json!({
                         "key": skey,
                         "cluster": cluster,
@@ -733,7 +751,8 @@ impl CiteRuntime {
                     }
                     let citation_input = cluster_to_citeproc_rs_input(cluster, cluster.id.clone());
                     let order = cluster_order(&next_clusters);
-                    let new_items_map = items_to_citeproc_rs_map(items, self.include_paper_urls());
+                    let new_items_map =
+                        csl_items_to_citeproc_rs_map(self.library_items_to_csl(items, guard.subtitles));
                     let new_item_ids: Vec<String> = new_items_map.keys().cloned().collect();
                     let res = guard_citeproc_rs(|| {
                         guard.session.update_citation(
@@ -807,7 +826,7 @@ impl CiteRuntime {
         let skey = key.as_string();
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
-                Backend::Js => {
+                Backend::Js(_) => {
                     let args = json!({
                         "key": skey,
                         "ids": ids,
@@ -895,8 +914,8 @@ impl CiteRuntime {
         let skey = key.as_string();
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
-                Backend::Js => {
-                    let csl: Vec<Value> = self.library_items_to_csl(items);
+                Backend::Js(subtitles) => {
+                    let csl = self.library_items_to_csl(items, subtitles);
                     let args = json!({
                         "key": skey,
                         "items": csl,
@@ -910,7 +929,8 @@ impl CiteRuntime {
                         drop(guard);
                         continue;
                     }
-                    let new_items_map = items_to_citeproc_rs_map(items, self.include_paper_urls());
+                    let new_items_map =
+                        csl_items_to_citeproc_rs_map(self.library_items_to_csl(items, guard.subtitles));
                     let new_item_ids: Vec<String> = new_items_map.keys().cloned().collect();
                     let res = guard_citeproc_rs(|| {
                         guard.session.update_items(new_items_map, want_bibliography)
@@ -971,7 +991,7 @@ impl CiteRuntime {
         let skey = key.as_string();
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
-                Backend::Js => {
+                Backend::Js(_) => {
                     let args = json!({
                         "key": skey,
                         "uncited": uncited,
@@ -1039,7 +1059,7 @@ impl CiteRuntime {
         let skey = key.as_string();
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
-                Backend::Js => {
+                Backend::Js(_) => {
                     let out = self.js_op(&skey, "bibliography", &json!({ "key": skey }))?;
                     return Ok(out.bibliography.unwrap_or_default());
                 }
@@ -1062,7 +1082,7 @@ impl CiteRuntime {
         let skey = key.as_string();
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
-                Backend::Js => {
+                Backend::Js(_) => {
                     return Ok(self
                         .js_op(&skey, "bibliography", &json!({ "key": skey }))?
                         .bibliography_detail);
@@ -1086,7 +1106,7 @@ impl CiteRuntime {
         let skey = key.as_string();
         loop {
             match self.sessions.touch(&skey).ok_or_else(missing)? {
-                Backend::Js => {
+                Backend::Js(_) => {
                     #[derive(Deserialize)]
                     struct Out {
                         ids: Vec<String>,
@@ -1136,7 +1156,7 @@ impl CiteRuntime {
     pub fn session_close(&self, key: &CiteSessionKey) -> bool {
         let skey = key.as_string();
         match self.sessions.remove(&skey) {
-            Some(Backend::Js) => {
+            Some(Backend::Js(_)) => {
                 // Only a running engine holds the session (a restarted one starts empty).
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(worker) = self.live_citeproc_worker() {
@@ -1298,9 +1318,9 @@ impl CiteRuntime {
     ) -> Result<CiteSessionUpdate> {
         // Both engines get the whole clusters: locators, prefixes, suffixes, suppress-author,
         // note numbers and uncited items.
-        let (style_xml, lang) =
-            self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
-        let csl: Vec<Value> = self.library_items_to_csl(&s.items);
+        let EngineStyle { xml: style_xml, locale: lang, subtitles } =
+            self.styles.engine_style(&key.style_id, key.locale.as_deref())?;
+        let csl = self.library_items_to_csl(&s.items, subtitles);
         let (texts, bibliography, detail) = if s.engine == CiteRuntimeEngine::Hayagriva {
             let (t, b) = self.format_document_clusters_hayagriva(
                 &style_xml,

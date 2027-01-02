@@ -329,6 +329,8 @@ async function zoteroReference(
 	const sys = {
 		retrieveLocale: (lang: string) => locales.get(lang) ?? locales.get("en-US")!,
 		retrieveItem: (id: string) => cslItems.get(id),
+		// Zotero sets this for APA and a few styles like it: subtitles begin with a capital
+		uppercase_subtitles: /<id>[^<]*\/(apa|academy-of-management)(-[^<\/]*)?<\/id>|<id>[^<]*\/freshwater-science[^<\/]*<\/id>/.test(styleXml),
 	};
 	const engine = new CSL.Engine(sys, styleXml, "en-US", false);
 	engine.setOutputFormat("html");

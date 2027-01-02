@@ -135,9 +135,7 @@ impl IntegrationFormatter for PFormatter {
             citations: map,
             bibliography: Some(FormattedBibliography {
                 all,
-                hanging: false,
-                second_field_align: false,
-                entry_spacing: 1.0,
+                layout: BibliographyLayout::default(),
             }),
         })
     }

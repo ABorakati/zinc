@@ -1717,7 +1717,11 @@ mod native_impl {
         }
 
         fn vancouver_refmark_doc(has_bib: bool) -> String {
-            let mut prefs = default_prefs("vancouver", "en-US");
+            refmark_doc("vancouver", has_bib)
+        }
+
+        fn refmark_doc(style: &str, has_bib: bool) -> String {
+            let mut prefs = default_prefs(style, "en-US");
             prefs.field_type = "ReferenceMark".to_owned();
             prefs.has_bibliography = has_bib;
             prefs.bibliography_style_has_been_set = false;
@@ -2336,6 +2340,61 @@ mod native_impl {
             );
             assert!(client.doc_data.contains("bibliographyStyleHasBeenSet=\"1\""));
 
+            srv.stop();
+        }
+
+        #[test]
+        fn e2e_list_has_the_titles_and_the_spacing_of_its_style() {
+            let lib = TempLibrary::new("spacing");
+            let db = RusqliteBackend::open_library(&lib.db_path).expect("open temp library");
+            create_item(
+                &db,
+                json!({
+                    "itemType": "journalArticle",
+                    "title": "Sleep and memory: a five-year study",
+                    "creators": [{ "creatorType": "author", "firstName": "Jane", "lastName": "Smith" }],
+                    "date": "2020"
+                })
+                .as_object()
+                .unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some("SSSSSSS1".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("create item SSSSSSS1");
+            drop(db);
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                },
+                ui_with_vancouver(),
+            )
+            .expect("start wp server");
+
+            // First line, indent, line spacing, space after an entry, tab stops, number of tab stops.
+            for (style, title, format) in [
+                ("apa", "Sleep and memory: A five-year study", json!([-720, 720, 480, 0, [], 0])),
+                ("vancouver", "Sleep and memory: a five-year study", json!([-264, 264, 240, 240, [264], 1])),
+            ] {
+                let mut client = MockWordProcessorClient::new(refmark_doc(style, true));
+                client.fields.push(citation_field(101, "SSSSSSS1", "(stale)"));
+                client.fields.push(MockField {
+                    id: 102,
+                    code: r#"BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY"#.to_owned(),
+                    text: "{Bibliography}".to_owned(),
+                    note_index: 0,
+                });
+                client.run(srv.port(), r#"{"command":"refresh","templateVersion":1}"#);
+
+                assert!(client.fields[1].text.contains(title), "{style}: {}", client.fields[1].text);
+                assert_eq!(client.bib_styles.len(), 1, "{style}");
+                assert_eq!(json!(client.bib_styles[0][1..]), format, "{style}");
+            }
             srv.stop();
         }
 
