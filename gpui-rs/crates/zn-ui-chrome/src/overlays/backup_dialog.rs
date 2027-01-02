@@ -1,10 +1,10 @@
 //! The question before Zinc changes how it backs up the library before a sync. It can be cancelled
-//! at once, and accepted after a few seconds and a tick.
+//! at once, and accepted after a few seconds.
 
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{Context, IntoElement, ParentElement, SharedString, Styled, Task, div, px};
+use gpui::{Context, HighlightStyle, IntoElement, ParentElement, SharedString, Styled, StyledText, Task, div, px};
 use zn_i18n::MsgId;
 use zn_ui_state::BackupQuestion;
 use zn_ui_theme::{ButtonVariant, LogicalStyled, ThemeTokens, button, list_checkbox, tr, tr_args};
@@ -12,6 +12,8 @@ use zn_ui_theme::{ButtonVariant, LogicalStyled, ThemeTokens, button, list_checkb
 use super::{OverlayHostView, dialog_description, dialog_title};
 
 const SECONDS: u32 = 5;
+/// Shown in the font for code.
+const COMMAND: &str = "zinc backup-library";
 
 /// What the person has done in the dialog so far.
 pub(super) struct BackupAnswers {
@@ -49,6 +51,7 @@ impl BackupAnswers {
 pub(super) fn title(question: &BackupQuestion) -> SharedString {
     tr(match question {
         BackupQuestion::TurnOff { .. } => MsgId::SettingsBackupOffTitle,
+        BackupQuestion::ExcludeCacheData => MsgId::SettingsBackupExcludeTitle,
     })
 }
 
@@ -61,15 +64,22 @@ impl OverlayHostView {
     ) -> impl IntoElement {
         let (body, confirm) = match &question {
             BackupQuestion::TurnOff { .. } => (MsgId::SettingsBackupOffPrompt, MsgId::SettingsBackupTurnOff),
+            BackupQuestion::ExcludeCacheData => {
+                (MsgId::SettingsBackupExcludePrompt, MsgId::SettingsBackupExcludeConfirm)
+            }
         };
-        let own_backups = self.render_box(
-            "backup-change-own",
-            tr(MsgId::SettingsBackupOwn),
-            self.backup_answers.own_backups,
-            |answers| &mut answers.own_backups,
-            theme,
-            cx,
-        );
+        let recommended = (question == BackupQuestion::ExcludeCacheData)
+            .then(|| dialog_description(tr(MsgId::SettingsBackupExcludeRecommend), theme));
+        let own_backups = matches!(question, BackupQuestion::TurnOff { .. }).then(|| {
+            self.render_box(
+                "backup-change-own",
+                tr(MsgId::SettingsBackupOwn),
+                self.backup_answers.own_backups,
+                |answers| &mut answers.own_backups,
+                theme,
+                cx,
+            )
+        });
         let delete = match &question {
             BackupQuestion::TurnOff { size: Some(size) } => Some(self.render_box(
                 "backup-change-delete",
@@ -87,7 +97,7 @@ impl OverlayHostView {
         let label = if wait > 0 { format!("{label} ({wait})").into() } else { label };
         let confirm = button("backup-change-confirm", label, None, ButtonVariant::Primary, 30., theme)
             .debug_selector(|| "backup-change-confirm".into());
-        let confirm = if wait > 0 || !self.backup_answers.own_backups {
+        let confirm = if wait > 0 || (own_backups.is_some() && !self.backup_answers.own_backups) {
             confirm.opacity(0.5).cursor_default()
         } else {
             confirm.on_click(cx.listener(move |this, _, _, cx| this.accept_backup_change(&question, cx)))
@@ -99,7 +109,8 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title(title, theme))
             .child(dialog_description(tr(body), theme))
-            .child(own_backups)
+            .children(recommended)
+            .children(own_backups)
             .children(delete)
             .child(
                 div()
@@ -136,6 +147,10 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let line = px(21. * theme.scale);
+        let command = label.find(COMMAND).map(|at| at..at + COMMAND.len());
+        let text = StyledText::new(label.clone())
+            .with_highlights(command.clone().map(|range| (range, HighlightStyle::default())))
+            .with_font_family_overrides(command.map(|range| (range, theme.font_mono.clone())));
         let change = move |this: &mut Self, cx: &mut Context<Self>| {
             let answer = answer(&mut this.backup_answers);
             *answer = !*answer;
@@ -164,7 +179,7 @@ impl OverlayHostView {
                     .line_height(line)
                     .text_color(theme.popover_foreground)
                     .cursor_pointer()
-                    .child(label)
+                    .child(text)
                     .on_click(cx.listener(move |this, _, _, cx| change(this, cx))),
             )
     }
@@ -177,6 +192,7 @@ impl OverlayHostView {
             #[cfg(not(target_arch = "wasm32"))]
             match question {
                 BackupQuestion::TurnOff { .. } => state.set_backup_before_sync(false, delete, cx),
+                BackupQuestion::ExcludeCacheData => state.set_backups_exclude_cache_data(true, cx),
             }
             #[cfg(target_arch = "wasm32")]
             let _ = (question, delete);

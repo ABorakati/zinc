@@ -698,6 +698,8 @@ struct DiskReads {
     library_copies: Vec<zn_ui_state::LibraryCopyRow>,
     #[cfg(not(target_arch = "wasm32"))]
     backs_up_before_sync: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    backups_exclude_cache_data: bool,
 }
 
 impl DiskReads {
@@ -713,6 +715,8 @@ impl DiskReads {
             library_copies: s.library_copies(&s.db_path),
             #[cfg(not(target_arch = "wasm32"))]
             backs_up_before_sync: s.backs_up_before_sync(),
+            #[cfg(not(target_arch = "wasm32"))]
+            backups_exclude_cache_data: s.backups_exclude_cache_data(),
         }
     }
 }

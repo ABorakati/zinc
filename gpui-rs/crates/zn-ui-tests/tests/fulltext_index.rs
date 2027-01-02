@@ -364,3 +364,37 @@ fn the_settings_show_the_state_of_the_index_and_stop_it(cx: &mut TestAppContext)
     cx.run_until_parked();
     assert!(cx.debug_bounds("stop-search-index").is_none());
 }
+
+#[gpui::test]
+fn files_are_read_again_after_a_restore_without_cache_data(cx: &mut TestAppContext) {
+    use zn_db::library_copies::{ask_restore, copy_before_sync, set_sync_copies_exclude_cache_data};
+
+    let fixture = TempLibraryFixture::empty("restore-fts").unwrap();
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let library = fixture.db_path_str().unwrap().to_owned();
+    let state = open_state(cx, &fixture);
+    drop_pdf(cx, &state, &fixture);
+    let copy = {
+        let db = fixture.open_db().unwrap();
+        assert_eq!(everything_count(&db, "wombat"), 1);
+        set_sync_copies_exclude_cache_data(&db, true).unwrap();
+        let copy = copy_before_sync(&db, &library, || {}).unwrap().unwrap();
+        db.execute("DELETE FROM items", &[]).unwrap();
+        copy
+    };
+    cx.update(|_| drop(state));
+    cx.run_until_parked();
+    ask_restore(&library, &copy).unwrap();
+
+    let restored = open_state(cx, &fixture);
+    let db = fixture.open_db().unwrap();
+    assert_eq!(everything_count(&db, "wombat"), 0);
+    restored.update(cx, |state, cx| state.read_files_after_restore(cx));
+    cx.run_until_parked();
+    assert_eq!(everything_count(&db, "wombat"), 1);
+    // Done once: a text that goes missing later is not looked for at every start.
+    db.execute("DELETE FROM fulltext", &[]).unwrap();
+    restored.update(cx, |state, cx| state.read_files_after_restore(cx));
+    cx.run_until_parked();
+    assert!(db.query_rows("SELECT 1 FROM fulltext", &[]).unwrap().is_empty());
+}

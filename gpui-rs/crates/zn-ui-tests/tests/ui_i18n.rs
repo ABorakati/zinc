@@ -2719,6 +2719,7 @@ fn qps_ploc_renders_translated_surfaces_without_english_leaks(cx: &mut TestAppCo
         ActiveDialog::ConfirmFirstSync(zn_ui_state::SyncPartner::ZoteroOrg),
         ActiveDialog::ConfirmFirstSync(zn_ui_state::SyncPartner::LocalZotero),
         ActiveDialog::ConfirmBackupChange(zn_ui_state::BackupQuestion::TurnOff { size: Some("1 MB".into()) }),
+        ActiveDialog::ConfirmBackupChange(zn_ui_state::BackupQuestion::ExcludeCacheData),
         ActiveDialog::ConfirmEmptyTrash { count: 3 },
         ActiveDialog::ConfirmDeleteCollection {
             key: "COL1".into(),

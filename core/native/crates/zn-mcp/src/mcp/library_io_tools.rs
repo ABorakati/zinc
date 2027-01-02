@@ -1,4 +1,4 @@
-//! Export and import MCP tools (`export_items`, `import_items`).
+//! Export, import and backup MCP tools (`export_items`, `import_items`, `backup_library`).
 //!
 //! Pure-Rust and `wasm32-unknown-unknown` compatible: direct filesystem reads and writes
 //! are gated behind `#[cfg(not(target_arch = "wasm32"))]`.
@@ -229,10 +229,39 @@ pub fn tool_defs() -> Vec<ToolDef> {
             output_schema: None,
             annotations: write_hints(false, false),
         },
+        ToolDef {
+            name: "backup_library".into(),
+            title: Some("Back up the library".into()),
+            description: concat!(
+                "Write the whole library, with its group libraries, into one file, also while Zinc is open. ",
+                "PDFs and other attached files are not in it. ",
+                "An earlier backup at outputPath is replaced once the new one is complete, and stays untouched if nothing changed; ",
+                "any other file is never replaced. ",
+                "Relative paths are allowed only over stdio."
+            )
+            .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "outputPath": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Backup file, ending with .sqlite, outside the folder of the library; relative only over stdio"
+                    },
+                    "excludeCacheData": {
+                        "type": "boolean",
+                        "description": "Leave out the search index and the text extracted from PDFs. Zinc rebuilds them after a restore (default false)"
+                    }
+                },
+                "required": ["outputPath"]
+            }),
+            output_schema: None,
+            annotations: write_hints(true, true),
+        },
     ]
 }
 
-/// Dispatch `export_items` or `import_items`. Returns `None` for any other tool name.
+/// Dispatch `export_items`, `import_items` or `backup_library`. Returns `None` for any other tool name.
 pub fn call(
     db: &dyn SqlBackend,
     name: &str,
@@ -242,7 +271,45 @@ pub fn call(
     match name {
         "export_items" => Some(dispatch_export_items(db, args, opts)),
         "import_items" => Some(dispatch_import_items(db, args, opts)),
+        "backup_library" => Some(dispatch_backup_library(db, args, opts)),
         _ => None,
+    }
+}
+
+// -------------------------------------------------------------- backup_library
+
+fn dispatch_backup_library(
+    db: &dyn SqlBackend,
+    obj: &Map<String, Value>,
+    opts: &McpOptions<'_>,
+) -> CoreResult<ToolResult> {
+    let raw = opt_str(obj, "outputPath")?
+        .ok_or_else(|| CoreError::InvalidInput("outputPath must be a non-empty string".into()))?;
+    let exclude_cache_data = opt_bool(obj, "excludeCacheData")?.unwrap_or(false);
+    let path = validate_and_resolve_output_path(raw, ".sqlite", opts)?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use zn_db::library_backup::{Content, write_backup};
+        let library = db
+            .query_rows("SELECT file FROM pragma_database_list WHERE name = 'main'", &[])?
+            .first()
+            .and_then(|row| row.get_str("file"))
+            .filter(|file| !file.is_empty())
+            .ok_or_else(|| CoreError::InvalidInput("this library is not saved in a file".into()))?
+            .to_owned();
+        let content = if exclude_cache_data { Content::WithoutCacheData } else { Content::Everything };
+        let written = write_backup(&library, std::path::Path::new(&path), content)?;
+        Ok(ToolResult::json_value(&json!({
+            "outputPath": path,
+            "bytes": written.bytes,
+            "changed": written.changed
+        })))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (db, exclude_cache_data, path);
+        Err(CoreError::InvalidInput("backups are unavailable in the browser edition".into()))
     }
 }
 
@@ -510,6 +577,21 @@ fn validate_and_resolve_new_export_path(
     expected_ext: &str,
     opts: &McpOptions<'_>,
 ) -> CoreResult<String> {
+    let resolved = validate_and_resolve_output_path(raw, expected_ext, opts)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::fs::symlink_metadata(&resolved).is_ok() {
+        return Err(CoreError::InvalidInput(format!(
+            "output file already exists and will not be overwritten: {resolved}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn validate_and_resolve_output_path(
+    raw: &str,
+    expected_ext: &str,
+    opts: &McpOptions<'_>,
+) -> CoreResult<String> {
     let trimmed = raw.trim();
     validate_path_common(trimmed, "outputPath")?;
     if !trimmed.to_ascii_lowercase().ends_with(expected_ext) {
@@ -592,13 +674,6 @@ fn validate_and_resolve_new_export_path(
             }
         }
 
-        if std::fs::symlink_metadata(&resolved).is_ok() {
-            return Err(CoreError::InvalidInput(format!(
-                "output file already exists and will not be overwritten: {}",
-                resolved.display()
-            )));
-        }
-
         Ok(resolved_str)
     }
 
@@ -608,7 +683,7 @@ fn validate_and_resolve_new_export_path(
         zn_base::util::safe_path::check_output_path_rules(trimmed)
             .map_err(CoreError::InvalidInput)?;
         Err(CoreError::InvalidInput(
-            "writing export files is unavailable in the browser edition".into(),
+            "writing files is unavailable in the browser edition".into(),
         ))
     }
 }
@@ -1028,12 +1103,12 @@ mod tests {
     #[test]
     fn tool_defs_and_call_dispatch() {
         let defs = tool_defs();
-        assert_eq!(defs.len(), 2);
+        assert_eq!(defs.len(), 3);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, vec!["export_items", "import_items"]);
+        assert_eq!(names, vec!["export_items", "import_items", "backup_library"]);
         for d in &defs {
             assert!(!d.annotations.read_only_hint);
-            assert!(!d.annotations.destructive_hint);
+            assert_eq!(d.annotations.destructive_hint, d.name == "backup_library");
             assert!(!d.annotations.open_world_hint);
         }
         let db = RusqliteBackend::open_library(":memory:").unwrap();
@@ -1043,6 +1118,44 @@ mod tests {
                 .is_error
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn a_library_is_backed_up_and_the_backup_replaced() {
+        let dir = temp_dir("backup");
+        std::fs::create_dir_all(dir.join("library")).unwrap();
+        let library = dir.join("library/library.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&library).unwrap();
+        let key = seed_item(&db, "Cold atoms", "Lovelace", "2026", None, None);
+        let forbidden = || vec![dir.join("library").to_string_lossy().into_owned()];
+        let opts = McpOptions { forbidden_output_dirs: Some(&forbidden), ..Default::default() };
+        let back_up = |path: &std::path::Path, exclude: bool| {
+            let args = json!({ "outputPath": path.to_string_lossy(), "excludeCacheData": exclude });
+            call(&db, "backup_library", &args, &opts).unwrap()
+        };
+        let out = dir.join("backup.sqlite");
+
+        let first = parse_ok_json(back_up(&out, false));
+        assert_eq!(first["changed"], true);
+        assert_eq!(first["bytes"], std::fs::metadata(&out).unwrap().len());
+        assert_eq!(parse_ok_json(back_up(&out, false))["changed"], false);
+        let without = parse_ok_json(back_up(&out, true));
+        assert_eq!(without["changed"], true);
+        assert!(without["bytes"].as_u64() < first["bytes"].as_u64());
+        {
+            let copy = RusqliteBackend::open_library(&out.to_string_lossy()).unwrap();
+            let rows = copy.query_rows("SELECT key FROM items", &[]).unwrap();
+            assert_eq!(rows[0].get_str("key"), Some(key.as_str()));
+        }
+
+        std::fs::write(dir.join("other.sqlite"), "mine").unwrap();
+        for refused in ["other.sqlite", "library/backup.sqlite", "library/library.sqlite", "backup.db"] {
+            assert_eq!(back_up(&dir.join(refused), true).is_error, Some(true), "{refused}");
+        }
+        assert_eq!(std::fs::read(dir.join("other.sqlite")).unwrap(), b"mine");
+        assert_eq!(back_up(std::path::Path::new("backup.sqlite"), true).is_error, Some(true), "relative over HTTP");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

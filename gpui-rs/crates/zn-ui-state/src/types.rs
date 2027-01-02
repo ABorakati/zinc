@@ -1266,6 +1266,8 @@ pub enum SyncActivityState {
 pub enum BackupQuestion {
     /// `size` is that of the daily backups that are there, which can be deleted with it.
     TurnOff { size: Option<String> },
+    /// Leave out what Zinc can make again.
+    ExcludeCacheData,
 }
 
 #[derive(Debug, Clone)]

@@ -118,6 +118,20 @@ zinc import-items --file-path results.ris --dry-run
 
 Remove `--dry-run` when you are ready to import the records.
 
+### Back up the library
+
+```powershell
+zinc backup-library D:\backups\library.sqlite --exclude-cache-data
+```
+
+This writes the whole library, with your group libraries, into one file. It works while Zinc is open or closed, so a script can run it before your third-party backup starts. Your PDFs and other attached files are not in it.
+
+- **`--exclude-cache-data`** leaves out the search index and the text extracted from your PDFs. The file is then much smaller, and Zinc rebuilds both after a restore.
+- **The file** must end with `.sqlite` and be outside the folder of your library. An earlier backup with that name is replaced only when the new one is complete. Any other file is never replaced.
+- **If nothing changed** since that backup, the file is not touched, and the answer says `"changed": false`.
+
+To go back to such a backup, close Zinc and every program that uses the library. In the folder of your library, move `library.sqlite`, and `library.sqlite-wal` and `library.sqlite-shm` if they are there, to another folder. Copy the backup to that place, name it `library.sqlite`, and start Zinc. Syncing is then turned off, because a sync would bring back what you went back from. Turn it on again when you are ready.
+
 ### Save a PDF page as a picture
 
 ```powershell

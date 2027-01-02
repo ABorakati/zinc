@@ -278,6 +278,16 @@ mod native {
             }).detach();
         }
 
+        /// After a restore from a backup without cache data, reads the text of the files again. When
+        /// Zinc is closed meanwhile, the next start goes on.
+        pub fn read_files_after_restore(&mut self, cx: &mut Context<Self>) {
+            match zn_db::library_backup::has_files_to_read(&*self.db) {
+                Ok(true) => self.start_index_maintenance(false, cx),
+                Ok(false) => {}
+                Err(e) => eprintln!("Could not find out whether files have to be read again: {e}"),
+            }
+        }
+
         /// Read the files that came with an import or from another program. It has no message, but the status bar and
         /// Settings > Files show it, and it can be stopped there.
         pub(in crate::backend) fn queue_missing_file_index(&mut self, cx: &mut Context<Self>) {
@@ -325,6 +335,9 @@ mod native {
                 let _db_guard = db_guard;
                 let db = RusqliteBackend::open_existing(&db_path)?;
                 let report = scan_files(&db, &db_path, rebuild, &progress)?;
+                if !report.stopped {
+                    zn_db::library_backup::files_are_read(&db)?;
+                }
                 drop(db);
                 Ok::<_, CoreError>(report)
             });

@@ -10,6 +10,7 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
 
 use crate::db::rusqlite_backend::RusqliteBackend;
+use crate::library_backup::{Content, write_backup};
 use crate::migrations::{SCHEMA_HEAD, backup_stem, disk::missing_room, read_schema_version, utc_stamp_now};
 
 /// How long a copy made before a sync is recent enough, and how many are kept. As in Zotero.
@@ -18,6 +19,9 @@ const KEEP_SYNC_COPIES: usize = 2;
 
 /// In the library's `meta` table, when the person makes their own backups of it.
 const NO_SYNC_COPIES: &str = "no_backup_before_sync";
+
+/// In the library's `meta` table, when the copies before a sync leave out what Zinc can make again.
+const SYNC_COPIES_WITHOUT_CACHE_DATA: &str = "backup_before_sync_without_cache_data";
 
 /// Beside the library: the name of the copy to go back to at the next start.
 const REQUEST: &str = ".library.restore";
@@ -59,7 +63,7 @@ fn folder(library: &str) -> &Path {
 }
 
 /// `path` with `suffix` after its whole name.
-fn beside(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
@@ -103,19 +107,36 @@ pub fn finish_copy(partial: &Path, copy: &Path) -> std::io::Result<()> {
     std::fs::rename(partial, copy)
 }
 
+fn is_set(db: &dyn SqlBackend, name: &str) -> CoreResult<bool> {
+    let rows = db.query_rows("SELECT 1 FROM meta WHERE name = ?", &[SqlValue::Text(name.to_owned())])?;
+    Ok(!rows.is_empty())
+}
+
+fn set(db: &dyn SqlBackend, name: &str, on: bool) -> CoreResult<()> {
+    let sql = if on {
+        "INSERT OR REPLACE INTO meta(name, value) VALUES(?, '1')"
+    } else {
+        "DELETE FROM meta WHERE name = ?"
+    };
+    db.execute(sql, &[SqlValue::Text(name.to_owned())]).map(|_| ())
+}
+
 /// Whether the library is copied before a sync. It is, unless the person turned this off.
 pub fn copies_before_sync(db: &dyn SqlBackend) -> CoreResult<bool> {
-    let off = db.query_rows("SELECT 1 FROM meta WHERE name = ?", &[SqlValue::Text(NO_SYNC_COPIES.to_owned())])?;
-    Ok(off.is_empty())
+    Ok(!is_set(db, NO_SYNC_COPIES)?)
 }
 
 pub fn set_copies_before_sync(db: &dyn SqlBackend, on: bool) -> CoreResult<()> {
-    let sql = if on {
-        "DELETE FROM meta WHERE name = ?"
-    } else {
-        "INSERT OR REPLACE INTO meta(name, value) VALUES(?, '1')"
-    };
-    db.execute(sql, &[SqlValue::Text(NO_SYNC_COPIES.to_owned())]).map(|_| ())
+    set(db, NO_SYNC_COPIES, !on)
+}
+
+/// Whether the copies before a sync leave out what Zinc can make again.
+pub fn sync_copies_exclude_cache_data(db: &dyn SqlBackend) -> CoreResult<bool> {
+    is_set(db, SYNC_COPIES_WITHOUT_CACHE_DATA)
+}
+
+pub fn set_sync_copies_exclude_cache_data(db: &dyn SqlBackend, on: bool) -> CoreResult<()> {
+    set(db, SYNC_COPIES_WITHOUT_CACHE_DATA, on)
 }
 
 /// Deletes the copies made before a sync. Those from an upgrade or a restore stay. One that cannot be
@@ -157,21 +178,18 @@ pub fn copy_before_sync(
             "Zinc did not sync, because it could not back up your library first: {why}. Nothing was changed."
         ))
     };
-    if let Some((need, free)) = missing_room(db, library)? {
+    let content =
+        if sync_copies_exclude_cache_data(db)? { Content::WithoutCacheData } else { Content::Everything };
+    // Without the cache data, the copy is a small part of the library.
+    if content == Content::Everything
+        && let Some((need, free)) = missing_room(db, library)?
+    {
         return Err(refused(format!("this needs {need} MB free on its disk, and {free} MB are free")));
     }
     making();
     let name = format!("{}{}{}.sqlite", backup_stem(library), CopyKind::BeforeSync.infix(), utc_stamp_now());
     let out = folder(library).join(name);
-    let partial = beside(&out, ".partial");
-    let copied = db
-        .execute("VACUUM INTO ?", &[SqlValue::Text(partial.to_string_lossy().into_owned())])
-        .map_err(|e| e.to_string())
-        .and_then(|_| finish_copy(&partial, &out).map_err(|e| e.to_string()));
-    if let Err(why) = copied {
-        let _ = std::fs::remove_file(&partial);
-        return Err(refused(why));
-    }
+    write_backup(library, &out, content).map_err(|e| refused(e.to_string()))?;
     for old in list_copies(library).into_iter().filter(made_by_sync).skip(KEEP_SYNC_COPIES) {
         let _ = std::fs::remove_file(old.path);
     }
@@ -246,6 +264,14 @@ pub fn restore_if_asked(library: &str) -> CoreResult<Option<PathBuf>> {
     Ok(Some(copy))
 }
 
+/// In a restored library. The next sync would repeat what the person goes back from, so they start it
+/// themselves.
+pub(crate) fn pause_sync(db: &dyn SqlBackend) -> CoreResult<()> {
+    db.execute("INSERT OR REPLACE INTO sync_state(name, value) VALUES('mode', 'off')", &[])?;
+    db.execute("DELETE FROM sync_state WHERE name = 'zotero_local_on'", &[])?;
+    Ok(())
+}
+
 fn restore(library: &str, copy: &Path) -> CoreResult<()> {
     let failed = |what: &str, e: &dyn std::fmt::Display| CoreError::Io(format!("{what}: {e}"));
     // An old plan would put a copy in place that is not finished yet.
@@ -254,17 +280,18 @@ fn restore(library: &str, copy: &Path) -> CoreResult<()> {
     }
     // Prepare everything beside the library, so the swap itself is only renames.
     let incoming = beside(Path::new(library), ".restoring");
-    // Whether Zinc copies the library before a sync is the choice of today, not the one in the copy. A
-    // damaged library cannot tell it.
-    let copies = RusqliteBackend::open_readonly(library).and_then(|db| copies_before_sync(&db)).ok();
+    // The choices about the copies before a sync are those of today, not the ones in the copy. A
+    // damaged library cannot tell them.
+    let choices = RusqliteBackend::open_readonly(library)
+        .and_then(|db| Ok((copies_before_sync(&db)?, sync_copies_exclude_cache_data(&db)?)))
+        .ok();
     let prepared = (|| {
         std::fs::copy(copy, &incoming).map_err(|e| failed("the copy could not be read", &e))?;
         let db = RusqliteBackend::open_file(&incoming.to_string_lossy())?;
-        // The next sync would repeat what the person goes back from, so they start it themselves.
-        db.execute("INSERT OR REPLACE INTO sync_state(name, value) VALUES('mode', 'off')", &[])?;
-        db.execute("DELETE FROM sync_state WHERE name = 'zotero_local_on'", &[])?;
-        if let Some(on) = copies {
+        pause_sync(&db)?;
+        if let Some((on, without_cache_data)) = choices {
             set_copies_before_sync(&db, on)?;
+            set_sync_copies_exclude_cache_data(&db, without_cache_data)?;
         }
         db.execute_batch("PRAGMA journal_mode = DELETE")
     })();
@@ -506,6 +533,28 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_without_cache_data_is_restored_as_a_library() {
+        let home = Home::new("without-cache");
+        let library = home.library();
+        let db = RusqliteBackend::open_library(&library).unwrap();
+        add(&db, "ITEM0001");
+        assert!(!sync_copies_exclude_cache_data(&db).unwrap());
+        set_sync_copies_exclude_cache_data(&db, true).unwrap();
+        // It needs little room, so the size of the library does not matter.
+        FREE_BYTES.set(Some(0));
+        let copy = copy_before_sync(&db, &library, || {}).unwrap().unwrap();
+        FREE_BYTES.set(None);
+        drop(db);
+
+        ask_restore(&library, &copy).unwrap();
+        assert_eq!(restore_if_asked(&library).unwrap(), Some(copy));
+        let db = RusqliteBackend::open_library(&library).unwrap();
+        assert!(crate::library_backup::has_files_to_read(&db).unwrap());
+        assert!(sync_copies_exclude_cache_data(&db).unwrap(), "the choice is part of the library");
+        assert_eq!(keys(&library), ["ITEM0001"]);
+    }
+
+    #[test]
     fn going_back_to_a_copy_keeps_both_libraries_and_pauses_sync() {
         let home = Home::new("restore");
         let library = home.library();
@@ -546,6 +595,7 @@ mod tests {
         add(&db, "ITEM0001");
         let made_while_on = copy_before_sync(&db, &library, || {}).unwrap().unwrap();
         set_copies_before_sync(&db, false).unwrap();
+        set_sync_copies_exclude_cache_data(&db, true).unwrap();
         drop(db);
         let go_back = |copy: &Path| {
             ask_restore(&library, copy).unwrap();
@@ -553,7 +603,7 @@ mod tests {
             RusqliteBackend::open_library(&library).unwrap()
         };
         let db = go_back(&made_while_on);
-        assert!(!copies_before_sync(&db).unwrap());
+        assert!(!copies_before_sync(&db).unwrap() && sync_copies_exclude_cache_data(&db).unwrap());
 
         set_copies_before_sync(&db, true).unwrap();
         drop(db);

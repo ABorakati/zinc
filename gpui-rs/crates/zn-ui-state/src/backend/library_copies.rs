@@ -7,6 +7,7 @@ use zn_base::error::CoreResult;
 use zn_base::traits::SqlValue;
 use zn_db::library_copies::{
     CopyKind, ask_restore, copies_before_sync, delete_sync_copies, list_copies, set_copies_before_sync,
+    set_sync_copies_exclude_cache_data, sync_copies_exclude_cache_data,
 };
 
 use super::AppState;
@@ -35,20 +36,34 @@ impl AppState {
         copies_before_sync(&*self.db).unwrap_or(true)
     }
 
-    /// Turns the backups before a sync on or off for the open library. `delete` removes those
-    /// that are there.
-    pub fn set_backup_before_sync(&mut self, on: bool, delete: bool, cx: &mut Context<Self>) {
-        if let Err(e) = set_copies_before_sync(&*self.db, on) {
+    /// Whether these backups leave out what Zinc can make again.
+    pub fn backups_exclude_cache_data(&self) -> bool {
+        sync_copies_exclude_cache_data(&*self.db).unwrap_or(false)
+    }
+
+    pub fn set_backups_exclude_cache_data(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.backup_setting_saved(set_sync_copies_exclude_cache_data(&*self.db, on), cx);
+    }
+
+    /// Says so when a setting of the backups could not be saved.
+    fn backup_setting_saved(&mut self, saved: CoreResult<()>, cx: &mut Context<Self>) -> bool {
+        if let Err(e) = &saved {
             self.toast(
                 zn_i18n::t(zn_i18n::MsgId::StateBackupSettingNotSaved).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
             );
-            return;
         }
         cx.notify();
-        if !delete {
+        saved.is_ok()
+    }
+
+    /// Turns the backups before a sync on or off for the open library. `delete` removes those
+    /// that are there.
+    pub fn set_backup_before_sync(&mut self, on: bool, delete: bool, cx: &mut Context<Self>) {
+        let saved = self.backup_setting_saved(set_copies_before_sync(&*self.db, on), cx);
+        if !saved || !delete {
             return;
         }
         let library = self.db_path.clone();
