@@ -373,7 +373,7 @@ pub(crate) fn row_ref(row: &ListRow) -> RowRef<'_> {
 }
 
 /// "1 item" / "214 items".
-fn items_phrase(count: i64) -> String {
+pub(crate) fn items_phrase(count: i64) -> String {
     let formatted = format_number(count);
     zn_ui_theme::tr_plural(
         zn_i18n::MsgId::ListScrollbarItemsCount,
@@ -469,6 +469,8 @@ pub(crate) fn scroll_label<'a>(
 /// Everything the scrollbar remembers between frames.
 pub(crate) struct ScrollbarState {
     pub(crate) mode: ViewMode,
+    /// Which results `model` is for, while those of a full-text or semantic search are on screen.
+    pub(crate) results: Option<((u64, u64), usize, u32)>,
     pub(crate) model: ScrollModel,
     pub(crate) card_sync: crate::cards::CardListSyncState,
     pub(crate) drag_arm: crate::drag::MultiDragArm,
@@ -486,6 +488,7 @@ impl Default for ScrollbarState {
     fn default() -> Self {
         Self {
             mode: ViewMode::Cards,
+            results: None,
             model: ScrollModel::default(),
             card_sync: crate::cards::CardListSyncState::default(),
             drag_arm: crate::drag::MultiDragArm::default(),
@@ -529,23 +532,28 @@ impl ItemsPaneView {
         bounds
     }
 
+    /// The list of cards or results that the scrollbar and the coasting move.
+    pub(crate) fn scrolled_list(&self) -> &gpui::ListState {
+        if self.scrollbar.results.is_some() { &self.results_list } else { &self.card_list_state }
+    }
+
     fn scroll_metrics(&self) -> Option<Metrics> {
         let model = &self.scrollbar.model;
         let loaded_max_of = |viewport: f64| (model.loaded_height_f64() - viewport).max(0.0);
         match self.scrollbar.mode {
             ViewMode::Cards => {
-                let viewport = self.unstretched(self.card_list_state.viewport_bounds());
+                let viewport = self.unstretched(self.scrolled_list().viewport_bounds());
                 let vh = f64::from(f32::from(viewport.size.height));
                 if vh <= 0.0 {
                     return None;
                 }
                 let loaded_max = loaded_max_of(vh);
-                let at = self.card_list_state.logical_scroll_top();
+                let at = self.scrolled_list().logical_scroll_top();
                 let mut offset = model
                     .offset_of_f64(at.item_ix, f64::from(f32::from(at.offset_in_item)));
                 // The real rows may be a little taller or shorter than the model's; at the very
                 // end the thumb must still touch the bottom of the track.
-                if self.card_list_state.is_scrolled_to_end() == Some(true) {
+                if self.scrolled_list().is_scrolled_to_end() == Some(true) {
                     offset = loaded_max;
                 }
                 Some(Metrics { viewport, offset: offset.min(loaded_max), loaded_max })
@@ -583,10 +591,10 @@ impl ItemsPaneView {
         match self.scrollbar.mode {
             ViewMode::Cards => {
                 if offset >= loaded_max - 0.5 {
-                    self.card_list_state.scroll_to_end();
+                    self.scrolled_list().scroll_to_end();
                 } else {
                     let (row, within) = self.scrollbar.model.row_at_f64(offset);
-                    self.card_list_state.scroll_to(ListOffset {
+                    self.scrolled_list().scroll_to(ListOffset {
                         item_ix: row,
                         offset_in_item: px(within as f32),
                     });
@@ -693,6 +701,9 @@ impl ItemsPaneView {
     }
 
     fn label_at(&self, row: usize, cx: &Context<Self>) -> Option<ScrollLabel> {
+        if self.scrollbar.results.is_some() {
+            return None;
+        }
         let st = self.state.read(cx);
         let key = st.sort_levels.first().map(|l| l.key.as_str());
         match self.scrollbar.mode {
@@ -788,6 +799,25 @@ impl ItemsPaneView {
 // ---------------------------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------------------------
+
+/// How tall the scrollbar takes a result to be: it is only measured once it is drawn.
+const RESULT_H: f32 = 124.0;
+
+/// The scrollbar over the results of a full-text or semantic search.
+pub(crate) fn render_results_scrollbar(
+    this: &mut ItemsPaneView,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemsPaneView>,
+) -> Option<AnyElement> {
+    let count = this.results_list.item_count();
+    let key = (this.results_of, count, theme.scale.to_bits());
+    if this.scrollbar.results != Some(key) {
+        this.scrollbar.results = Some(key);
+        this.scrollbar.model = ScrollModel::new(std::iter::repeat_n(RESULT_H * theme.scale, count), Vec::new(), 0.0);
+        this.scrollbar_model_key = None;
+    }
+    render_scrollbar(this, ViewMode::Cards, theme, cx)
+}
 
 /// The scrollbar overlay for the list that is currently shown. Place it as a child of the
 /// `relative()` box that holds the list. `None` when everything fits or the list has not been laid

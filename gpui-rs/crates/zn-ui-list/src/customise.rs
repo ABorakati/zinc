@@ -54,7 +54,7 @@ pub(crate) fn open_place(
     cx: &Context<ItemsPaneView>,
 ) -> Option<Place> {
     let list = this.sort_bar.get();
-    (this.state.read(cx).customise_open && list.size.width > px(0.)).then(|| {
+    (this.new_tab.is_none() && this.state.read(cx).customise_open && list.size.width > px(0.)).then(|| {
         let edges = (f32::from(list.left()), f32::from(list.right()));
         place(edges, f32::from(window.viewport_size().width), theme.scale, theme.dir == zn_ui_theme::Dir::Rtl)
     })

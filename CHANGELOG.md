@@ -12,11 +12,14 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **The New Tab page uses the list of the library:** its cards look and work like those of the library. You can select papers there, use the keyboard and the same menus, and open the files and notes below a paper. A click still opens a paper in the place of the page.
 - **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers. Long lists of full-text and semantic results no longer make it pause either.
 - **Full-text and semantic search look where you are:** in a collection, with a tag or in the Trash, they find only the papers there, like the other kinds of search. Before, they always searched the whole library.
 
 ### Fixed
 
+- **New Tab page:** it shows a nested Advanced Search above the list, and it follows a change of language, contrast or corner style at once. The number of items is in your language.
+- **Buttons of the cards:** after the list changed its width, as in a split view, they could keep the size for the old width until something else changed.
 - **The keyboard works in full-text and semantic results:** the arrow keys, `Home`, `End` and `Ctrl+A` go by the results on screen. Before, they selected papers that the results did not show, and a command for several papers could change those.
 - **`Enter` on a search result:** it opens the PDF at the page of the match, like a double-click. Before, it opened the first page.
 - **Customise List View:** the panel opens and closes at once. Before, this could wait until something else changed in the list.

@@ -614,8 +614,6 @@
     "new_tab.scope.pdfs_docs": "ملفات PDF والمستندات",
     "new_tab.search_placeholder": "ابحث في المكتبة أو اكتب عنواناً لملاحظة جديدة…",
     "new_tab.open_pdf_file": "فتح ملف PDF…",
-    "new_tab.group": "تجميع",
-    "new_tab.sort": "فرز",
     "new_tab.no_semantic_matches_for": "لا توجد نتائج دلالية أو بالكلمات المفتاحية لـ \"{query}\"",
     "new_tab.no_fulltext_matches_for": "لا توجد نتائج في النص الكامل لـ \"{query}\"",
     "new_tab.no_matches_for": "لا توجد نتائج لـ \"{query}\"",

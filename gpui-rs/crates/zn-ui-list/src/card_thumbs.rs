@@ -25,10 +25,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FontWeight, Hsla, ImageSource,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, RenderImage,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px, rgb,
+    StatefulInteractiveElement, Styled, StyledImage, Window, WeakEntity, div, img, px, rgb,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use gpui::{AsyncApp, Priority, WeakEntity};
+use gpui::{AsyncApp, Priority};
 #[cfg(not(target_arch = "wasm32"))]
 use image::{Frame, ImageFormat, RgbaImage};
 use quick_cache::{
@@ -822,6 +822,8 @@ struct CardThumbsInner {
     deferred_after_scroll: bool,
     /// A single scroll-settle debounce wake task is already running.
     settle_wake_scheduled: bool,
+    /// The lists that show these pictures.
+    views: Vec<WeakEntity<ItemsPaneView>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -859,6 +861,7 @@ impl CardThumbsInner {
             scroll_generation: 0,
             deferred_after_scroll: false,
             settle_wake_scheduled: false,
+            views: Vec::new(),
         }
     }
 
@@ -1339,7 +1342,9 @@ impl CardThumbsInner {
     }
 }
 
-/// Lazy cache and bounded background scheduler for card PDF thumbnails and site favicons.
+/// Lazy cache and bounded background scheduler for card PDF thumbnails and site favicons. A clone is the same cache:
+/// the library and the New Tab pages of a window share one.
+#[derive(Clone)]
 pub(crate) struct CardThumbs {
     pdf_cache: Arc<PdfThumbCache>,
     favicon_cache: Arc<FaviconCache>,
@@ -1388,6 +1393,19 @@ impl CardThumbs {
             linked_base_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             inner: Arc::new(Mutex::new(CardThumbsInner::new())),
+        }
+    }
+
+    /// Draws `view` again when a picture is ready, whichever list asked for it.
+    pub(crate) fn add_view(&self, view: WeakEntity<ItemsPaneView>) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = view;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.views.retain(|view| view.upgrade().is_some());
+            guard.views.push(view);
         }
     }
 
@@ -1809,7 +1827,7 @@ impl CardThumbs {
                 let pdf_cache = Arc::clone(&self.pdf_cache);
                 let att_path_cache = Arc::clone(&self.att_path_cache);
                 cx.spawn(
-                    async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
+                    async move |_: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
                         loop {
                             let Some((epoch, job)) = pop_next_fast_pdf_job(&inner, &pdf_cache)
                             else {
@@ -1832,13 +1850,13 @@ impl CardThumbs {
                                 probed,
                             ) {
                                 FastFinishAction::Staged => {
-                                    if !notify_view(&inner, &this, cx) {
+                                    if !notify_views(&inner, cx) {
                                         release_fast_pdf_worker(&inner);
                                         break;
                                     }
                                 }
                                 FastFinishAction::SpawnCold => {
-                                    if this.upgrade().is_none() {
+                                    if !drawn_somewhere(&inner) {
                                         release_cold_pdf_worker(&inner);
                                         release_fast_pdf_worker(&inner);
                                         break;
@@ -1846,12 +1864,11 @@ impl CardThumbs {
                                     spawn_cold_pdf_worker(
                                         Arc::clone(&inner),
                                         Arc::clone(&pdf_cache),
-                                        this.clone(),
                                         cx,
                                     );
                                 }
                                 FastFinishAction::Done => {
-                                    if this.upgrade().is_none() {
+                                    if !drawn_somewhere(&inner) {
                                         release_fast_pdf_worker(&inner);
                                         break;
                                     }
@@ -1944,7 +1961,7 @@ impl CardThumbs {
                 let inner = Arc::clone(&self.inner);
                 let favicon_cache = Arc::clone(&self.favicon_cache);
                 cx.spawn(
-                    async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
+                    async move |_: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
                         loop {
                             let Some((epoch, host_job)) =
                                 pop_next_fast_favicon_job(&inner, &favicon_cache)
@@ -1960,7 +1977,7 @@ impl CardThumbs {
                                 .await;
                             match finish_fast_favicon_job(&inner, epoch, key, probed) {
                                 FastFaviconFinishAction::Staged { upgrade_znt2 } => {
-                                    if !notify_view(&inner, &this, cx) {
+                                    if !notify_views(&inner, cx) {
                                         release_fast_favicon_worker(&inner);
                                         break;
                                     }
@@ -1976,7 +1993,7 @@ impl CardThumbs {
                                     }
                                 }
                                 FastFaviconFinishAction::SpawnCold => {
-                                    if this.upgrade().is_none() {
+                                    if !drawn_somewhere(&inner) {
                                         release_cold_favicon_worker(&inner);
                                         release_fast_favicon_worker(&inner);
                                         break;
@@ -1984,27 +2001,25 @@ impl CardThumbs {
                                     spawn_cold_favicon_worker_async(
                                         Arc::clone(&inner),
                                         Arc::clone(&favicon_cache),
-                                        this.clone(),
                                         cx,
                                     );
                                 }
                                 FastFaviconFinishAction::DeferredForScroll {
                                     schedule_settle_wake,
                                 } => {
-                                    if this.upgrade().is_none() {
+                                    if !drawn_somewhere(&inner) {
                                         release_fast_favicon_worker(&inner);
                                         break;
                                     }
                                     if schedule_settle_wake {
                                         spawn_scroll_settle_wake_async(
                                             Arc::clone(&inner),
-                                            this.clone(),
                                             cx,
                                         );
                                     }
                                 }
                                 FastFaviconFinishAction::Done => {
-                                    if this.upgrade().is_none() {
+                                    if !drawn_somewhere(&inner) {
                                         release_fast_favicon_worker(&inner);
                                         break;
                                     }
@@ -2076,14 +2091,27 @@ fn record_failed<K: Eq + std::hash::Hash>(set: &mut HashSet<K>, key: K) {
     set.insert(key);
 }
 
+/// Whether a list that shows these pictures is left.
+#[cfg(not(target_arch = "wasm32"))]
+fn drawn_somewhere(inner: &Arc<Mutex<CardThumbsInner>>) -> bool {
+    inner.lock().is_ok_and(|guard| guard.views.iter().any(|view| view.upgrade().is_some()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn redraw(inner: &Arc<Mutex<CardThumbsInner>>, cx: &mut AsyncApp) {
+    let views = inner.lock().map(|guard| guard.views.clone()).unwrap_or_default();
+    for view in views {
+        let _ = view.update(cx, |_, cx| cx.notify());
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn run_scroll_settle_wake(
     inner: Arc<Mutex<CardThumbsInner>>,
-    this: WeakEntity<ItemsPaneView>,
     cx: &mut AsyncApp,
 ) {
     loop {
-        if this.upgrade().is_none() {
+        if !drawn_somewhere(&inner) {
             if let Ok(mut guard) = inner.lock() {
                 guard.settle_wake_scheduled = false;
             }
@@ -2120,7 +2148,7 @@ async fn run_scroll_settle_wake(
                 || !guard.pending_cold_favicons.is_empty()
         };
         if should_notify {
-            let _ = this.update(cx, |_view, cx| cx.notify());
+            redraw(&inner, cx);
         }
         return;
     }
@@ -2132,8 +2160,8 @@ fn spawn_scroll_settle_wake_ctx(
     cx: &mut Context<ItemsPaneView>,
 ) {
     cx.spawn(
-        async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
-            run_scroll_settle_wake(inner, this, cx).await;
+        async move |_: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
+            run_scroll_settle_wake(inner, cx).await;
         },
     )
     .detach();
@@ -2142,11 +2170,10 @@ fn spawn_scroll_settle_wake_ctx(
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_scroll_settle_wake_async(
     inner: Arc<Mutex<CardThumbsInner>>,
-    this: WeakEntity<ItemsPaneView>,
     cx: &mut AsyncApp,
 ) {
     cx.spawn(async move |cx: &mut AsyncApp| {
-        run_scroll_settle_wake(inner, this, cx).await;
+        run_scroll_settle_wake(inner, cx).await;
     })
     .detach();
 }
@@ -2154,14 +2181,13 @@ fn spawn_scroll_settle_wake_async(
 /// Re-render the list after a thumbnail or favicon finished. While the user is actively scrolling,
 /// all `cx.notify()` wakes are suppressed and folded into the single adaptive settled-scroll wake.
 /// When idle, ALL completions route through the `NOTIFY_COALESCE` (40 ms) coalescer so bursts of
-/// completions never trigger uncoalesced repaints. Returns `false` once the list view is gone.
+/// completions never trigger uncoalesced repaints. Returns `false` once no list is left.
 #[cfg(not(target_arch = "wasm32"))]
-fn notify_view(
+fn notify_views(
     inner: &Arc<Mutex<CardThumbsInner>>,
-    this: &WeakEntity<ItemsPaneView>,
     cx: &mut AsyncApp,
 ) -> bool {
-    if this.upgrade().is_none() {
+    if !drawn_somewhere(inner) {
         return false;
     }
     let (scrolling, schedule_settle, schedule_coalesce) = {
@@ -2178,13 +2204,12 @@ fn notify_view(
     };
     if scrolling {
         if schedule_settle {
-            spawn_scroll_settle_wake_async(Arc::clone(inner), this.clone(), cx);
+            spawn_scroll_settle_wake_async(Arc::clone(inner), cx);
         }
         return true;
     }
     if schedule_coalesce {
         let inner = Arc::clone(inner);
-        let this = this.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             cx.background_executor().timer(NOTIFY_COALESCE).await;
             let (still_scrolling, schedule_settle) = {
@@ -2201,11 +2226,11 @@ fn notify_view(
             };
             if still_scrolling {
                 if schedule_settle {
-                    spawn_scroll_settle_wake_async(inner, this, cx);
+                    spawn_scroll_settle_wake_async(inner, cx);
                 }
                 return;
             }
-            let _ = this.update(cx, |_view, cx| cx.notify());
+            redraw(&inner, cx);
         })
         .detach();
     }
@@ -2347,7 +2372,6 @@ fn release_cold_pdf_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
 fn spawn_cold_pdf_worker(
     inner: Arc<Mutex<CardThumbsInner>>,
     pdf_cache: Arc<PdfThumbCache>,
-    this: WeakEntity<ItemsPaneView>,
     cx: &mut AsyncApp,
 ) {
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -2365,7 +2389,7 @@ fn spawn_cold_pdf_worker(
                 .await;
             let staged = finish_cold_pdf_job(&inner, epoch, key, rendered.clone());
             if staged {
-                if !notify_view(&inner, &this, cx) {
+                if !notify_views(&inner, cx) {
                     release_cold_pdf_worker(&inner);
                     break;
                 }
@@ -2378,7 +2402,7 @@ fn spawn_cold_pdf_worker(
                         })
                         .await;
                 }
-            } else if this.upgrade().is_none() {
+            } else if !drawn_somewhere(&inner) {
                 release_cold_pdf_worker(&inner);
                 break;
             }
@@ -2534,7 +2558,6 @@ fn release_cold_favicon_worker(inner: &Arc<Mutex<CardThumbsInner>>) {
 async fn run_cold_favicon_worker(
     inner: Arc<Mutex<CardThumbsInner>>,
     favicon_cache: Arc<FaviconCache>,
-    this: WeakEntity<ItemsPaneView>,
     cx: &mut AsyncApp,
 ) {
     loop {
@@ -2544,7 +2567,7 @@ async fn run_cold_favicon_worker(
                 schedule_settle_wake,
             } => {
                 if schedule_settle_wake {
-                    spawn_scroll_settle_wake_async(Arc::clone(&inner), this.clone(), cx);
+                    spawn_scroll_settle_wake_async(Arc::clone(&inner), cx);
                 }
                 break;
             }
@@ -2563,7 +2586,7 @@ async fn run_cold_favicon_worker(
         };
         let staged = finish_cold_favicon_job(&inner, epoch, key.clone(), img_opt.clone());
         if staged {
-            if !notify_view(&inner, &this, cx) {
+            if !notify_views(&inner, cx) {
                 release_cold_favicon_worker(&inner);
                 break;
             }
@@ -2579,7 +2602,7 @@ async fn run_cold_favicon_worker(
                     })
                     .await;
             }
-        } else if this.upgrade().is_none() {
+        } else if !drawn_somewhere(&inner) {
             release_cold_favicon_worker(&inner);
             break;
         }
@@ -2593,8 +2616,8 @@ fn spawn_cold_favicon_worker_ctx(
     cx: &mut Context<ItemsPaneView>,
 ) {
     cx.spawn(
-        async move |this: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
-            run_cold_favicon_worker(inner, favicon_cache, this, cx).await;
+        async move |_: WeakEntity<ItemsPaneView>, cx: &mut AsyncApp| {
+            run_cold_favicon_worker(inner, favicon_cache, cx).await;
         },
     )
     .detach();
@@ -2604,11 +2627,10 @@ fn spawn_cold_favicon_worker_ctx(
 fn spawn_cold_favicon_worker_async(
     inner: Arc<Mutex<CardThumbsInner>>,
     favicon_cache: Arc<FaviconCache>,
-    this: WeakEntity<ItemsPaneView>,
     cx: &mut AsyncApp,
 ) {
     cx.spawn(async move |cx: &mut AsyncApp| {
-        run_cold_favicon_worker(inner, favicon_cache, this, cx).await;
+        run_cold_favicon_worker(inner, favicon_cache, cx).await;
     })
     .detach();
 }

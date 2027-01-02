@@ -26,7 +26,7 @@ use zn_ui_theme::{
 };
 
 use crate::a11y::{RowClick, row_name};
-use crate::rows::{build_rows, ListRow};
+use crate::rows::{build_rows, ListRow, Scope};
 use crate::ItemsPaneView;
 use crate::drag::{DragGhostView, MultiDragArm, build_row_drag_payload};
 use crate::groups::{
@@ -904,7 +904,7 @@ impl ItemsPaneView {
             let st = self.state.read(cx);
             let cols = resolve_columns(st);
             let rows = if self.table_rows.is_empty() {
-                build_rows(st)
+                build_rows(st, Scope::All)
             } else {
                 self.table_rows.clone()
             };
@@ -1178,7 +1178,7 @@ pub(crate) fn render_table_view(
         let cols = resolve_columns(st);
         let key = crate::RowCacheKey::from_state(st);
         if this.table_rows_key != Some(key) {
-            this.table_rows = build_rows(st);
+            this.table_rows = build_rows(st, Scope::All);
             this.table_rows_key = Some(key);
         }
         if st.selected_keys.len() <= 1 {

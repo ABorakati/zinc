@@ -4320,6 +4320,7 @@ impl AppState {
                 cite: self.show_card_action_cite,
                 quick_copy: self.show_card_action_quick_copy,
             },
+            on_new_tab: false,
         }
     }
 

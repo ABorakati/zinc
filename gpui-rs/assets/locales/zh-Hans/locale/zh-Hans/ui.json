@@ -501,8 +501,6 @@
     "new_tab.scope.pdfs_docs": "PDF 与文档",
     "new_tab.search_placeholder": "搜索文献库，或输入新笔记标题…",
     "new_tab.open_pdf_file": "打开 PDF 文件…",
-    "new_tab.group": "分组",
-    "new_tab.sort": "排序",
     "new_tab.no_semantic_matches_for": "未找到与“{query}”匹配的语义或关键词结果",
     "new_tab.no_fulltext_matches_for": "未找到与“{query}”匹配的全文结果",
     "new_tab.no_matches_for": "未找到与“{query}”匹配的结果",

@@ -2,7 +2,7 @@
 
 use gpui::Context;
 use zn_ui_state::attachment_kind::primary_attachment;
-use zn_ui_state::AppState;
+use zn_ui_state::{AppState, ChildSummary};
 
 /// The file to open for a result: the main one of the item, or the item itself when it is a file.
 pub(crate) fn file_of(st: &AppState, key: &str) -> Option<String> {
@@ -61,6 +61,26 @@ pub(crate) fn open_note_of(st: &mut AppState, parent: &str, tab: &str, cx: &mut 
     };
     st.open_note_tab(&note.key, &note.title, Some(parent.to_owned()), Some(tab), cx);
     true
+}
+
+/// Opens an attachment or a note below an item. In the library, a note opens in the item pane instead.
+pub(crate) fn open_child(
+    st: &mut AppState,
+    parent: &str,
+    title: &str,
+    child: &ChildSummary,
+    new_tab: Option<&str>,
+    cx: &mut Context<AppState>,
+) {
+    match new_tab {
+        Some(tab) if child.item_type == "note" => {
+            st.open_note_tab(&child.key, title, Some(parent.to_owned()), Some(tab), cx);
+        }
+        Some(tab) if child.link_mode.as_deref() != Some("linked_url") => {
+            st.open_attachment_replacing_new_tab(&child.key, title, parent, tab, cx);
+        }
+        _ => st.open_child(parent, title, child, cx),
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

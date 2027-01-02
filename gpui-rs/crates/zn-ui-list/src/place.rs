@@ -49,6 +49,7 @@ impl ItemsPaneView {
                 self.results_list.scroll_to(top);
             }
             self.results_of = now;
+            self.inertia.cancel();
         }
     }
 
@@ -111,9 +112,8 @@ impl ItemsPaneView {
             old.rows == Some(rows) && old.top == top
         };
         if same {
-            let place = &mut self.places[mode as usize];
-            place.above = above;
-            self.state.read(cx).list_rows_used.set(place.used);
+            self.places[mode as usize].above = above;
+            self.note_rows_used(self.places[mode as usize].used, cx);
             return;
         }
         let count = self.row_count(mode);
@@ -130,10 +130,18 @@ impl ItemsPaneView {
             },
         };
         let used = if top == 0 && above <= 0. { 0 } else { (top..count.min(top + ROWS)).map(item).max().unwrap_or(0) };
-        self.state.read(cx).list_rows_used.set(used);
+        self.note_rows_used(used, cx);
         let keys = (top..count.min(top + ROWS)).map(|row| self.row_key(mode, row, cx).unwrap_or_default().to_owned());
         let keys = keys.collect();
         self.places[mode as usize] = Place { rows: Some(rows), shown: Some(shown), order, search, top, above, keys, went_to, used };
+    }
+
+    /// Beside the library, a New Tab page leaves this to it.
+    fn note_rows_used(&self, used: usize, cx: &gpui::App) {
+        let st = self.state.read(cx);
+        if self.new_tab.is_none() || st.tab_split.is_none() {
+            st.list_rows_used.set(used);
+        }
     }
 
     fn row_count(&self, mode: ViewMode) -> usize {
@@ -189,7 +197,7 @@ impl ItemsPaneView {
 
     /// The first paper that is at least partly on screen, and how much of it is above the edge.
     pub fn first_paper_shown(&self, cx: &gpui::App) -> Option<(String, f32)> {
-        let mode = self.state.read(cx).view_mode;
+        let mode = self.view_mode(cx);
         let (top, above) = self.top_row(mode, cx);
         let paper = |row: &usize| match mode {
             ViewMode::Cards => matches!(self.card_rows[*row], ListRow::Item { .. }),

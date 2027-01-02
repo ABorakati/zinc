@@ -741,8 +741,6 @@ define_messages! {
     NewTabPdfsDocs => { key: "new_tab.scope.pdfs_docs", en: "PDFs & Docs" },
     NewTabSearchPlaceholder => { key: "new_tab.search_placeholder", en: "Search library or type a title for a new note…" },
     NewTabOpenPdfFile => { key: "new_tab.open_pdf_file", en: "Open PDF file…" },
-    NewTabGroup => { key: "new_tab.group", en: "Group" },
-    NewTabSort => { key: "new_tab.sort", en: "Sort" },
     NewTabNoSemanticMatchesFor => { key: "new_tab.no_semantic_matches_for", en: "No semantic or keyword matches for \"{query}\"", args: ["query"] },
     NewTabNoFulltextMatchesFor => { key: "new_tab.no_fulltext_matches_for", en: "No full-text matches for \"{query}\"", args: ["query"] },
     NewTabNoMatchesFor => { key: "new_tab.no_matches_for", en: "No matches for \"{query}\"", args: ["query"] },

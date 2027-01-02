@@ -11,7 +11,7 @@ use gpui::{
     point, px, size, AppContext as _, Entity, IntoElement, ScrollDelta, ScrollEvent,
     TestAppContext, VisualTestContext,
 };
-use zn_ui_list::{ItemsPaneView, NewTabView};
+use zn_ui_list::ItemsPaneView;
 use zn_ui_state::{AppState, QuickSearchMode, FILTER_QUERY_DEBOUNCE};
 use zn_test_fixtures::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
 
@@ -241,7 +241,10 @@ fn the_list_of_a_new_tab_also_stays_until_the_results_are_in(cx: &mut TestAppCon
     let state = cx.update(|cx| cx.new(|_| app_state));
     let st = state.clone();
     let (view, vcx) =
-        cx.add_window_view(move |window, cx| NewTabView::new("tab".to_owned(), st, window, cx));
+        cx.add_window_view(move |window, cx| {
+            let library = cx.new(|cx| ItemsPaneView::new(st, cx));
+            ItemsPaneView::for_new_tab("tab".to_owned(), &library, window, cx)
+        });
     state.update(vcx, |st, cx| {
         st.set_qmode(QuickSearchMode::TitleCreatorYear, cx)
     });
@@ -254,22 +257,19 @@ fn the_list_of_a_new_tab_also_stays_until_the_results_are_in(cx: &mut TestAppCon
         ..Default::default()
     });
     vcx.run_until_parked();
-    let first = vcx.read(|cx| view.read(cx).first_visible_row());
-    assert!(first > 0, "the wheel scrolled the list");
+    let first = vcx.read(|cx| view.read(cx).first_paper_shown(cx));
+    let scrolled = |vcx: &VisualTestContext| vcx.read(|cx| view.read(cx).scroll_fraction().unwrap_or(0.));
+    assert!(scrolled(vcx) > 0.05, "the wheel scrolled the list");
 
     vcx.update(|window, cx| view.update(cx, |tab, cx| tab.focus_search(window, cx)));
     vcx.simulate_input(WORD);
     vcx.run_until_parked();
     assert!(vcx.read(|cx| state.read(cx).search_pending));
-    assert_eq!(vcx.read(|cx| view.read(cx).first_visible_row()), first);
+    assert_eq!(vcx.read(|cx| view.read(cx).first_paper_shown(cx)).map(|(key, _)| key), first.map(|(key, _)| key));
 
     vcx.executor()
         .advance_clock(FILTER_QUERY_DEBOUNCE + Duration::from_millis(20));
     vcx.run_until_parked();
     assert!(!vcx.read(|cx| state.read(cx).search_pending));
-    assert_eq!(
-        vcx.read(|cx| view.read(cx).first_visible_row()),
-        0,
-        "the results start at the top"
-    );
+    assert!(scrolled(vcx) < 0.01, "the results start at the top");
 }

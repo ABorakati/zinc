@@ -17,7 +17,6 @@ mod table;
 mod trash_keys;
 
 pub use crate::menus::{item_context_menu, quick_search_mode_menu, tools_menu};
-pub use crate::new_tab::NewTabView;
 pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
@@ -48,6 +47,7 @@ use zn_ui_theme::{
     is_tab_key,
 };
 
+use crate::card_thumbs::CardThumbs;
 use crate::cards::render_cards_view;
 
 pub use crate::cards::{
@@ -57,7 +57,7 @@ pub use crate::cards::{
 };
 use crate::groups::{compute_groups, webpage_of};
 use crate::results::render_results;
-use crate::rows::{ListRow, build_rows};
+use crate::rows::{ListRow, Scope, build_rows};
 use crate::table::{TableCol, clamp_col_width, render_table_view};
 use crate::toolbar::{
     render_duplicates_banner, render_search_filter_bar, render_sort_bar, render_tag_filter_bar,
@@ -85,7 +85,7 @@ pub fn displayed_groups(st: &AppState) -> Vec<(String, i64)> {
 pub fn displayed_row_counts(st: &AppState) -> (usize, usize) {
     let mut headers = 0usize;
     let mut items = 0usize;
-    for row in build_rows(st) {
+    for row in build_rows(st, Scope::All) {
         match row {
             ListRow::GroupHeader { .. } => headers += 1,
             ListRow::Item { .. } => items += 1,
@@ -105,6 +105,14 @@ const PAGE_STEP: usize = 15;
 /// Minimum width delta (px) before `on_children_prepainted` triggers a reconciliation re-render
 /// when no responsive layout tier boundary changed.
 pub(crate) const WIDTH_NOTIFY_THRESHOLD_PX: f32 = 1.5;
+
+/// A frame that is being drawn cannot ask for the next one, so this waits until it is done.
+pub(crate) fn redraw_with_new_width(view: &Entity<ItemsPaneView>, cx: &mut App) {
+    let view = view.downgrade();
+    cx.defer(move |cx| {
+        let _ = view.update(cx, |_, cx| cx.notify());
+    });
+}
 
 /// Cache key guarding `card_rows`, `table_rows` and the scrollbar model. It changes only when
 /// the rows can change (see `AppState::list_rows_revision`), so scrolling, selection, detail
@@ -444,6 +452,8 @@ impl ListObserveSnapshot {
 /// search results with full keyboard navigation.
 pub struct ItemsPaneView {
     pub(crate) state: Entity<AppState>,
+    /// The New Tab page that this view is; the library has none.
+    pub(crate) new_tab: Option<new_tab::NewTab>,
     pub(crate) search_input: Entity<ZnTextInput>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) card_list_state: ListState,
@@ -490,7 +500,7 @@ pub struct ItemsPaneView {
     /// `scrollbar_model_key`.
     pub(crate) card_layout_key: Option<u64>,
     /// PDF first-page thumbnails and site favicons for the cards' tiles.
-    pub(crate) card_thumbs: crate::card_thumbs::CardThumbs,
+    pub(crate) card_thumbs: CardThumbs,
     /// Previous frame's card list scroll position, used to detect scroll activity automatically.
     last_card_scroll_top: Option<ListOffset>,
     /// Last observed vertical scroll direction for the card list (`+1` down, `-1` up, `0` initial).
@@ -505,8 +515,8 @@ pub struct ItemsPaneView {
     pub(crate) elastic: ElasticScroll,
     /// Synthesized kinetic scroll inertia for phaseless pointer wheel streams (e.g. browser WASM).
     pub(crate) inertia: ScrollInertia,
-    /// Last view mode that ran inertia, so switching between Cards/Table cancels active coasting.
-    last_inertia_view_mode: Option<ViewMode>,
+    /// What was coasting last (the results of a search or not, and the view mode): a switch ends it.
+    last_inertia_view_mode: Option<(bool, ViewMode)>,
     /// Selected child row `(parent_key, child_key)` under an expanded item, if any.
     pub(crate) selected_child: Rc<RefCell<Option<(String, String)>>>,
     /// The key and the type of the attachment or note to select if the one in `selected_child` is removed.
@@ -522,22 +532,36 @@ impl Focusable for ItemsPaneView {
 
 impl ItemsPaneView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        Self::build(state, CardThumbs::new(), None, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        card_thumbs: CardThumbs,
+        new_tab: Option<new_tab::NewTab>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let on_new_tab = new_tab.is_some();
+        card_thumbs.add_view(cx.weak_entity());
         let focus_handle = cx.focus_handle();
         // Keep ~180px overdraw (~2 cards above/below viewport) to stay snappy during fast scroll.
         let card_list_state = ListState::new(0, ListAlignment::Top, px(180.));
-        let weak_for_scroll = cx.weak_entity();
-        card_list_state.set_scroll_handler(move |_ev, _window, cx| {
-            let _ = weak_for_scroll.update(cx, |this, cx| {
-                this.note_scroll_activity(cx);
+        let results_list = ListState::new(0, ListAlignment::Top, px(180.));
+        for list in [&card_list_state, &results_list] {
+            let weak_for_scroll = cx.weak_entity();
+            list.set_scroll_handler(move |_ev, _window, cx| {
+                let _ = weak_for_scroll.update(cx, |this, cx| {
+                    this.note_scroll_activity(cx);
+                });
             });
-        });
+        }
         let table_scroll_handle = UniformListScrollHandle::new();
 
         let (initial_query, initial_qmode) = {
             let st = state.read(cx);
             (st.filter_query.clone(), st.qmode)
         };
-        let initial_placeholder = crate::toolbar::search_placeholder_for_mode(initial_qmode, false);
+        let initial_placeholder = crate::toolbar::search_placeholder_for_mode(initial_qmode, false, on_new_tab);
 
         let search_input = cx.new(|cx| {
             ZnTextInput::new(initial_placeholder, cx)
@@ -551,7 +575,7 @@ impl ItemsPaneView {
         let state_for_input = state.clone();
         let sub_input = cx.subscribe(
             &search_input,
-            move |_this, input, event: &TextInputEvent, cx| {
+            move |this, input, event: &TextInputEvent, cx| {
                 hot_call(|| match event {
                     TextInputEvent::Changed(q) => {
                         let q = q.clone();
@@ -567,6 +591,7 @@ impl ItemsPaneView {
                             }
                         });
                     }
+                    TextInputEvent::Submit(_) if on_new_tab => this.submit_query(cx),
                     TextInputEvent::Submit(_) => {
                         state_for_input.update(cx, |st, cx| st.flush_filter_query(cx));
                     }
@@ -627,7 +652,7 @@ impl ItemsPaneView {
                     input_for_state.update(cx, |inp, cx| {
                         if placeholder_changed {
                             inp.set_placeholder(
-                                crate::toolbar::search_placeholder_for_mode(qmode, narrow),
+                                crate::toolbar::search_placeholder_for_mode(qmode, narrow, on_new_tab),
                                 cx,
                             );
                         }
@@ -643,6 +668,7 @@ impl ItemsPaneView {
                 );
                 if next_snapshot != last_snapshot {
                     last_snapshot = next_snapshot;
+                    this.deselect_hidden(cx);
                     cx.notify();
                 }
             })
@@ -650,6 +676,7 @@ impl ItemsPaneView {
 
         Self {
             state,
+            new_tab,
             search_input,
             focus_handle,
             card_list_state,
@@ -666,7 +693,7 @@ impl ItemsPaneView {
             last_pane_layout: None,
             width_beside: 0.,
             table_scroll_handle,
-            results_list: ListState::new(0, ListAlignment::Top, px(180.)),
+            results_list,
             results_of: (0, 0),
             table_rows: Vec::new(),
             table_rows_key: None,
@@ -679,7 +706,7 @@ impl ItemsPaneView {
             scrollbar: Default::default(),
             scrollbar_model_key: None,
             card_layout_key: None,
-            card_thumbs: crate::card_thumbs::CardThumbs::new(),
+            card_thumbs,
             last_card_scroll_top: None,
             card_scroll_dir: 0,
             last_table_scroll_offset: None,
@@ -694,6 +721,22 @@ impl ItemsPaneView {
             child_after_removal: RefCell::new(None),
             _subscriptions: vec![sub_input, sub_state],
         }
+    }
+
+    /// The view on screen; a New Tab page has only the cards.
+    pub(crate) fn view_mode(&self, cx: &App) -> ViewMode {
+        if self.new_tab.is_some() { ViewMode::Cards } else { self.state.read(cx).view_mode }
+    }
+
+    pub(crate) fn card_config(&self, cx: &App) -> CardViewConfig {
+        CardViewConfig { on_new_tab: self.new_tab.is_some(), ..self.state.read(cx).card_view_config() }
+    }
+
+    /// Whether everything that this view lists is selected.
+    pub(crate) fn all_selected(&self, st: &AppState) -> bool {
+        let count = self.new_tab.as_ref().map_or(0, |page| page.count(page.scope));
+        // A page with a filter has nothing else selected.
+        st.all_items_selected() || (self.scope() != Scope::All && count > 0 && st.selected_keys.len() == count)
     }
 
     /// Key of the currently selected child attachment or note row, if any.
@@ -869,39 +912,34 @@ impl ItemsPaneView {
 
     fn apply_scroll_inertia(
         &mut self,
-        in_fulltext: bool,
+        in_results: bool,
         view_mode: ViewMode,
         elastic_on: bool,
         window: &Window,
         cx: &App,
     ) {
-        if in_fulltext
-            || self.scrollbar.dragging()
-            || self
-                .last_inertia_view_mode
-                .is_some_and(|prev| prev != view_mode)
-        {
+        let last = self.last_inertia_view_mode.replace((in_results, view_mode));
+        if self.scrollbar.dragging() || last.is_some_and(|last| last != (in_results, view_mode)) {
             self.inertia.cancel();
-            self.last_inertia_view_mode = if in_fulltext { None } else { Some(view_mode) };
             return;
         }
-        self.last_inertia_view_mode = Some(view_mode);
 
-        match view_mode {
+        match if in_results { ViewMode::Cards } else { view_mode } {
             ViewMode::Cards => {
                 let Some(step) = self.inertia.frame(window, cx) else {
                     return;
                 };
-                let cur_y = f32::from(self.card_list_state.scroll_px_offset_for_scrollbar().y);
-                let max_y = f32::from(self.card_list_state.max_offset_for_scrollbar().y);
+                let list = if in_results { &self.results_list } else { &self.card_list_state };
+                let cur_y = f32::from(list.scroll_px_offset_for_scrollbar().y);
+                let max_y = f32::from(list.max_offset_for_scrollbar().y);
                 let clamped = clamp_scroll_step(cur_y, max_y, step.dy);
                 if clamped.applied_dy.abs() > 0.01 {
-                    self.card_list_state
+                    list
                         .set_offset_from_scrollbar(gpui::point(px(0.), px(clamped.next_y)));
                     zn_ui_theme::notify_scroll_activity();
                 }
                 let hit_end = clamped.hit_boundary
-                    || (step.dy < 0.0 && self.card_list_state.is_scrolled_to_end() == Some(true));
+                    || (step.dy < 0.0 && list.is_scrolled_to_end() == Some(true));
                 if hit_end {
                     self.inertia.cancel();
                     if elastic_on && !cx.reduce_motion() && step.velocity.abs() > 200.0 {
@@ -1015,8 +1053,9 @@ impl ItemsPaneView {
         // Select all visible items (Ctrl+A / Cmd+A unless changed in Settings)
         if select_all {
             cx.stop_propagation();
+            let scope = self.scope();
             self.state.update(cx, |st, cx| {
-                let order = crate::rows::shown_items(st);
+                let order = crate::rows::shown_items(st, scope);
                 if order.is_empty() {
                     return;
                 }
@@ -1308,6 +1347,7 @@ impl ItemsPaneView {
             px((f32::from(vp.height) * 0.30).clamp(120., 360.)),
         );
         let child = self.selected_child.borrow().clone();
+        let scope = self.scope();
         self.state.update(cx, |st, cx| {
             // The attachment or note selected below an item has a menu of its own, but not after Select All or while
             // the list does not show it.
@@ -1315,7 +1355,7 @@ impl ItemsPaneView {
                 && st.selected_keys.len() <= 1
                 && !st.ranked_results_shown()
                 && let Some(index) = st.items.iter().position(|it| it.key == parent_key)
-                && crate::rows::shown_items(st).contains(&index)
+                && crate::rows::shown_items(st, scope).contains(&index)
                 && let Some(child) = st
                     .item_children
                     .get(&parent_key)
@@ -1339,7 +1379,7 @@ impl ItemsPaneView {
                 return;
             };
             // No menu for an item that a collapsed group hides, as with Delete.
-            if !crate::rows::shown_items(st).contains(&index) {
+            if !crate::rows::shown_items(st, scope).contains(&index) {
                 return;
             }
             if !st.is_selected(&item.key) {
@@ -1356,19 +1396,19 @@ impl ItemsPaneView {
     /// `Left`: on a child row, move to its parent item; otherwise close the open parent item.
     fn handle_tree_arrow(&mut self, right: bool, cx: &mut Context<Self>) {
         let current_child = self.selected_child.borrow().clone();
+        let mode = self.view_mode(cx);
         if !right {
             if let Some((parent_key, _)) = current_child {
                 *self.selected_child.borrow_mut() = None;
-                let mut scroll_target: Option<(usize, ViewMode)> = None;
+                let mut scroll_target: Option<usize> = None;
                 self.state.update(cx, |st, cx| {
                     if let Some(idx) = st.items.iter().position(|it| it.key == parent_key) {
-                        let mode = st.view_mode;
                         st.editing_note_key = None;
                         st.select_item(parent_key.clone(), idx, false, false, cx);
-                        scroll_target = Some((idx, mode));
+                        scroll_target = Some(idx);
                     }
                 });
-                if let Some((idx, mode)) = scroll_target {
+                if let Some(idx) = scroll_target {
                     self.scroll_to_item(idx, ScrollStrategy::Center, mode);
                 }
                 cx.notify();
@@ -1383,7 +1423,7 @@ impl ItemsPaneView {
             return;
         }
 
-        let mut moved_child: Option<(String, String, ViewMode)> = None;
+        let mut moved_child: Option<(String, String)> = None;
         self.state.update(cx, |st, cx| {
             let Some(parent_key) = st.primary_selected.clone() else {
                 return;
@@ -1407,7 +1447,6 @@ impl ItemsPaneView {
                 .get(&parent_key)
                 .and_then(|kids| in_order(kids, st.child_order).first().map(|&first| first.clone()))
             {
-                let mode = st.view_mode;
                 select_child_in_state(
                     st,
                     parent_idx,
@@ -1417,10 +1456,10 @@ impl ItemsPaneView {
                     false,
                     cx,
                 );
-                moved_child = Some((parent_key, first.key, mode));
+                moved_child = Some((parent_key, first.key));
             }
         });
-        if let Some((parent_key, child_key, mode)) = moved_child {
+        if let Some((parent_key, child_key)) = moved_child {
             *self.selected_child.borrow_mut() = Some((parent_key.clone(), child_key.clone()));
             self.scroll_to_child(&parent_key, &child_key, ScrollStrategy::Bottom, mode);
             cx.notify();
@@ -1432,7 +1471,8 @@ impl ItemsPaneView {
     fn activate_selected(&mut self, cx: &mut Context<Self>) {
         let current_child = self.selected_child.borrow().clone();
         if let Some((parent_key, child_key)) = current_child {
-            let mut select_parent: Option<(usize, ViewMode)> = None;
+            let (mode, new_tab) = (self.view_mode(cx), self.new_tab_id().cloned());
+            let mut select_parent: Option<usize> = None;
             self.state.update(cx, |st, cx| {
                 let child = st
                     .item_children
@@ -1442,17 +1482,16 @@ impl ItemsPaneView {
                 let Some(child) = child else {
                     return;
                 };
-                if child.item_type == "attachment" {
+                if child.item_type == "attachment" || new_tab.is_some() {
                     let title = crate::groups::child_label(&child);
-                    st.open_child(&parent_key, &title, &child, cx);
+                    open::open_child(st, &parent_key, &title, &child, new_tab.as_deref(), cx);
                 } else if let Some(idx) = st.items.iter().position(|it| it.key == parent_key) {
-                    let mode = st.view_mode;
                     st.editing_note_key = None;
                     st.select_item(parent_key.clone(), idx, false, false, cx);
-                    select_parent = Some((idx, mode));
+                    select_parent = Some(idx);
                 }
             });
-            if let Some((idx, mode)) = select_parent {
+            if let Some(idx) = select_parent {
                 *self.selected_child.borrow_mut() = None;
                 self.scroll_to_item(idx, ScrollStrategy::Center, mode);
                 cx.notify();
@@ -1461,10 +1500,6 @@ impl ItemsPaneView {
         }
         self.open_selected_primary(cx);
     }
-
-    
-
-    
 
     fn navigate_relative(&mut self, delta: isize, shift: bool, strategy: ScrollStrategy, cx: &mut Context<Self>) {
         let step = |at: Option<usize>, last: usize| match at {
@@ -1490,8 +1525,9 @@ impl ItemsPaneView {
         cx: &mut Context<Self>,
     ) {
         let selected_child = self.selected_child.borrow_mut().take().filter(|_| !shift);
+        let (scope, mode) = (self.scope(), self.view_mode(cx));
         let went_to = self.state.update(cx, |st, cx| {
-            let mut rows = build_rows(st);
+            let mut rows = build_rows(st, scope);
             rows.retain(|row| match row {
                 ListRow::GroupHeader { .. } => false,
                 ListRow::Item { .. } => true,
@@ -1519,11 +1555,11 @@ impl ItemsPaneView {
                     select_child_in_state(st, *parent_index, parent_key, &child.key, &child.item_type, false, cx);
                 }
             }
-            Some((row, st.view_mode))
+            Some(row)
         });
         match went_to {
-            Some((ListRow::Item { item_index, .. }, mode)) => self.scroll_to_item(item_index, strategy, mode),
-            Some((ListRow::Child { parent_key, child, .. }, mode)) => {
+            Some(ListRow::Item { item_index, .. }) => self.scroll_to_item(item_index, strategy, mode),
+            Some(ListRow::Child { parent_key, child, .. }) => {
                 self.scroll_to_child(&parent_key, &child.key, strategy, mode);
                 *self.selected_child.borrow_mut() = Some((parent_key, child.key));
             }
@@ -1614,6 +1650,9 @@ impl ItemsPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.new_tab.is_some() {
+            return;
+        }
         let (item_idx, library_shown) = {
             let st = self.state.read(cx);
             let Some(key) = st.pending_scroll_to_item() else {
@@ -1655,12 +1694,17 @@ impl ItemsPaneView {
 
     fn open_selected_primary(&mut self, cx: &mut Context<Self>) {
         let mut open_url: Option<String> = None;
+        let new_tab = self.new_tab_id().cloned();
         self.state.update(cx, |st, cx| {
             let Some(ref key) = st.primary_selected.clone() else {
                 return;
             };
             if st.ranked_results_shown() {
-                results::open_hit(st, key, None, cx);
+                results::open_hit(st, key, new_tab.as_deref(), cx);
+                return;
+            }
+            if let Some(tab) = &new_tab {
+                open::open_item_in_place(st, key, tab, cx);
                 return;
             }
             if let Some(item) = st.items.iter().find(|i| i.key == *key).cloned() {
@@ -1714,6 +1758,10 @@ impl ItemsPaneView {
         theme_scale: f32,
         cx: &mut Context<Self>,
     ) {
+        // No sidebar or item pane stands beside a New Tab page.
+        if self.new_tab.is_some() {
+            return;
+        }
         let viewport_w = f32::from(window.viewport_size().width);
         let (next_layout, qmode) = {
             let st = self.state.read(cx);
@@ -1759,7 +1807,7 @@ impl ItemsPaneView {
             theme_scale,
         ));
         if prev_narrow != next_narrow {
-            let ph = crate::toolbar::search_placeholder_for_mode(qmode, next_narrow);
+            let ph = crate::toolbar::search_placeholder_for_mode(qmode, next_narrow, false);
             self.search_input
                 .update(cx, |inp, cx| inp.set_placeholder(ph, cx));
         }
@@ -1777,10 +1825,10 @@ impl ItemsPaneView {
         self.sync_pane_width_for_layout(window, theme.scale, cx);
         let (in_special_results, view_mode, cur_rows_key) = {
             let st = self.state.read(cx);
-            (st.ranked_results_shown(), st.view_mode, RowCacheKey::from_state(st))
+            (st.ranked_results_shown(), self.view_mode(cx), RowCacheKey::from_state(st))
         };
 
-        let elastic_on = !in_special_results && self.state.read(cx).elastic_scrolling;
+        let elastic_on = self.state.read(cx).elastic_scrolling;
         // Advance synthesized kinetic scroll inertia before scroll-activity detection and elastic
         // overscroll so coasting frames gate thumbnail uploads and hand off boundary hits cleanly.
         self.apply_scroll_inertia(in_special_results, view_mode, elastic_on, window, cx);
@@ -1800,6 +1848,8 @@ impl ItemsPaneView {
         self.card_thumbs.promote_ready_images(window);
         self.card_thumbs.drain_dropped_images(window);
 
+        self.count_page_items(cx);
+        let header = self.new_tab.as_ref().map(|page| new_tab::render_header(page, self, &theme, cx));
         let toolbar = render_toolbar(self, &theme, window, cx);
         let search_filter_bar = render_search_filter_bar(self, &theme, cx);
         let tag_filter_bar = render_tag_filter_bar(self, &theme, cx);
@@ -1818,8 +1868,9 @@ impl ItemsPaneView {
 
         let body = if in_special_results {
             self.leave_place(cx);
-            render_results(&self.state, &self.results_list, &theme, cx)
+            render_results(self, stretch, &theme, cx)
         } else {
+            self.scrollbar.results = None;
             match view_mode {
                 ViewMode::Cards => render_cards_view(self, &theme, stretch, cx),
                 ViewMode::Table => render_table_view(self, &theme, window, stretch, cx),
@@ -1854,8 +1905,10 @@ impl ItemsPaneView {
             }
         }
 
-        let mut root = glass_panel(&theme)
+        let on_new_tab = self.new_tab.is_some();
+        let mut root = if on_new_tab { div().bg(theme.canvas) } else { glass_panel(&theme) }
             .id("items-pane-root")
+            .when(on_new_tab, |d| d.debug_selector(|| "new-tab-page".into()))
             .role(Role::Region)
             .aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ListItemListAria))
             .flex()
@@ -1885,7 +1938,8 @@ impl ItemsPaneView {
                 MouseButton::Left,
                 cx.listener(|this, _, _w, cx| this.end_table_hscroll_drag(cx)),
             )
-            .child(toolbar);
+            .children(header)
+            .child(toolbar.when(on_new_tab, |d| d.bg(theme.background)));
 
         if let Some(search_bar) = search_filter_bar {
             root = root.child(search_bar);
@@ -1919,7 +1973,7 @@ impl ItemsPaneView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded_b(px(theme.radius_panel_inner()))
+            .when(!on_new_tab, |d| d.rounded_b(px(theme.radius_panel_inner())))
             .overflow_hidden()
             .key_context("ItemsPane")
             .track_focus(&self.focus_handle)

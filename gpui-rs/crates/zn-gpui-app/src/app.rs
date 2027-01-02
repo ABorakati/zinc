@@ -23,7 +23,7 @@ use zn_ui_chrome::{
     IntegrationDialogView, integration_dialog_window_spec, integration_dialog_window_title,
 };
 use zn_ui_itempane::{ItemPaneView, NoteTabView};
-use zn_ui_list::{ItemsPaneView, NewTabView};
+use zn_ui_list::ItemsPaneView;
 use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
@@ -508,7 +508,7 @@ pub struct ZincApp {
     retired_reader_views: Vec<Entity<ReaderView>>,
     web_views: HashMap<String, Entity<WebTabView>>,
     image_views: HashMap<String, Entity<ImageViewerView>>,
-    new_tab_views: HashMap<String, Entity<NewTabView>>,
+    new_tab_views: HashMap<String, Entity<ItemsPaneView>>,
     note_tab_views: HashMap<String, Entity<NoteTabView>>,
     focus_handle: FocusHandle,
     inspector_focus_handle: FocusHandle,
@@ -2336,11 +2336,12 @@ impl ZincApp {
             if this.focus_handle.contains_focused(window, cx) {
                 return;
             }
-            let target = if this.state.read(cx).active_tab == ActiveTab::Library {
-                this.items_pane.read(cx).focus_handle(cx)
-            } else {
-                this.focus_handle.clone()
+            let list = match &this.state.read(cx).active_tab {
+                ActiveTab::Library => Some(&this.items_pane),
+                ActiveTab::NewTab(id) => this.new_tab_views.get(id),
+                _ => None,
             };
+            let target = list.map_or_else(|| this.focus_handle.clone(), |list| list.read(cx).focus_handle(cx));
             window.focus(&target, cx);
         });
     }
@@ -5172,9 +5173,9 @@ impl ZincApp {
             for vtab in &visible_tabs {
                 match vtab {
                     ActiveTab::NewTab(id) if !self.new_tab_views.contains_key(id) => {
-                        let st = self.state.clone();
+                        let library = self.items_pane.clone();
                         let tab_id = id.clone();
-                        let view = cx.new(|cx| NewTabView::new(tab_id, st, window, cx));
+                        let view = cx.new(|cx| ItemsPaneView::for_new_tab(tab_id, &library, window, cx));
                         self.new_tab_views.insert(id.clone(), view);
                     }
                     ActiveTab::Note(id) if !self.note_tab_views.contains_key(id) => {

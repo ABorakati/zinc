@@ -284,6 +284,8 @@ pub struct CardViewConfig {
     pub show_actions: bool,
     pub show_unread: bool,
     pub actions: CardActions,
+    /// The card is on a New Tab page. Its first button opens the item there, and is always shown.
+    pub on_new_tab: bool,
 }
 
 /// The order of the citation styles in Settings.

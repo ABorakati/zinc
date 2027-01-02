@@ -53,6 +53,40 @@ impl Drop for LocaleResetGuard {
 }
 
 #[gpui::test]
+fn a_new_tab_page_follows_the_language_and_the_look(cx: &mut TestAppContext) {
+    let _reset = LocaleResetGuard::enter();
+    let fixture = TempLibraryFixture::empty("new-tab-language").expect("temp fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let app_state = AppState::open(None, true).expect("open demo library");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (page, vcx) =
+        cx.add_window_view(move |window, cx| {
+            let library = cx.new(|cx| zn_ui_list::ItemsPaneView::new(st, cx));
+            zn_ui_list::ItemsPaneView::for_new_tab("tab".to_owned(), &library, window, cx)
+        });
+    vcx.simulate_resize(size(px(W), px(H)));
+    let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = drawn.clone();
+    let _watch = vcx.update(|_, cx| cx.observe(&page, move |_, _| count.set(count.get() + 1)));
+    let changes: [fn(&mut AppState, &mut gpui::Context<AppState>); 4] = [
+        |st, cx| st.set_ui_locale(Some("zh-Hans".to_owned()), cx),
+        |st, cx| { st.theme_mode = ThemeMode::Dark; st.apply_theme(cx); },
+        |st, cx| { st.contrast_level = zn_ui_theme::ContrastLevel::High; st.apply_theme(cx); },
+        |st, cx| { st.corner_style = zn_ui_theme::CornerStyle::Sharp; st.apply_theme(cx); },
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        drawn.set(0);
+        state.update(vcx, change);
+        vcx.run_until_parked();
+        assert!(drawn.get() > 0, "change {index} draws the page again");
+    }
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(vcx.debug_bounds("new-tab-count: 6 个条目").is_some(), "the number of items is in Chinese");
+}
+
+#[gpui::test]
 fn runtime_locale_switch_updates_texts_and_mirrors_rtl_panes(cx: &mut TestAppContext) {
     let _reset = LocaleResetGuard::enter();
     let fixture = TempLibraryFixture::empty("ui-i18n-rtl").expect("temp fixture");

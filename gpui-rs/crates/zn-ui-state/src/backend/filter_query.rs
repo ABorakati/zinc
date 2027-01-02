@@ -871,9 +871,34 @@ impl AppState {
             let listed = listed_keys(&self.items);
             prune_selection(&mut self.selected_keys, &mut self.primary_selected, &listed)
         };
-        if !changed {
-            return;
+        if changed {
+            self.selection_pruned(primary_before);
         }
+    }
+
+    /// Takes the listed items that `hidden` names out of the selection.
+    pub fn deselect_items(&mut self, hidden: impl Fn(&ItemSummary) -> bool, cx: &mut Context<Self>) {
+        let primary_before = self.primary_selected.clone();
+        let changed = {
+            let hidden: HashSet<&str> =
+                self.items.iter().filter(|item| hidden(item)).map(|item| item.key.as_str()).collect();
+            let kept: Vec<String> = self
+                .selected_keys
+                .iter()
+                .chain(&self.primary_selected)
+                .filter(|key| !hidden.contains(key.as_str()))
+                .cloned()
+                .collect();
+            let kept = kept.iter().map(String::as_str).collect();
+            prune_selection(&mut self.selected_keys, &mut self.primary_selected, &kept)
+        };
+        if changed {
+            self.selection_pruned(primary_before);
+            cx.notify();
+        }
+    }
+
+    fn selection_pruned(&mut self, primary_before: Option<String>) {
         self.focus_index = self.focus_index.min(self.items.len().saturating_sub(1));
         if self.primary_selected != primary_before {
             self.editing_field = None;

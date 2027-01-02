@@ -7,11 +7,14 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div, px,
 };
 use zn_i18n::{Arg, MsgId};
-use zn_ui_state::{AppState, MatchedIn};
+use zn_ui_state::{AppState, CardDensity, MatchedIn};
+use zn_ui_theme::skeleton::list_rows;
 use zn_ui_theme::bidi::{auto_bidi, is_rtl, safe_truncate_chars};
-use zn_ui_theme::{ThemeTokens, WhenExt, format_number, icon, mix_hsla, pressable, tf, tp, tr, with_alpha};
+use zn_ui_theme::{ThemeTokens, WhenExt, format_number, icon, mix_hsla, tf, tp, tr, with_alpha};
 
 use crate::ItemsPaneView;
+use crate::cards::scrolling_list;
+use crate::scrollbar::render_results_scrollbar;
 
 /// What the card of a result shows. Both searches fill it in.
 struct Hit<'a> {
@@ -95,12 +98,12 @@ fn title_of(hit: &Hit<'_>) -> String {
 }
 
 pub(crate) fn render_results(
-    state: &Entity<AppState>,
-    results: &gpui::ListState,
+    this: &mut ItemsPaneView,
+    stretch: f32,
     theme: &ThemeTokens,
-    cx: &Context<ItemsPaneView>,
+    cx: &mut Context<ItemsPaneView>,
 ) -> AnyElement {
-    let st = state.read(cx);
+    let st = this.state.read(cx);
     let semantic = st.is_semantic_results_mode();
     let (count, total) = if semantic {
         (st.hybrid_search_hits.len(), st.hybrid_search_hits.len() as i64)
@@ -108,10 +111,18 @@ pub(crate) fn render_results(
         (st.fulltext_hits.len(), st.fulltext_total)
     };
 
-    let list = div().id("results-list").flex().flex_col().flex_1().min_h_0().w_full().pb(px(8.));
-    let list = if count == 0 {
+    let pending = st.search_pending;
+    let list = if count == 0 && this.new_tab.is_some() {
+        if !pending {
+            return crate::new_tab::render_empty(this, theme, cx);
+        }
+        let compact = st.card_density == CardDensity::Compact;
+        div().flex_1().min_h_0().overflow_hidden().child(list_rows(8, compact, theme)).into_any_element()
+    } else if count == 0 {
         let (empty_icon, message) = nothing_found(st, semantic);
-        list.child(
+        div()
+            .flex_1()
+            .child(
             div()
                 .flex()
                 .flex_col()
@@ -122,11 +133,15 @@ pub(crate) fn render_results(
                 .p(px(28.))
                 .children(empty_icon.map(|name| icon(name, 18., theme.muted_foreground)))
                 .child(div().text_size(px(13. * theme.scale)).text_color(theme.muted_foreground).child(message)),
-        )
+            )
+            .into_any_element()
     } else {
-        let (state, theme) = (state.clone(), theme.clone());
-        let card = move |index: usize, _: &mut Window, cx: &mut App| result_card(&state, index, None, &theme, cx);
-        list.child(gpui::list(results.clone(), card).size_full())
+        let (state, new_tab, card_theme) = (this.state.clone(), this.new_tab_id().cloned(), theme.clone());
+        let card = move |index: usize, _: &mut Window, cx: &mut App| {
+            result_card(&state, index, new_tab.as_ref(), &card_theme, cx)
+        };
+        let scrollbar = render_results_scrollbar(this, theme, cx);
+        scrolling_list(this, gpui::list(this.results_list.clone(), card), scrollbar, stretch, pending, theme, cx)
     };
 
     let formatted = format_number(total);
@@ -155,12 +170,14 @@ pub(crate) fn render_results(
                         .child(tp(message, total, &[("formatted", Arg::Ltr(&formatted))])),
                 ),
         )
-        .child(
-            div()
-                .text_size(px(11.5 * theme.scale))
-                .text_color(theme.muted_foreground)
-                .child(tr(MsgId::ListDoubleClickOpenPdf)),
-        );
+        .when(this.new_tab.is_none(), |d| {
+            d.child(
+                div()
+                    .text_size(px(11.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(tr(MsgId::ListDoubleClickOpenPdf)),
+            )
+        });
 
     div().flex().flex_col().flex_1().min_h_0().w_full().child(list).child(footer).into_any_element()
 }
@@ -181,7 +198,7 @@ fn nothing_found(st: &AppState, semantic: bool) -> (Option<&'static str>, Shared
 }
 
 /// The card of one result. On the New Tab page `new_tab` a click opens it there; in the library it selects it.
-pub(crate) fn result_card(
+fn result_card(
     state: &Entity<AppState>,
     index: usize,
     new_tab: Option<&SharedString>,
@@ -192,40 +209,35 @@ pub(crate) fn result_card(
     let Some(hit) = hit(st, index) else {
         return div().into_any_element();
     };
-    let on_page = new_tab.is_some();
-    let sizes = |library: f32, page: f32| px(if on_page { page } else { library } * theme.scale);
-    let height = |height: f32| px(if on_page { theme.fixed_height(height) } else { height });
 
     let (raw, marked) = parse_snippet(hit.snippet);
-    let (plain, mut ranges) = truncate_snippet_preserving_ranges(&raw, marked, if on_page { 380 } else { 420 });
+    let (plain, mut ranges) = truncate_snippet_preserving_ranges(&raw, marked, 420);
     ranges.extend(find_query_highlight_ranges(&plain, st.filter_query.trim()));
     let ranges = merge_ranges(ranges);
     let matches = ranges.len() as i64;
 
-    let pill = |text: SharedString| {
-        div()
-            .flex()
-            .flex_none()
-            .h(height(22.))
-            .items_center()
-            .rounded_full()
-            .bg(theme.primary_soft)
-            .border_1()
-            .border_color(with_alpha(theme.primary, 0.24))
-            .px(px(8.))
-            .child(
-                div()
-                    .text_size(sizes(11., 10.8))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.primary_deep)
-                    .whitespace_nowrap()
-                    .child(text),
-            )
-    };
     let score = match hit.relevance {
-        Some(relevance) if on_page => Some(pill(percent(relevance).into())),
         Some(relevance) => Some(relevance_meter(relevance, theme)),
-        None => (matches > 0).then(|| pill(tp(MsgId::ListMatchCount, matches, &[("count", Arg::Int(matches))]))),
+        None => (matches > 0).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .h(px(22.))
+                .items_center()
+                .rounded_full()
+                .bg(theme.primary_soft)
+                .border_1()
+                .border_color(with_alpha(theme.primary, 0.24))
+                .px(px(8.))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(tp(MsgId::ListMatchCount, matches, &[("count", Arg::Int(matches))])),
+                )
+        }),
     };
 
     let (state_open, key_open, tab_open) = (state.clone(), hit.key.to_owned(), new_tab.cloned());
@@ -234,7 +246,7 @@ pub(crate) fn result_card(
         .id(("result-open", index))
         .flex()
         .flex_none()
-        .h(height(24.))
+        .h(px(24.))
         .items_center()
         .gap(px(5.))
         .rounded(px(theme.radius_md))
@@ -243,6 +255,7 @@ pub(crate) fn result_card(
         .bg(mix_hsla(theme.orange, 0.11, theme.card))
         .px(px(9.))
         .cursor_pointer()
+        .hover(move |s| s.bg(open_hover))
         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             cx.stop_propagation();
             state_open.update(cx, |st, cx| {
@@ -259,9 +272,8 @@ pub(crate) fn result_card(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.open_pill_fg)
                 .whitespace_nowrap()
-                .child(tr(if on_page { MsgId::ItemMenuOpen } else { MsgId::ItemMenuOpenPdf })),
+                .child(tr(if new_tab.is_some() { MsgId::ItemMenuOpen } else { MsgId::ItemMenuOpenPdf })),
         );
-    let open = if on_page { pressable(open, theme, open_hover, true) } else { open.hover(move |s| s.bg(open_hover)) };
 
     let title = title_of(&hit);
     let header = div()
@@ -275,7 +287,7 @@ pub(crate) fn result_card(
                 .flex_1()
                 .min_w_0()
                 .font_family(theme.font_title.clone())
-                .text_size(sizes(15.5, 14.8))
+                .text_size(px(15.5 * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .truncate()
@@ -297,7 +309,7 @@ pub(crate) fn result_card(
         } else {
             (theme.border, theme.muted, theme.muted_foreground)
         };
-        small_pill(Some(name), label, fg, height(18.), theme).border_1().border_color(border).bg(bg)
+        small_pill(Some(name), label, fg, theme).border_1().border_color(border).bg(bg)
     };
     let details = div()
         .flex()
@@ -317,7 +329,7 @@ pub(crate) fn result_card(
         .children(hit.badges.into_iter().map(badge))
         .children(hit.page.map(|page| {
             let label = tf(MsgId::ReaderPageAbbr, &[("page", Arg::Int(page.into()))]);
-            small_pill(None, label, theme.primary_deep, height(18.), theme).bg(with_alpha(theme.primary, 0.10))
+            small_pill(None, label, theme.primary_deep, theme).bg(with_alpha(theme.primary, 0.10))
         }));
 
     let snippet = (!plain.trim().is_empty()).then(|| {
@@ -333,15 +345,15 @@ pub(crate) fn result_card(
             .bg(with_alpha(theme.muted, 0.35))
             .px(px(10.))
             .py(px(7.))
-            .text_size(sizes(12.5, 12.2))
-            .line_height(sizes(18.5, 18.))
+            .text_size(px(12.5 * theme.scale))
+            .line_height(px(18.5 * theme.scale))
             .text_color(theme.foreground)
             .when(rtl, |d| d.text_right())
             .child(StyledText::new(plain).with_highlights(ranges.into_iter().map(|range| (range, found))))
     });
 
-    let selected = !on_page && st.is_selected(hit.key);
-    let (hover_bg, hover_border) = (theme.glass.row_hover, theme.primary_line);
+    let selected = st.is_selected(hit.key);
+    let hover_bg = theme.glass.row_hover;
     let (state, key, new_tab) = (state.clone(), hit.key.to_owned(), new_tab.cloned());
     let card = div()
         .id(("result", index))
@@ -358,14 +370,15 @@ pub(crate) fn result_card(
         .bg(if selected { theme.glass.row_selected } else { theme.card_surface_bg() })
         .border_1()
         .border_color(theme.card_surface_border(selected))
-        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg).when(on_page, |s| s.border_color(hover_border))))
+        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
         .on_click(move |ev: &ClickEvent, _: &mut Window, cx: &mut App| {
             let ctrl = ev.modifiers().control || ev.modifiers().platform;
             state.update(cx, |st, cx| {
-                if new_tab.is_none() {
+                let opens = if new_tab.is_some() { !ctrl } else { ev.click_count() >= 2 && !ctrl };
+                if new_tab.is_none() || ctrl {
                     st.select_item(key.clone(), index, false, ctrl, cx);
                 }
-                if new_tab.is_some() || (ev.click_count() >= 2 && !ctrl) {
+                if opens {
                     open_hit(st, &key, new_tab.as_deref(), cx);
                 }
             });
@@ -374,11 +387,7 @@ pub(crate) fn result_card(
         .child(details)
         .children(snippet);
 
-    div().w_full().px(px(if on_page { 12. } else { 10. })).py(px(2.)).child(card).into_any_element()
-}
-
-fn percent(relevance: f32) -> String {
-    format!("{}%", (relevance * 100.0).round() as u32)
+    div().w_full().px(px(10.)).py(px(2.)).child(card).into_any_element()
 }
 
 fn relevance_meter(relevance: f32, theme: &ThemeTokens) -> gpui::Div {
@@ -407,7 +416,7 @@ fn relevance_meter(relevance: f32, theme: &ThemeTokens) -> gpui::Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .whitespace_nowrap()
-                .child(percent(relevance)),
+                .child(format!("{}%", (relevance * 100.0).round() as u32)),
         )
 }
 
@@ -415,13 +424,12 @@ fn small_pill(
     name: Option<&'static str>,
     label: SharedString,
     color: gpui::Hsla,
-    height: gpui::Pixels,
     theme: &ThemeTokens,
 ) -> gpui::Div {
     div()
         .flex()
         .flex_none()
-        .h(height)
+        .h(px(18.))
         .items_center()
         .gap(px(4.))
         .rounded_full()

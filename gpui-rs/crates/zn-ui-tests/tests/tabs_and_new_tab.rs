@@ -10,8 +10,10 @@ use gpui::{
 use serde_json::{Map, json};
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_gpui_app::ZincApp;
+use zn_search::searches::types::{ConditionGroup, ConditionNode, Operator, SearchCondition, SearchResultLevel};
 use zn_ui_state::{
-    ActiveTab, AppState, QuickSearchMode, ReaderTabInfo, SplitTabOrientation, SplitTabPane,
+    ActiveTab, AppState, GroupBy, QuickSearchMode, ReaderTabInfo, SortDir, SortLevel, SplitTabOrientation,
+    SplitTabPane,
 };
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
@@ -76,6 +78,134 @@ impl TabsRig<'_> {
         self.cx.run_until_parked();
         self.draw_frame();
     }
+}
+
+/// A library with two notes between two articles, and a New Tab page on screen that lists only the notes.
+/// Returns the key of each item by its title.
+fn page_with_notes_only(r: &mut TabsRig<'_>) -> impl Fn(&str) -> String + use<> {
+    let keys = r.state.update(r.cx, |st, cx| {
+        let mut keys = std::collections::HashMap::new();
+        for (kind, title) in [("journalArticle", "A article"), ("note", "B note"), ("journalArticle", "C article"), ("note", "D note")] {
+            let mut item = Map::new();
+            item.insert("itemType".into(), json!(kind));
+            item.insert("title".into(), json!(title));
+            item.insert("note".into(), json!(format!("<p>{title}</p>")));
+            let made = create_item(&*st.db(), &item, Some(st.library_id), CreateItemOptions::default()).expect("create");
+            keys.insert(title.to_owned(), made.data["key"].as_str().unwrap().to_owned());
+        }
+        st.group_by = GroupBy::None;
+        st.sort_levels = vec![SortLevel { key: "title".into(), dir: SortDir::Asc }];
+        st.reload_items_sync();
+        st.open_new_tab(cx);
+        keys
+    });
+    r.draw_frame();
+    r.click_selector("new-tab-card-note");
+    move |title| keys[title].clone()
+}
+
+#[gpui::test]
+fn the_keys_of_a_new_tab_page_see_only_what_its_filter_shows(cx: &mut TestAppContext) {
+    let mut r = open_tabs_rig(cx, "new-tab-filter-keys");
+    let key = page_with_notes_only(&mut r);
+    let notes = vec![key("B note"), key("D note")];
+    let selected = |r: &mut TabsRig<'_>| r.state.read_with(r.cx, |st, _| st.selected_keys.clone());
+
+    // Ctrl and a click selects, where a click alone opens.
+    let first = r.cx.debug_bounds("card-surface-0").expect("the first note").center();
+    r.cx.simulate_click(first, Modifiers::control());
+    r.draw_frame();
+    assert_eq!(selected(&mut r), notes[..1]);
+    r.cx.simulate_keystrokes("down");
+    assert_eq!(selected(&mut r), notes[1..]);
+    r.cx.simulate_keystrokes("up shift-down");
+    assert_eq!(selected(&mut r), notes, "the article between the two notes stays out of the range");
+    r.cx.simulate_keystrokes("escape secondary-a");
+    assert_eq!(selected(&mut r), notes);
+    r.draw_frame();
+
+    r.cx.simulate_keystrokes("shift-delete");
+    r.cx.run_until_parked();
+    let left = r.state.read_with(r.cx, |st, _| st.items.iter().map(|i| i.key.clone()).collect::<Vec<_>>());
+    assert_eq!(left, [key("A article"), key("C article")]);
+}
+
+#[gpui::test]
+fn a_filter_of_a_new_tab_page_takes_hidden_items_out_of_the_selection(cx: &mut TestAppContext) {
+    let mut r = open_tabs_rig(cx, "new-tab-filter-selection");
+    let key = page_with_notes_only(&mut r);
+    r.click_selector("new-tab-filter-all");
+    r.state.update(r.cx, |st, cx| {
+        for title in ["A article", "B note"] {
+            let index = st.items.iter().position(|i| i.key == key(title)).unwrap();
+            st.select_item(key(title), index, false, title != "A article", cx);
+        }
+    });
+    r.draw_frame();
+    r.click_selector("new-tab-card-note");
+    assert_eq!(r.state.read_with(r.cx, |st, _| st.selected_keys.clone()), [key("B note")]);
+
+    // Another tab can select an item that this page hides: Delete leaves it alone.
+    r.state.update(r.cx, |st, cx| st.select_item(key("A article"), 0, false, false, cx));
+    let first = r.cx.debug_bounds("card-surface-0").expect("the first note").center();
+    r.cx.simulate_click(first, Modifiers::control());
+    r.cx.simulate_keystrokes("shift-delete");
+    r.cx.run_until_parked();
+    let left = r.state.read_with(r.cx, |st, _| st.items.iter().map(|i| i.key.clone()).collect::<Vec<_>>());
+    assert_eq!(left, [key("A article"), key("C article"), key("D note")]);
+}
+
+#[gpui::test]
+fn what_a_new_tab_page_opens_takes_its_place(cx: &mut TestAppContext) {
+    let mut r = open_tabs_rig(cx, "new-tab-opens-in-place");
+    let key = page_with_notes_only(&mut r);
+    let other = r.state.update(r.cx, |st, cx| st.open_new_tab(cx));
+    r.draw_frame();
+    assert!(r.cx.debug_bounds("new-tab-count: 4 items").is_some(), "each page has a filter of its own");
+
+    // A click opens the note.
+    let second = r.cx.debug_bounds("card-surface-1").expect("the second item").center();
+    r.cx.simulate_click(second, Modifiers::default());
+    r.draw_frame();
+    assert_eq!(r.state.read_with(r.cx, |st, _| st.active_tab.clone()), ActiveTab::Note(key("B note")));
+    let pages = r.state.read_with(r.cx, |st, _| st.new_tabs.clone());
+    assert!(pages.len() == 1 && !pages.contains(&other), "{pages:?}");
+
+    // Enter in the search box opens the first item of the page, and the page still has its filter.
+    r.state.update(r.cx, |st, cx| {
+        st.close_note_tab(&key("B note"), cx);
+        st.select_tab(ActiveTab::NewTab(pages[0].clone()), cx);
+    });
+    r.draw_frame();
+    assert!(r.cx.debug_bounds("new-tab-count: 2 items").is_some());
+    let search = r.cx.debug_bounds("toolbar-search-box").expect("the search box").center();
+    r.cx.simulate_click(search, Modifiers::default());
+    r.cx.simulate_keystrokes("enter");
+    r.draw_frame();
+    assert_eq!(r.state.read_with(r.cx, |st, _| st.active_tab.clone()), ActiveTab::Note(key("B note")));
+    assert!(r.state.read_with(r.cx, |st, _| st.new_tabs.is_empty()));
+}
+
+#[gpui::test]
+fn a_new_tab_page_shows_a_nested_advanced_search(cx: &mut TestAppContext) {
+    let mut r = open_tabs_rig(cx, "new-tab-nested-search");
+    r.click_selector("topbar-new-tab");
+    r.state.update(r.cx, |st, cx| {
+        let condition = SearchCondition {
+            field: "title".into(),
+            operator: Operator::Contains,
+            value: "note".into(),
+        };
+        let inner = ConditionGroup { match_all: false, children: vec![ConditionNode::Leaf(condition)] };
+        let tree = ConditionGroup { match_all: true, children: vec![ConditionNode::Group(inner)] };
+        st.run_advanced_search_tree(tree, SearchResultLevel::TopLevelItems, Vec::new(), cx);
+        assert!(st.active_advanced_search_tree.is_some());
+    });
+    r.draw_frame();
+    assert!(r.cx.debug_bounds("new-tab-page").is_some(), "the search stays on the page");
+    assert!(r.cx.debug_bounds("adv-filter-tree-chip").is_some());
+    r.click_selector("search-filter-clear");
+    assert!(r.state.read_with(r.cx, |st, _| st.active_advanced_search_tree.is_none()));
 }
 
 fn dummy_reader(id: &str, title: &str) -> ReaderTabInfo {
@@ -276,7 +406,7 @@ fn new_tab_button_and_shortcut_open_launcher_and_create_fullscreen_note(cx: &mut
         other => panic!("expected ActiveTab::NewTab after clicking `+`, got {other:?}"),
     };
     assert!(r.cx.debug_bounds("new-tab-page").is_some());
-    assert!(r.cx.debug_bounds("new-tab-qmode-btn").is_some());
+    assert!(r.cx.debug_bounds("toolbar-qmode-btn").is_some());
     assert!(r.cx.debug_bounds("new-tab-card-pdf").is_some());
     assert!(r.cx.debug_bounds("new-tab-card-note").is_some());
     assert!(r.cx.debug_bounds("new-tab-create-note").is_some());

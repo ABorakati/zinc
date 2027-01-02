@@ -87,13 +87,14 @@ pub(crate) fn is_narrow_toolbar_mode(mode: ToolbarMode) -> bool {
     matches!(mode, ToolbarMode::Narrow | ToolbarMode::UltraNarrow)
 }
 
-pub(crate) fn search_placeholder_for_mode(mode: QuickSearchMode, narrow: bool) -> SharedString {
+pub(crate) fn search_placeholder_for_mode(mode: QuickSearchMode, narrow: bool, on_new_tab: bool) -> SharedString {
     match (mode, narrow) {
         (QuickSearchMode::Fulltext, true) => tr(MsgId::ListSearchPlaceholderFulltextShort),
         (QuickSearchMode::Fulltext, false) => tr(MsgId::ListSearchPlaceholderFulltext),
         (QuickSearchMode::Semantic, true) => tr(MsgId::ListSearchPlaceholderSemanticShort),
         (QuickSearchMode::Semantic, false) => tr(MsgId::ListSearchPlaceholderSemantic),
         (_, true) => tr(MsgId::ToolbarSearchEllipsis),
+        (_, false) if on_new_tab => tr(MsgId::NewTabSearchPlaceholder),
         (_, false) => tr(MsgId::ToolbarSearchPlaceholder),
     }
 }
@@ -133,7 +134,7 @@ pub fn render_toolbar(
     let has_query = !st.filter_query.is_empty();
     let has_adv_search = st.active_advanced_search.is_some();
     let search_pending = st.search_pending;
-    let view_mode = st.view_mode;
+    let view_mode = this.view_mode(cx);
 
     let pane_width = effective_pane_width(this, window);
     let mode = toolbar_mode_for_width(pane_width, theme.scale);
@@ -303,6 +304,7 @@ pub fn render_toolbar(
     }
 
     if has_query {
+        let on_new_tab = this.new_tab.is_some();
         let state_clr = state.clone();
         let input_clr = search_input.clone();
         let clr_ring = focus_ring_shadows(theme);
@@ -321,8 +323,11 @@ pub fn render_toolbar(
                     .justify_center()
                     .rounded(px(theme.radius_sm))
                     .cursor_pointer()
-                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                         input_clr.update(cx, |inp, cx| inp.set_text("", cx));
+                        if on_new_tab {
+                            window.focus(&gpui::Focusable::focus_handle(input_clr.read(cx), cx), cx);
+                        }
                         state_clr.update(cx, |st, cx| {
                             if !st.filter_query.is_empty() {
                                 st.set_filter_query(String::new(), cx);
@@ -410,6 +415,7 @@ pub fn render_toolbar(
         .child(search_box);
 
     match mode {
+        _ if this.new_tab.is_some() => {}
         ToolbarMode::Full | ToolbarMode::Compact => {
             let show_labels = mode == ToolbarMode::Full;
             let view_toggle = div()
@@ -582,7 +588,7 @@ pub fn render_toolbar(
     let entity_for_width = cx.entity().clone();
     let search_for_width = this.search_input.clone();
     let state_for_width = this.state.clone();
-    let scale = theme.scale;
+    let (scale, on_new_tab) = (theme.scale, this.new_tab.is_some());
 
     div()
         .flex()
@@ -611,10 +617,10 @@ pub fn render_toolbar(
                     measured_width.set(width);
                     if prev_narrow != next_narrow {
                         let qmode = state_for_width.read(cx).qmode;
-                        let ph = search_placeholder_for_mode(qmode, next_narrow);
+                        let ph = search_placeholder_for_mode(qmode, next_narrow, on_new_tab);
                         search_for_width.update(cx, |inp, cx| inp.set_placeholder(ph, cx));
                     }
-                    entity_for_width.update(cx, |_, cx| cx.notify());
+                    crate::redraw_with_new_width(&entity_for_width, cx);
                 }
             }
         })
@@ -701,8 +707,8 @@ pub fn render_sort_bar(
     let loaded_count = st.items.len();
     let selected_count = st.selected_keys.len();
     let show_checkboxes = st.show_list_checkboxes;
-    let is_cards = st.view_mode == ViewMode::Cards;
-    let all_selected = is_cards && show_checkboxes && st.all_items_selected();
+    let is_cards = this.view_mode(cx) == ViewMode::Cards;
+    let all_selected = is_cards && show_checkboxes && this.all_selected(st);
     let some_selected = is_cards && show_checkboxes && selected_count > 0 && !all_selected;
 
     let pane_width = effective_pane_width(this, window);
@@ -1045,11 +1051,22 @@ pub fn render_sort_bar(
         })
         .child(gpui::canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(icon("settings-2", 14., theme.muted_foreground));
-    let right_controls = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .child(pressable(cust_btn, theme, hover_wash, false));
+    let right_controls = div().flex().flex_none().items_center();
+    let right_controls = match &this.new_tab {
+        Some(page) => {
+            let count = crate::scrollbar::items_phrase(page.count(page.scope) as i64);
+            right_controls
+                .debug_selector({
+                    let count = count.clone();
+                    move || format!("new-tab-count: {count}")
+                })
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .whitespace_nowrap()
+                .child(count)
+        }
+        None => right_controls.child(pressable(cust_btn, theme, hover_wash, false)),
+    };
     let bar = this.sort_bar.clone();
     let panel = crate::customise::open_place(this, theme, window, cx)
         .map(|place| crate::customise::render(this, theme, place, window, cx));
@@ -1408,7 +1425,11 @@ pub fn render_tag_filter_bar(
         .iter()
         .map(|(name, color)| (*name, color.is_some()))
         .collect();
-    let fit = fit_tag_filter_bar(&fit_inputs, pane_width, theme.scale);
+    let mut fit = fit_tag_filter_bar(&fit_inputs, pane_width, theme.scale);
+    // The chip for the rest opens the tags of the sidebar, which a New Tab page does not have.
+    if this.new_tab.is_some() {
+        (fit.shown, fit.hidden) = (fit_inputs.len(), 0);
+    }
 
     let chip_h = (22.0 * theme.scale).round().max(22.0);
     let label_font = 12.0 * theme.scale;
@@ -1622,7 +1643,7 @@ pub fn render_tag_filter_bar(
                     && (prev <= 0.0 || (width - prev).abs() > crate::WIDTH_NOTIFY_THRESHOLD_PX)
                 {
                     measured_width.set(width);
-                    entity_for_width.update(cx, |_, cx| cx.notify());
+                    crate::redraw_with_new_width(&entity_for_width, cx);
                 }
             }
         })
@@ -2468,6 +2489,39 @@ pub fn render_search_filter_bar(
             );
         }
 
+        if has_adv_tree {
+            let state_edit_tree = this.state.clone();
+            row = row.child(
+                div()
+                    .id("adv-filter-tree-chip")
+                    .debug_selector(|| "adv-filter-tree-chip".into())
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_tint)
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(chip_hover_bg))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_edit_tree.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(chip_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .whitespace_nowrap()
+                            .child(tr(MsgId::ListNestedConditions)),
+                    ),
+            );
+        }
+
         for (idx, cond) in adv.conditions.iter().enumerate() {
             let summary = saved_search_full::format_condition_summary(cond, &collections);
             let tip = zn_ui_theme::tf(
@@ -2646,60 +2700,6 @@ pub fn render_search_filter_bar(
                         .child(tr(MsgId::ListSaveEllipsis)),
                 ),
         );
-    } else if has_adv_tree {
-        if has_prev_group {
-            row = row.child(v_divider(14., theme));
-        }
-        has_prev_group = true;
-
-        let state_edit_tree = this.state.clone();
-        row = row
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(chip_h))
-                    .items_center()
-                    .gap(px(5.))
-                    .child(icon("sliders-horizontal", 13., theme.muted_foreground))
-                    .child(
-                        div()
-                            .text_size(px(label_font))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(tr(MsgId::ListAdvanced)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("adv-filter-tree-chip")
-                    .debug_selector(|| "adv-filter-tree-chip".into())
-                    .flex()
-                    .flex_none()
-                    .h(px(chip_h))
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme.primary_line)
-                    .bg(theme.primary_tint)
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(chip_hover_bg))
-                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        state_edit_tree.update(cx, |st, cx| {
-                            st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
-                        });
-                    })
-                    .child(
-                        div()
-                            .text_size(px(chip_font))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary_deep)
-                            .whitespace_nowrap()
-                            .child(tr(MsgId::ListNestedConditions)),
-                    ),
-            );
     }
 
     // 3. Active Saved Search view parameters

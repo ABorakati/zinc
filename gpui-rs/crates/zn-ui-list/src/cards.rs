@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -32,6 +33,7 @@ use crate::groups::{
     STAR_TAG,
 };
 use crate::menus::{item_context_menu, localized_column_label};
+use crate::open::{open_child, open_item_in_place, open_note_of};
 use crate::rows::{build_rows, ListRow};
 use crate::ItemsPaneView;
 use zn_ui_state::backend::is_plugin_column_id;
@@ -639,7 +641,7 @@ fn mark_attachment_count(item: &ItemSummary) -> i64 {
 
 /// Whether the item shows a notes count button on the card's bottom row.
 fn has_notes_button(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
-    cfg.show_icons && item.note_count > 0
+    (cfg.show_icons || cfg.on_new_tab) && item.note_count > 0
 }
 
 /// Whether the card draws its bottom tags/notes row (always in rail tiers when notes exist, or
@@ -658,6 +660,8 @@ fn has_mark(item: &ItemSummary, cfg: &CardViewConfig) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CardAction {
     OpenAttachment,
+    OpenNote,
+    OpenInLibrary,
     FindPdf,
     Webpage,
     Cite,
@@ -666,7 +670,7 @@ enum CardAction {
 
 impl CardAction {
     fn is_primary(self) -> bool {
-        matches!(self, Self::OpenAttachment | Self::FindPdf)
+        matches!(self, Self::OpenAttachment | Self::OpenNote | Self::OpenInLibrary | Self::FindPdf)
     }
 }
 
@@ -679,7 +683,9 @@ fn card_actions(
 ) -> impl Iterator<Item = CardAction> + use<> {
     let on = cfg.show_actions;
     let regular = is_regular(item);
-    let primary = if !on || !cfg.actions.primary {
+    let primary = if cfg.on_new_tab {
+        Some(opens_on_new_tab(item))
+    } else if !on || !cfg.actions.primary {
         None
     } else if item.primary_attachment.is_some() {
         Some(CardAction::OpenAttachment)
@@ -692,6 +698,27 @@ fn card_actions(
     let cite = (on && cfg.actions.cite && regular).then_some(CardAction::Cite);
     let quick_copy = (on && cfg.actions.quick_copy && regular).then_some(CardAction::QuickCopy);
     [primary, webpage, cite, quick_copy].into_iter().flatten()
+}
+
+/// What [`crate::open::open_item_in_place`] opens.
+fn opens_on_new_tab(item: &ItemSummary) -> CardAction {
+    if item.item_type == "note" {
+        CardAction::OpenNote
+    } else if item.primary_attachment.is_some() || item.item_type == "attachment" {
+        CardAction::OpenAttachment
+    } else if item.note_count > 0 {
+        CardAction::OpenNote
+    } else {
+        CardAction::OpenInLibrary
+    }
+}
+
+/// The type of the file that the card opens.
+fn file_type(item: &ItemSummary) -> Cow<'_, str> {
+    match &item.primary_attachment {
+        Some(file) => Cow::Borrowed(&file.content_type),
+        None => field_str(item, "contentType").unwrap_or_default().into(),
+    }
 }
 
 fn card_item_height_with_flags(
@@ -1832,7 +1859,7 @@ pub(crate) fn render_cards_view(
                     this.card_rows_key = Some(key);
                     skipped_identical = true;
                 } else {
-                    let new_rows = build_rows(st);
+                    let new_rows = build_rows(st, this.scope());
                     let same_prefix = prev.items_len > 0
                         && this.card_list_count == this.card_rows.len()
                         && this.card_list_count > 0
@@ -1863,7 +1890,7 @@ pub(crate) fn render_cards_view(
             _ => crate::empty_list_message(st),
         };
         // Only the checkboxes show this, and `all_items_selected` reuses the selection cache.
-        let all_selected = !is_empty && st.show_list_checkboxes && st.all_items_selected();
+        let all_selected = !is_empty && st.show_list_checkboxes && this.all_selected(st);
         (
             key,
             show_loading_skeleton,
@@ -1911,6 +1938,9 @@ pub(crate) fn render_cards_view(
             this.card_list_count = 0;
         }
         this.scrollbar.card_sync = CardListSyncState::default();
+        if this.new_tab.is_some() {
+            return crate::new_tab::render_empty(this, theme, cx);
+        }
         return div()
             .flex()
             .flex_1()
@@ -1939,7 +1969,7 @@ pub(crate) fn render_cards_view(
     // changes is every row measured again (keeping scroll position) and the scrollbar's height
     // model rebuilt.
     let tier = CardTier::of(this.card_pane_width.get(), theme.scale);
-    let cfg = this.state.read(cx).card_view_config();
+    let cfg = this.card_config(cx);
     let layout_key = card_layout_key(&cfg, tier, theme.scale);
     let layout_changed = this.card_layout_key != Some(layout_key);
 
@@ -2044,14 +2074,9 @@ pub(crate) fn render_cards_view(
 
     sync_visible_thumb_keys(this, cx);
 
-    let list_state = this.card_list_state.clone();
-    let edge_state = this.card_list_state.clone();
-    let inertia_edge_state = this.card_list_state.clone();
-    let inertia_wheel = inertia_listener(&this.inertia, move || card_list_edges(&inertia_edge_state));
-    let wheel = elastic_listener(&this.elastic, move || card_list_edges(&edge_state));
     let entity = cx.entity().clone();
     let row_theme = std::rc::Rc::new(theme.clone());
-    let vlist = list(list_state, move |row_idx, window, cx| {
+    let vlist = list(this.card_list_state.clone(), move |row_idx, window, cx| {
         let row_theme = row_theme.clone();
         let a11y = window.is_a11y_active();
         entity.update(cx, |this, cx| {
@@ -2084,9 +2109,24 @@ pub(crate) fn render_cards_view(
             };
             row
         })
-    })
-    .size_full();
+    });
     let scrollbar = crate::scrollbar::render_scrollbar(this, ViewMode::Cards, theme, cx);
+    scrolling_list(this, vlist, scrollbar, stretch, dim_for_search, theme, cx)
+}
+
+/// The box around a list of cards or results: the wheel, the stretch at its ends, the scrollbar, and its width.
+pub(crate) fn scrolling_list(
+    this: &ItemsPaneView,
+    vlist: gpui::List,
+    scrollbar: Option<AnyElement>,
+    stretch: f32,
+    dim_for_search: bool,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemsPaneView>,
+) -> AnyElement {
+    let (edge_state, inertia_edge_state) = (this.scrolled_list().clone(), this.scrolled_list().clone());
+    let inertia_wheel = inertia_listener(&this.inertia, move || card_list_edges(&inertia_edge_state));
+    let wheel = elastic_listener(&this.elastic, move || card_list_edges(&edge_state));
     // The tag pills, the footer's actions and the layout tier follow the row's measured width, so
     // a resize re-renders the visible cards once with the new width and never cuts a pill or a
     // button mid-word.
@@ -2110,12 +2150,12 @@ pub(crate) fn render_cards_view(
                 .fold(0.0, f32::max);
             if should_notify_card_width_change(measured_width.get(), width, scale) {
                 measured_width.set(width);
-                entity_for_width.update(cx, |_, cx| cx.notify());
+                crate::redraw_with_new_width(&entity_for_width, cx);
             }
         })
         .child(inertia_wheel)
         .child(wheel)
-        .child(stretch_layer(stretch, vlist))
+        .child(stretch_layer(stretch, vlist.size_full()))
         .children(scrollbar)
         .into_any_element()
 }
@@ -2140,7 +2180,7 @@ fn render_card_list_row(
         return render_card_item_row(this, row_idx, item_index, expanded, all_selected, a11y, theme, cx);
     }
 
-    let compact = this.state.read(cx).card_view_config().density == CardDensity::Compact;
+    let compact = this.card_config(cx).density == CardDensity::Compact;
     match this.card_rows.get(row_idx) {
         Some(ListRow::GroupHeader {
             label,
@@ -2167,6 +2207,7 @@ fn render_card_list_row(
             is_main,
         }) => render_card_child_row(
             &this.state,
+            this.new_tab_id(),
             parent_key,
             child,
             *parent_index,
@@ -2207,7 +2248,7 @@ fn render_card_item_row(
     let prepared = {
         let st = this.state.read(cx);
         st.items.get(item_index).map(|item| {
-            let cfg = st.card_view_config();
+            let cfg = this.card_config(cx);
             let webpage = webpage_of(item);
             let tile = if matches!(cfg.tile, CardTileMode::Off) {
                 None
@@ -2288,6 +2329,7 @@ fn render_card_item_row(
         a11y,
         drag_arm: &this.scrollbar.drag_arm,
         selected_child: &this.selected_child,
+        new_tab: this.new_tab_id(),
     };
     render_card_row(&ctx, item, item_index, row_idx, expanded, webpage, tile_el)
 }
@@ -2411,6 +2453,8 @@ struct CardRowCtx<'a> {
     a11y: bool,
     drag_arm: &'a MultiDragArm,
     selected_child: &'a Rc<RefCell<Option<(String, String)>>>,
+    /// The New Tab page that shows the card: a click opens it there.
+    new_tab: Option<&'a SharedString>,
 }
 
 /// One card in the Folio Split layout:
@@ -2447,6 +2491,7 @@ fn render_card_row(
         a11y,
         drag_arm,
         selected_child: _,
+        new_tab,
     } = *ctx;
     let key = item.key.clone();
     let title_str = if item.title.trim().is_empty() {
@@ -2650,6 +2695,7 @@ fn render_card_row(
             item,
             &title_str,
             webpage.as_deref(),
+            new_tab,
             row_idx,
             &m,
             theme,
@@ -2744,6 +2790,7 @@ fn render_card_row(
     if has_tags_or_bottom_notes(item, cfg, tier) {
         main = main.child(render_tags_and_notes_row(
             state,
+            new_tab,
             st,
             item,
             index,
@@ -2761,7 +2808,7 @@ fn render_card_row(
     if footer_strip.is_some() || footer_mark.is_some() || footer_notes {
         let has_strip = footer_strip.is_some();
         let notes_chip = footer_notes.then(|| {
-            render_notes_button(state, item, index, row_idx, false, m.mark_h, &m, theme)
+            render_notes_button(state, new_tab, item, index, row_idx, false, m.mark_h, &m, theme)
         });
         main = main.child(
             div()
@@ -2794,6 +2841,7 @@ fn render_card_row(
     let focus_click = focus_handle.clone();
     let drag_arm_click = drag_arm.clone();
     let sel_child_click = ctx.selected_child.clone();
+    let new_tab_click = new_tab.cloned();
     let is_primary_active =
         st.primary_selected.as_deref() == Some(key.as_str()) && ctx.selected_child.borrow().is_none();
 
@@ -2876,8 +2924,9 @@ fn render_card_row(
                 cx.new(|_| ghost)
             },
         )
-        // With several items selected, a drag must neither split them up nor deselect them.
-        .click_timing(if several_selected {
+        // With several items selected, a drag must neither split them up nor deselect them, nor open one from a New Tab
+        // page.
+        .click_timing(if several_selected || new_tab.is_some() {
             ClickTiming::Release
         } else {
             ClickTiming::Press
@@ -2889,6 +2938,10 @@ fn render_card_row(
             let mods = ev.modifiers();
             let ctrl = mods.control || mods.platform;
             let shift = mods.shift;
+            if let Some(tab) = new_tab_click.as_ref().filter(|_| !ctrl && !shift) {
+                state_click.update(cx, |st, cx| open_item_in_place(st, &key_click, tab, cx));
+                return;
+            }
             let mut open_url: Option<String> = None;
             state_click.update(cx, |st, cx| {
                 st.select_item(key_click.clone(), index, shift, ctrl, cx);
@@ -3175,35 +3228,12 @@ fn meta_pill(text: &str, max_w: f32, accent: bool, m: &CardMetrics, theme: &Them
         )
 }
 
-/// Button label of an action (canonical English, used by width tests).
-#[cfg(test)]
-fn action_label(action: CardAction, item: &ItemSummary) -> SharedString {
-    match action {
-        CardAction::OpenAttachment => item
-            .primary_attachment
-            .as_ref()
-            .map_or_else(|| SharedString::new_static("Open PDF"), |pa| open_label(&pa.content_type)),
-        CardAction::FindPdf => SharedString::new_static("Find PDF"),
-        CardAction::Webpage => SharedString::new_static("Web"),
-        CardAction::Cite => SharedString::new_static("Cite"),
-        CardAction::QuickCopy => SharedString::new_static("Quick Copy"),
-    }
-}
-
 /// Button label of an action (the tooltip names it too when the button is icon-only).
 fn localized_action_label(action: CardAction, item: &ItemSummary) -> SharedString {
     match action {
-        CardAction::OpenAttachment => item.primary_attachment.as_ref().map_or_else(
-            || tr(MsgId::ItemMenuOpenPdf),
-            |pa| {
-                let raw = open_label(&pa.content_type);
-                if raw == "Open PDF" {
-                    tr(MsgId::ItemMenuOpenPdf)
-                } else {
-                    SharedString::from(raw)
-                }
-            },
-        ),
+        CardAction::OpenAttachment => open_label(&file_type(item)),
+        CardAction::OpenNote => tr(MsgId::NewTabOpenNote),
+        CardAction::OpenInLibrary => tr(MsgId::NewTabOpenInLibrary),
         CardAction::FindPdf => tr(MsgId::ListCardFindPdf),
         CardAction::Webpage => tr(MsgId::ListCardActionWeb),
         CardAction::Cite => tr(MsgId::A11yCite),
@@ -3225,6 +3255,7 @@ fn render_action_strip(
     item: &ItemSummary,
     title: &str,
     webpage: Option<&str>,
+    new_tab: Option<&SharedString>,
     row_idx: usize,
     m: &CardMetrics,
     theme: &ThemeTokens,
@@ -3247,7 +3278,32 @@ fn render_action_strip(
             secondary_labeled
         };
         let label = localized_action_label(action, item);
+        if let Some(tab) = new_tab.filter(|_| action.is_primary()).cloned() {
+            let (icon, tint) = match action {
+                CardAction::OpenInLibrary => ("arrow-right", ActionTint::Neutral),
+                CardAction::OpenNote => ("file-pen", ActionTint::Amber),
+                _ => (open_icon(&file_type(item)), ActionTint::Orange),
+            };
+            let (state, key) = (state.clone(), item.key.clone());
+            strip = strip.child(card_action_btn(
+                ("card-open-here", row_idx),
+                icon,
+                label.clone(),
+                label,
+                tint,
+                true,
+                labeled,
+                m,
+                theme,
+                move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state.update(cx, |st, cx| open_item_in_place(st, &key, &tab, cx));
+                },
+            ));
+            continue;
+        }
         match action {
+            CardAction::OpenNote | CardAction::OpenInLibrary => {}
             CardAction::OpenAttachment => {
                 let Some(pa) = item.primary_attachment.as_ref() else {
                     continue;
@@ -3510,6 +3566,7 @@ fn render_mark_row(
 )]
 fn render_notes_button(
     state: &Entity<AppState>,
+    new_tab: Option<&SharedString>,
     item: &ItemSummary,
     index: usize,
     row_idx: usize,
@@ -3520,6 +3577,7 @@ fn render_notes_button(
 ) -> impl IntoElement + use<> {
     let state_notes = state.clone();
     let key_notes = item.key.clone();
+    let new_tab = new_tab.cloned();
     let count = item.note_count;
     let tip = zn_ui_theme::tp(
         zn_i18n::MsgId::ListNoteCount,
@@ -3555,8 +3613,11 @@ fn render_notes_button(
         .tooltip(tag_tooltip(tip))
         .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
             cx.stop_propagation();
-            state_notes.update(cx, |st, cx| {
-                st.open_item_notes_in_pane(key_notes.clone(), index, cx);
+            state_notes.update(cx, |st, cx| match &new_tab {
+                Some(tab) => {
+                    open_note_of(st, &key_notes, tab, cx);
+                }
+                None => st.open_item_notes_in_pane(key_notes.clone(), index, cx),
             });
         })
         .child(icon("sticky-note", icon_sz, fg))
@@ -3577,6 +3638,7 @@ fn render_notes_button(
 )]
 fn render_tags_and_notes_row(
     state: &Entity<AppState>,
+    new_tab: Option<&SharedString>,
     st: &AppState,
     item: &ItemSummary,
     index: usize,
@@ -3708,6 +3770,7 @@ fn render_tags_and_notes_row(
             .child(div().flex_1().min_w_0())
             .child(render_notes_button(
                 state,
+                new_tab,
                 item,
                 index,
                 row_idx,
@@ -3726,6 +3789,7 @@ fn render_tags_and_notes_row(
 )]
 fn render_card_child_row(
     state: &Entity<AppState>,
+    new_tab: Option<&SharedString>,
     parent_key: &str,
     child: &ChildSummary,
     parent_index: usize,
@@ -3756,6 +3820,7 @@ fn render_card_child_row(
     let child_type = child.item_type.clone();
     let child_title = label.clone();
     let p_key = parent_key.to_owned();
+    let (new_tab_c, new_tab_open) = (new_tab.cloned(), new_tab.cloned());
     let focus_c = focus_handle.clone();
     let sel_child_c = selected_child.clone();
     let (state_menu, focus_menu, sel_child_menu) = (state.clone(), focus_handle.clone(), selected_child.clone());
@@ -3805,6 +3870,10 @@ fn render_card_child_row(
         .cursor_pointer()
         .when(!child_selected, |d| d.hover(move |s| s.bg(hover_bg)))
         .on_row_click(a11y, move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+            if let Some(tab) = &new_tab_c {
+                state_c.update(cx, |st, cx| open_child(st, &p_key, &child_title, &child_open, Some(tab), cx));
+                return;
+            }
             focus_c.focus(window, cx);
             *sel_child_c.borrow_mut() = Some((p_key.clone(), child_key.clone()));
             state_c.update(cx, |st, cx| {
@@ -3900,7 +3969,8 @@ fn render_card_child_row(
 
     if is_attachment {
         let state_open = state.clone();
-        let open_child = child.clone();
+        let open_type = child.content_type.clone().unwrap_or_default();
+        let child = child.clone();
         let open_title = label;
         let open_parent = parent_key.to_owned();
         inner = inner.child(
@@ -3921,11 +3991,11 @@ fn render_card_child_row(
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
                     state_open.update(cx, |st, cx| {
-                        st.open_child(&open_parent, &open_title, &open_child, cx);
+                        open_child(st, &open_parent, &open_title, &child, new_tab_open.as_deref(), cx);
                     });
                 })
                 .child(icon(
-                    open_icon(child.content_type.as_deref().unwrap_or("")),
+                    open_icon(&open_type),
                     13.,
                     theme.open_pill_fg,
                 ))
@@ -3992,6 +4062,7 @@ fn render_card_child_row(
 #[derive(Clone, Copy)]
 enum ActionTint {
     Orange,
+    Amber,
     Blue,
     Neutral,
 }
@@ -4019,6 +4090,12 @@ fn card_action_btn(
             mix_hsla(theme.orange, 0.32, theme.card),
             theme.open_pill_fg,
             mix_hsla(theme.orange, 0.17, theme.card),
+        ),
+        ActionTint::Amber => (
+            mix_hsla(theme.amber, 0.12, theme.card),
+            mix_hsla(theme.amber, 0.34, theme.card),
+            mix_hsla(theme.amber, 0.72, theme.foreground),
+            mix_hsla(theme.amber, 0.20, theme.card),
         ),
         ActionTint::Blue => (
             mix_hsla(theme.primary, 0.09, theme.card),
@@ -4134,7 +4211,7 @@ fn meta_sep(size: gpui::Pixels, theme: &ThemeTokens) -> impl IntoElement {
 mod tests {
     use super::*;
     use crate::groups::DisplayGroup;
-    use crate::rows::build_rows_from;
+    use crate::rows::{Scope, build_rows_from};
     use zn_ui_state::GroupBy;
 
     fn sample_item(
@@ -4238,6 +4315,7 @@ mod tests {
             &expanded_items,
             &item_children,
             ChildOrder::default(),
+            Scope::All,
         );
 
         assert_eq!(rows.len(), 6);
@@ -4297,6 +4375,7 @@ mod tests {
             &expanded,
             &children,
             ChildOrder::default(),
+            Scope::All,
         );
 
         assert_eq!(rows.len(), 3);
@@ -4373,6 +4452,7 @@ mod tests {
                 cite: true,
                 quick_copy: true,
             },
+            on_new_tab: false,
         }
     }
 
@@ -4552,7 +4632,7 @@ mod tests {
         assert_eq!(some, vec![CardAction::FindPdf, CardAction::Cite]);
         cfg.show_actions = false;
         assert_eq!(card_actions(&item, &cfg, true).count(), 0);
-        assert_eq!(action_label(CardAction::FindPdf, &item), "Find PDF");
+        assert_eq!(localized_action_label(CardAction::FindPdf, &item), "Find PDF");
 
         // Notes sit on the bottom tags/footer row (never in the top mark row or action strip).
         let mut noted = sample_item("N1", "Noted Paper", None, 0, 2);

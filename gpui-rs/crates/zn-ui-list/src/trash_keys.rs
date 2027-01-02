@@ -12,17 +12,19 @@ use zn_ui_state::attachment_kind::in_order;
 use zn_ui_state::{AppState, GroupBy, LibraryView};
 
 use crate::ItemsPaneView;
+use crate::rows::{Scope, shown_items};
 
 impl ItemsPaneView {
     pub(crate) fn delete_selected(&mut self, shift: bool, cx: &mut Context<Self>) {
         let child = self.selected_child.borrow().clone();
+        let scope = self.scope();
         let child = self.state.update(cx, |st, cx| {
             // Only items the list shows: a selection that a search, a filter or a collapsed group hid is
             // never trashed.
             let mut keys = st.delete_target_keys();
-            if st.group_by != GroupBy::None {
+            if st.group_by != GroupBy::None || scope != Scope::All {
                 let shown: HashSet<&str> =
-                    crate::rows::shown_items(st).into_iter().map(|i| st.items[i].key.as_str()).collect();
+                    shown_items(st, scope).into_iter().map(|i| st.items[i].key.as_str()).collect();
                 keys.retain(|key| shown.contains(key.as_str()));
             }
             // The attachment or note selected below an item, not the item. After Select All, all the items.
@@ -52,7 +54,7 @@ impl ItemsPaneView {
             if keys.is_empty() {
                 return None;
             }
-            st.extra.next_after_removal = item_after_removal(st, &keys).map(|next| (keys.clone(), next));
+            st.extra.next_after_removal = item_after_removal(st, scope, &keys).map(|next| (keys.clone(), next));
             // The Trash only ever deletes for good, and always asks first.
             if st.view == LibraryView::Trash {
                 st.confirm_delete_permanently(&keys, cx);
@@ -79,8 +81,8 @@ impl ItemsPaneView {
 }
 
 /// The key of the item to select once `removed` are gone: the one below the last of them, else the one above it.
-fn item_after_removal(st: &AppState, removed: &[String]) -> Option<String> {
-    let shown: Vec<&str> = crate::rows::shown_items(st).into_iter().map(|i| st.items[i].key.as_str()).collect();
+fn item_after_removal(st: &AppState, scope: Scope, removed: &[String]) -> Option<String> {
+    let shown: Vec<&str> = shown_items(st, scope).into_iter().map(|i| st.items[i].key.as_str()).collect();
     let removed: HashSet<&str> = removed.iter().map(String::as_str).collect();
     let last = shown.iter().rposition(|key| removed.contains(key))?;
     let next = shown.get(last + 1).or_else(|| shown[..last].iter().rev().find(|key| !removed.contains(*key)))?;
@@ -297,7 +299,7 @@ mod tests {
             let place = |key: &str| ["ARTICLE4", "ARTICLE1", "ARTICLE3"].iter().position(|known| *known == key);
             st.items.retain(|item| place(&item.key).is_some());
             st.items.sort_by_key(|item| place(&item.key));
-            let after = |removed: &str| super::item_after_removal(st, &[removed.to_owned()]);
+            let after = |removed: &str| super::item_after_removal(st, super::Scope::All, &[removed.to_owned()]);
             assert_eq!(after("ARTICLE4").as_deref(), Some("ARTICLE1"));
             assert_eq!(after("ARTICLE3").as_deref(), Some("ARTICLE1"));
             assert_eq!(after("ARTICLE2"), None);
