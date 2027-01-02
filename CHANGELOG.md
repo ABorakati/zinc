@@ -30,6 +30,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Dates are easier to enter:** the item pane now has separate fields for the day, the month and the year. The year alone is enough, and `94` becomes 1994. You can also paste a whole date. If a date such as `03/04/2024` can be read in two ways, click it to choose the right one. For "in press" or "Spring 2026", click the pencil to write the date as text.
 - **Format and style menus in the Citation Manager:** two menus replace the rows of buttons, in the window and in the sidebar. The style menu has a search, your last three styles and all styles on this computer. `Alt+S` opens it.
 - **The Citation Manager remembers its options:** the style, format, tab, pin, sidebar or window, and the size and place of the window are the same after a restart, also when you use it with Zinc closed.
 - **Copy is the main button when you open the Citation Manager from Zinc:** there is usually no document to insert into. From another app it is still **Insert**.
