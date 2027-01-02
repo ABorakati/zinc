@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use gpui::Context;
 use zn_base::error::CoreResult;
 use zn_base::traits::SqlValue;
-use zn_db::library_copies::{CopyKind, ask_restore, list_copies};
+use zn_db::library_copies::{
+    CopyKind, ask_restore, copies_before_sync, delete_sync_copies, list_copies, set_copies_before_sync,
+};
 
 use super::AppState;
 use crate::types::ToastKind;
@@ -18,9 +20,58 @@ pub struct LibraryCopyRow {
     pub made: String,
     pub what: String,
     pub size: String,
+    pub bytes: u64,
+    /// Made before a sync, so turning these backups off can delete it.
+    pub before_sync: bool,
+}
+
+pub fn size_in_mb(bytes: u64) -> String {
+    format!("{} MB", bytes.div_ceil(1024 * 1024))
 }
 
 impl AppState {
+    /// Whether Zinc backs up the open library before it syncs.
+    pub fn backs_up_before_sync(&self) -> bool {
+        copies_before_sync(&*self.db).unwrap_or(true)
+    }
+
+    /// Turns the backups before a sync on or off for the open library. `delete` removes those
+    /// that are there.
+    pub fn set_backup_before_sync(&mut self, on: bool, delete: bool, cx: &mut Context<Self>) {
+        if let Err(e) = set_copies_before_sync(&*self.db, on) {
+            self.toast(
+                zn_i18n::t(zn_i18n::MsgId::StateBackupSettingNotSaved).to_string(),
+                Some(e.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        cx.notify();
+        if !delete {
+            return;
+        }
+        let library = self.db_path.clone();
+        let deleted = cx
+            .background_executor()
+            .spawn(async move { delete_sync_copies(&library) });
+        cx.spawn(async move |this, cx| {
+            let deleted = deleted.await;
+            let _ = this.update(cx, |state, cx| {
+                if let Err(e) = deleted {
+                    state.toast(
+                        zn_i18n::t(zn_i18n::MsgId::StateBackupNotDeleted).to_string(),
+                        Some(e.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The backups beside `library`, the newest first.
     pub fn library_copies(&self, library: &str) -> Vec<LibraryCopyRow> {
         if library.is_empty() || library == ":memory:" {
@@ -47,7 +98,9 @@ impl AppState {
                     CopyKind::BeforeSync => zn_i18n::t(zn_i18n::MsgId::StateBackupBeforeSync).to_string(),
                     CopyKind::BeforeRestore => zn_i18n::t(zn_i18n::MsgId::StateBackupBeforeRestore).to_string(),
                 },
-                size: format!("{} MB", copy.bytes.div_ceil(1024 * 1024)),
+                size: size_in_mb(copy.bytes),
+                bytes: copy.bytes,
+                before_sync: copy.kind == CopyKind::BeforeSync,
                 path: copy.path,
             })
             .collect()

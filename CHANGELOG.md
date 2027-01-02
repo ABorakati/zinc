@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **Turn off the daily backup (#141, @alberti42):** if you back up your library with a third-party backup solution, switch off **Make a daily backup before syncing** in **Settings > Files & Storage > Library backups**. Each daily backup is as large as your library. Zinc asks you to confirm that you have such a backup, and can delete the daily backups that are there. The list now says which backups are daily ones. Zinc still makes a backup before an update.
+
 ### Fixed
 
 - **Plugins copy text correctly on a Mac (#149, @alberti42):** letters such as "ü" came out as "√º" when a plugin copied text in Zinc started from the Finder or the Dock. Plugins now also use the citation style you chose for copying instead of always APA, and can copy the same text as **Copy Reference**.

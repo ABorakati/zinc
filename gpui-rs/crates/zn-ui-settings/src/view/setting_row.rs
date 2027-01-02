@@ -3951,11 +3951,11 @@ impl SettingsView {
                 .text_color(color)
                 .child(text)
         };
+        let switch = self.render_backup_switch(snap, theme, cx);
         let copies = &snap.disk.library_copies;
-        if copies.is_empty() {
-            return text(tr(MsgId::SettingsFilesNoBackups).to_string(), theme.muted_foreground)
-                .into_any_element();
-        }
+        let none = copies.is_empty().then(|| {
+            text(tr(MsgId::SettingsFilesNoBackups).to_string(), theme.muted_foreground)
+        });
         let asked = self
             .confirm_restore
             .as_ref()
@@ -4054,9 +4054,59 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(8.))
+            .child(switch)
             .children(question)
+            .children(none)
             .children(rows)
+            .child(
+                div()
+                    .pt(px(10.))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(text(tr(MsgId::SettingsBackupSameDisk).to_string(), theme.muted_foreground)),
+            )
             .into_any_element()
+    }
+
+    /// The switch for the backups before a sync. Turning it off asks first, in a dialog.
+    fn render_backup_switch(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let on = snap.disk.backs_up_before_sync;
+        let bytes: u64 = snap.disk.library_copies.iter().filter(|c| c.before_sync).map(|c| c.bytes).sum();
+        let size = (bytes > 0).then(|| zn_ui_state::size_in_mb(bytes));
+        let label = tr(MsgId::SettingsBackupBeforeSync);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.foreground)
+                    .child(label.clone()),
+            )
+            .child(
+                toggle_switch("settings-backup-before-sync", on, theme)
+                    .aria_label(label)
+                    .debug_selector(|| "settings-backup-before-sync".into())
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.clone().update(cx, |s, cx| {
+                            if on {
+                                let question = zn_ui_state::BackupQuestion::TurnOff { size: size.clone() };
+                                s.open_dialog = Some(ActiveDialog::ConfirmBackupChange(question));
+                                cx.notify();
+                            } else {
+                                s.set_backup_before_sync(true, false, cx);
+                            }
+                        });
+                    })),
+            )
     }
 }
 

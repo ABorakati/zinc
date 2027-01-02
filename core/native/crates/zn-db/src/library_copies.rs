@@ -16,6 +16,9 @@ use crate::migrations::{SCHEMA_HEAD, backup_stem, disk::missing_room, read_schem
 const SYNC_COPY_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP_SYNC_COPIES: usize = 2;
 
+/// In the library's `meta` table, when the person makes their own backups of it.
+const NO_SYNC_COPIES: &str = "no_backup_before_sync";
+
 /// Beside the library: the name of the copy to go back to at the next start.
 const REQUEST: &str = ".library.restore";
 
@@ -100,16 +103,45 @@ pub fn finish_copy(partial: &Path, copy: &Path) -> std::io::Result<()> {
     std::fs::rename(partial, copy)
 }
 
+/// Whether the library is copied before a sync. It is, unless the person turned this off.
+pub fn copies_before_sync(db: &dyn SqlBackend) -> CoreResult<bool> {
+    let off = db.query_rows("SELECT 1 FROM meta WHERE name = ?", &[SqlValue::Text(NO_SYNC_COPIES.to_owned())])?;
+    Ok(off.is_empty())
+}
+
+pub fn set_copies_before_sync(db: &dyn SqlBackend, on: bool) -> CoreResult<()> {
+    let sql = if on {
+        "DELETE FROM meta WHERE name = ?"
+    } else {
+        "INSERT OR REPLACE INTO meta(name, value) VALUES(?, '1')"
+    };
+    db.execute(sql, &[SqlValue::Text(NO_SYNC_COPIES.to_owned())]).map(|_| ())
+}
+
+/// Deletes the copies made before a sync. Those from an upgrade or a restore stay. One that cannot be
+/// deleted does not keep the others.
+pub fn delete_sync_copies(library: &str) -> CoreResult<()> {
+    let mut result = Ok(());
+    for copy in list_copies(library).into_iter().filter(|copy| copy.kind == CopyKind::BeforeSync) {
+        if let Err(e) = std::fs::remove_file(&copy.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            result = Err(CoreError::Io(format!("{} could not be deleted: {e}", copy.path.display())));
+        }
+    }
+    result
+}
+
 /// Copies the library before a sync with zotero.org changes it: always before the first sync, then
-/// once a day. An error means that there is no copy, and the sync must not start. `making` is
-/// called when a copy is made.
+/// once a day, unless the person turned this off. An error means that there is no copy, and the
+/// sync must not start. `making` is called when a copy is made.
 pub fn copy_before_sync(
     db: &dyn SqlBackend,
     library: &str,
     making: impl FnOnce(),
 ) -> CoreResult<Option<PathBuf>> {
     let empty = db.query_rows("SELECT 1 FROM items UNION ALL SELECT 1 FROM collections LIMIT 1", &[])?.is_empty();
-    if !Path::new(library).is_file() || empty {
+    if !Path::new(library).is_file() || empty || !copies_before_sync(db)? {
         return Ok(None);
     }
     let made_by_sync = |copy: &LibraryCopy| copy.kind == CopyKind::BeforeSync;
@@ -222,12 +254,18 @@ fn restore(library: &str, copy: &Path) -> CoreResult<()> {
     }
     // Prepare everything beside the library, so the swap itself is only renames.
     let incoming = beside(Path::new(library), ".restoring");
+    // Whether Zinc copies the library before a sync is the choice of today, not the one in the copy. A
+    // damaged library cannot tell it.
+    let copies = RusqliteBackend::open_readonly(library).and_then(|db| copies_before_sync(&db)).ok();
     let prepared = (|| {
         std::fs::copy(copy, &incoming).map_err(|e| failed("the copy could not be read", &e))?;
         let db = RusqliteBackend::open_file(&incoming.to_string_lossy())?;
         // The next sync would repeat what the person goes back from, so they start it themselves.
         db.execute("INSERT OR REPLACE INTO sync_state(name, value) VALUES('mode', 'off')", &[])?;
         db.execute("DELETE FROM sync_state WHERE name = 'zotero_local_on'", &[])?;
+        if let Some(on) = copies {
+            set_copies_before_sync(&db, on)?;
+        }
         db.execute_batch("PRAGMA journal_mode = DELETE")
     })();
     let clean_up = |e: CoreError| {
@@ -436,6 +474,38 @@ mod tests {
     }
 
     #[test]
+    fn no_copy_is_made_when_the_person_makes_their_own() {
+        let home = Home::new("own-backups");
+        let library = home.library();
+        let db = RusqliteBackend::open_library(&library).unwrap();
+        add(&db, "ITEM0001");
+        let sync = || copy_before_sync(&db, &library, || {}).unwrap();
+        let of_an_upgrade = folder(&library).join("library.backup-v1-to-v2-20260101-000000-000.sqlite");
+        std::fs::write(&of_an_upgrade, "x").unwrap();
+        assert!(copies_before_sync(&db).unwrap());
+        let copy = sync().unwrap();
+
+        set_copies_before_sync(&db, false).unwrap();
+        assert!(!copies_before_sync(&db).unwrap());
+        assert!(copy.exists(), "turning it off deletes nothing");
+        // A folder cannot be deleted like a file. Zinc says so, and deletes the others.
+        let stuck = beside(&copy.with_extension(""), "-stuck.sqlite");
+        std::fs::create_dir(&stuck).unwrap();
+        let error = delete_sync_copies(&library).unwrap_err().to_string();
+        assert!(error.contains("-stuck.sqlite could not be deleted"), "{error}");
+        assert!(!copy.exists() && of_an_upgrade.exists());
+        std::fs::remove_dir(&stuck).unwrap();
+        delete_sync_copies(&library).unwrap();
+        // Also with no room on the disk, which otherwise keeps a sync from starting.
+        FREE_BYTES.set(Some(0));
+        assert!(sync().is_none());
+        FREE_BYTES.set(None);
+
+        set_copies_before_sync(&db, true).unwrap();
+        assert!(sync().is_some());
+    }
+
+    #[test]
     fn going_back_to_a_copy_keeps_both_libraries_and_pauses_sync() {
         let home = Home::new("restore");
         let library = home.library();
@@ -466,6 +536,30 @@ mod tests {
         ask_restore(&library, &aside.path).unwrap();
         restore_if_asked(&library).unwrap();
         assert_eq!(keys(&library), ["ITEM0002"]);
+    }
+
+    #[test]
+    fn going_back_to_a_copy_keeps_the_choice_about_backups() {
+        let home = Home::new("restore-choice");
+        let library = home.library();
+        let db = RusqliteBackend::open_library(&library).unwrap();
+        add(&db, "ITEM0001");
+        let made_while_on = copy_before_sync(&db, &library, || {}).unwrap().unwrap();
+        set_copies_before_sync(&db, false).unwrap();
+        drop(db);
+        let go_back = |copy: &Path| {
+            ask_restore(&library, copy).unwrap();
+            restore_if_asked(&library).unwrap();
+            RusqliteBackend::open_library(&library).unwrap()
+        };
+        let db = go_back(&made_while_on);
+        assert!(!copies_before_sync(&db).unwrap());
+
+        set_copies_before_sync(&db, true).unwrap();
+        drop(db);
+        // The library that the first restore replaced was made while the backups were off.
+        let made_while_off = list_copies(&library).into_iter().find(|c| c.kind == CopyKind::BeforeRestore).unwrap();
+        assert!(copies_before_sync(&go_back(&made_while_off.path)).unwrap());
     }
 
     #[test]

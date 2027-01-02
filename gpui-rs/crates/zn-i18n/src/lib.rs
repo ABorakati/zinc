@@ -1857,6 +1857,8 @@ mod tests {
             backup_no_dir.as_ref(),
             "Make a backup first: close Zotero, then copy the whole Zotero data folder to another place."
         );
+        let copy = t(MsgId::DialogFirstSyncZoteroOrgCopy);
+        let local_copy = t(MsgId::DialogFirstSyncLocalZoteroCopy);
         let backup_with_dir = tf(
             MsgId::DialogFirstSyncBackupWithDir,
             &[("folder", Arg::Ltr("/home/zotero"))],
@@ -1866,13 +1868,13 @@ mod tests {
             "Make a backup first: close Zotero, then copy the whole Zotero data folder (/home/zotero) to another place."
         );
         assert_eq!(
-            tf(MsgId::DialogFirstSyncZoteroOrgNoPush, &[("backup", Arg::Text(&backup_no_dir))]),
+            tf(MsgId::DialogFirstSyncZoteroOrgNoPush, &[("copy", Arg::Text(&copy)), ("backup", Arg::Text(&backup_no_dir))]),
             format!(
                 "Sending is off, so for now this only changes your library in Zinc.\n\nZinc copies its own library before it syncs, but going back to that copy does not undo changes on zotero.org.\n\n{backup_no_dir}"
             )
         );
         assert_eq!(
-            tf(MsgId::DialogFirstSyncZoteroOrgPush, &[("backup", Arg::Text(&backup_with_dir))]),
+            tf(MsgId::DialogFirstSyncZoteroOrgPush, &[("copy", Arg::Text(&copy)), ("backup", Arg::Text(&backup_with_dir))]),
             format!(
                 "What you change or delete in Zinc is also changed or deleted on zotero.org, and then in Zotero on all your computers. This includes your group libraries, where it changes for the other members too.\n\nZinc copies its own library before it syncs, but going back to that copy does not undo changes on zotero.org.\n\n{backup_with_dir}"
             )
@@ -1887,13 +1889,13 @@ mod tests {
                 tp(
                     MsgId::DialogFirstSyncZoteroOrgPushWaiting,
                     n,
-                    &[("count", Arg::Int(n)), ("backup", Arg::Text(&backup_no_dir))],
+                    &[("count", Arg::Int(n)), ("copy", Arg::Text(&copy)), ("backup", Arg::Text(&backup_no_dir))],
                 ),
                 expected
             );
         }
         assert_eq!(
-            tf(MsgId::DialogFirstSyncLocalZoteroBody, &[("backup", Arg::Text(&backup_no_dir))]),
+            tf(MsgId::DialogFirstSyncLocalZoteroBody, &[("copy", Arg::Text(&local_copy)), ("backup", Arg::Text(&backup_no_dir))]),
             format!(
                 "Changes and deletions made in Zotero will also be made in your library in Zinc. Zinc copies its library first, so you can go back.\n\nZinc only reads Zotero's library. Writing into it is a separate switch, and it starts off.\n\n{backup_no_dir}"
             )

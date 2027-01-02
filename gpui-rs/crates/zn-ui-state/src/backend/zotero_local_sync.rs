@@ -752,7 +752,8 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
     let Some(first) = turn() else { return };
     let svc = build_service(&db, &cfg.data_dir, cfg.probe);
     drop(first);
-    // Nothing from Zotero is put into a library that has no recent backup.
+    // Nothing from Zotero is put into a library that has no recent backup, unless the person makes
+    // their own.
     let back_up = || copy_before_sync(&db, &cfg.db_path, || {});
     let zotero_db = Path::new(&cfg.data_dir).join("zotero.sqlite");
 
