@@ -21,6 +21,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **"is empty" and "is not empty" in Advanced Search (#168, @alberti42):** these conditions were left out when a search ran, was shown or saved. A search for papers without a DOI did not run, and together with other conditions they had no effect.
 - **Highlights in the PDF reader (#166, @alberti42):** in some PDFs, a highlight covered the text under it when the page was small, and single letters at its edge on a larger page. Now the text stays readable.
 - **Ranges and approximate dates:** importing from CSL JSON kept only the first year of "2019–2021" and dropped "circa". Both stay now, also in citations, and so do years BC.
 - **Every date field of Zotero 11:** the original date of a reprint and the dates of patents and laws are read and written the way Zotero 11 stores them.

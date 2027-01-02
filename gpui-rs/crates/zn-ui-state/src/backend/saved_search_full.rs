@@ -220,14 +220,16 @@ pub fn editor_operator(op: Operator) -> &'static str {
     }
 }
 
-/// Convert editor rows into engine conditions, dropping blank values.
+/// Whether the row is filled in. "is empty" and "is not empty" need no value.
+fn is_complete(row: &SavedSearchCondition) -> bool {
+    !row.value.trim().is_empty() || canonical_operator(&row.operator).is_some_and(Operator::is_valueless)
+}
+
+/// Convert editor rows into engine conditions, dropping the rows that are not filled in.
 pub fn to_conditions(rows: &[SavedSearchCondition]) -> CoreResult<Vec<SearchCondition>> {
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
+    for row in rows.iter().filter(|row| is_complete(row)) {
         let value = row.value.trim();
-        if value.is_empty() {
-            continue;
-        }
         let operator = canonical_operator(&row.operator).ok_or_else(|| {
             CoreError::http(400, format!("unknown search operator: {}", row.operator))
         })?;
@@ -422,7 +424,7 @@ impl AppState {
         };
         let active: Vec<SavedSearchCondition> = conditions
             .into_iter()
-            .filter(|c| !c.value.trim().is_empty())
+            .filter(is_complete)
             .map(|mut c| {
                 c.value = c.value.trim().to_owned();
                 c
@@ -600,7 +602,7 @@ impl AppState {
     ) {
         let active: Vec<SavedSearchCondition> = conditions
             .into_iter()
-            .filter(|c| !c.value.trim().is_empty())
+            .filter(is_complete)
             .map(|mut c| {
                 c.value = c.value.trim().to_owned();
                 c
@@ -812,6 +814,9 @@ pub fn format_condition_summary(
     let canonical = canonical_operator(&cond.operator);
     let trimmed = cond.value.trim();
 
+    if canonical.is_some_and(Operator::is_valueless) {
+        return format!("{field_lbl} {op_lbl}");
+    }
     if canonical == Some(Operator::IsInTheLast) {
         let (n, unit) = parse_period(trimmed);
         if !n.is_empty() {
