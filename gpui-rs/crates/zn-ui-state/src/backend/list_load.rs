@@ -885,6 +885,11 @@ impl AppState {
         } else {
             if !semantic {
                 self.reconcile_selection();
+                if let Some(primary) = self.primary_selected.as_deref()
+                    && let Some(idx) = self.items.iter().position(|item| item.key == primary)
+                {
+                    self.focus_index = idx;
+                }
             }
             if outcome.selected_detail_fetched {
                 if self.primary_selected == outcome.primary_selected {
@@ -1008,6 +1013,7 @@ impl AppState {
     }
 
     pub fn reload_all_sync(&mut self) {
+        self.clear_pending_library_reload();
         self.list_load.changed = ChangedItems::Any;
         self.reload_all_changed_sync();
     }
@@ -1041,6 +1047,7 @@ impl AppState {
 
     /// [`Self::reload_all_async`] after [`Self::items_changed`].
     pub(super) fn reload_all_changed_async(&mut self, cx: &mut Context<Self>) {
+        self.clear_pending_library_reload();
         #[cfg(target_arch = "wasm32")]
         {
             self.reload_all_changed_sync();
@@ -1605,6 +1612,7 @@ impl AppState {
     }
 
     pub fn reload_items_sync(&mut self) {
+        self.clear_pending_library_reload();
         self.list_load.changed = ChangedItems::Any;
         self.reload_changed_items_sync();
     }
@@ -1782,6 +1790,7 @@ impl AppState {
     }
 
     pub fn set_view(&mut self, view: LibraryView, cx: &mut Context<Self>) {
+        self.clear_pending_library_reload();
         if let LibraryView::Collection(ref key) = view {
             self.record_recent_collection(key);
         }
@@ -1833,6 +1842,7 @@ impl AppState {
     /// Switch active library and view in one atomic transition, avoiding double reloads when
     /// navigating between My Library and group libraries.
     pub fn switch_library(&mut self, library_id: i64, view: LibraryView, cx: &mut Context<Self>) {
+        self.clear_pending_library_reload();
         if self.library_id == library_id {
             self.set_view(view, cx);
             return;

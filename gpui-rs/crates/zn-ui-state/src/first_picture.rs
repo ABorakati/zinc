@@ -44,7 +44,7 @@ pub fn shown() {
 }
 
 /// Wait for the first picture, on a thread that works in the background. Returns at once later on.
-pub(crate) fn wait() {
+pub fn wait() {
     GATE.wait(LONGEST_WAIT);
 }
 

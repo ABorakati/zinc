@@ -593,9 +593,9 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         id: "general.reopen_tabs",
         section: SectionId::General,
         group: Some("Window"),
-        label: "Reopen tabs at the start",
-        description: Some("Open the papers, notes and library tabs that were open when you last used Zinc."),
-        keywords: &["tabs", "restore", "session", "start", "startup", "last", "previous", "reopen"],
+        label: "Reopen windows and tabs at the start",
+        description: Some("Open the windows, papers, notes and library tabs that were open when you last used Zinc."),
+        keywords: &["windows", "tabs", "restore", "session", "start", "startup", "last", "previous", "reopen"],
     },
     SettingMeta {
         id: "general.quick_search",

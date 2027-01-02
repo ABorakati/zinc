@@ -1252,7 +1252,7 @@ impl TopBarView {
                         let tab = tab_for_key.clone();
                         let pos = point(px(120.), px(42.));
                         this.state.update(cx, |st, cx| {
-                            let items = build_tab_context_menu(st, &tab);
+                            let items = build_tab_context_menu(st, &tab, cx);
                             st.open_popup_menu(pos, 224., items, cx);
                             if let Some(open) = st.open_menu.as_mut() {
                                 open.highlight = open.items.iter().position(|it| {
@@ -1317,7 +1317,7 @@ impl TopBarView {
                         let tab = tab_for_menu.clone();
                         let pos = ev.position;
                         this.state.update(cx, |st, cx| {
-                            let items = build_tab_context_menu(st, &tab);
+                            let items = build_tab_context_menu(st, &tab, cx);
                             st.open_popup_menu(pos, 224., items, cx);
                         });
                     }),
@@ -2072,7 +2072,15 @@ impl Render for TopBarTooltip {
     }
 }
 
-fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> {
+fn build_tab_context_menu(
+    st: &AppState,
+    tab: &ActiveTab,
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(unused_variables, reason = "closed window stack is desktop-only")
+    )]
+    cx: &App,
+) -> Vec<PopupMenuItem> {
     let tab_is_pinned = st.pinned_tabs.contains(tab);
     let mut items = vec![
         menu_action(
@@ -2141,10 +2149,18 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
             MenuAction::MoveChatToSidebar(*id),
         ));
     }
-    if !st.closed_tab_history.is_empty() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let reopen_window = zn_ui_state::backend::closed_window_is_most_recent(st, cx);
+    #[cfg(target_arch = "wasm32")]
+    let reopen_window = false;
+    if reopen_window || !st.closed_tab_history.is_empty() {
         items.push(PopupMenuItem::Separator);
         items.push(menu_action(
-            tr(MsgId::TopBarTabReopenClosed),
+            tr(if reopen_window {
+                MsgId::TopBarTabReopenClosedWindow
+            } else {
+                MsgId::TopBarTabReopenClosed
+            }),
             Some("history"),
             Some(&zn_ui_state::platform_keys("Ctrl+Shift+T")),
             false,

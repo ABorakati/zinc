@@ -106,6 +106,7 @@ impl AppState {
     pub fn show_chat_in_sidebar(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.chats.is_tab(id) {
             self.drop_chat_tab(id, cx);
+            self.maybe_load_deferred_library_tab(cx);
         }
         let Some(chat) = self.chats.get_mut(id) else {
             return;
@@ -153,6 +154,7 @@ impl AppState {
         };
         if tab {
             self.drop_chat_tab(id, cx);
+            self.maybe_load_deferred_library_tab(cx);
         }
         self.chats.leave_sidebar(id, ChatPlace::Closed { tab });
         if chat.title.is_empty() {
@@ -164,6 +166,7 @@ impl AppState {
                 reader_info: None,
                 note_info: None,
                 library_info: None,
+                closed_at: 0,
             });
             let is_closed = |c: &ChatInfo| matches!(c.place, ChatPlace::Closed { .. });
             let mut closed = self.chats.list.iter().filter(|c| is_closed(c)).count();
@@ -209,6 +212,7 @@ impl AppState {
         for id in self.chats.list.iter().map(|chat| chat.id).collect::<Vec<_>>() {
             self.drop_chat_tab(id, cx);
         }
+        self.maybe_load_deferred_library_tab(cx);
         self.chats.list.clear();
         self.chats.shown = None;
         self.closed_tab_history.retain(|entry| !matches!(entry.tab, ActiveTab::Chat(_)));

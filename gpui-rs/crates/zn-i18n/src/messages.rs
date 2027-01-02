@@ -1426,8 +1426,8 @@ define_messages! {
     SetRowGeneralMenubarDesc => { key: "settings.row.general.menubar.desc", en: "Display the classic menu strip at the top of the window." },
     SetRowGeneralAskBeforeTrashLbl => { key: "settings.row.general.ask_before_trash.label", en: "Ask before moving to the Trash" },
     SetRowGeneralAskBeforeTrashDesc => { key: "settings.row.general.ask_before_trash.desc", en: "Zinc asks before it moves an item, attachment or note to the Trash. When this is off, it asks only for several items at once. Shift+Delete never asks." },
-    SetRowGeneralReopenTabsLbl => { key: "settings.row.general.reopen_tabs.label", en: "Reopen tabs at the start" },
-    SetRowGeneralReopenTabsDesc => { key: "settings.row.general.reopen_tabs.desc", en: "Open the papers, notes and library tabs that were open when you last used Zinc." },
+    SetRowGeneralReopenTabsLbl => { key: "settings.row.general.reopen_tabs.label", en: "Reopen windows and tabs at the start" },
+    SetRowGeneralReopenTabsDesc => { key: "settings.row.general.reopen_tabs.desc", en: "Open the windows, papers, notes and library tabs that were open when you last used Zinc." },
     SetRowGeneralCustomTitlebarLbl => { key: "settings.row.general.custom_titlebar.label", en: "Themed window title bar" },
     SetRowGeneralCustomTitlebarDesc => { key: "settings.row.general.custom_titlebar.desc", en: "Merge the window title bar and window controls into Zinc's top bar so they match your active theme." },
     SetRowGeneralQuickSearchLbl => { key: "settings.row.general.quick_search.label", en: "Quick search mode" },
@@ -2728,6 +2728,7 @@ define_messages! {
     TopBarTabSwapSplit => { key: "topbar.tab.swap_split", en: "Swap Split Panes" },
     TopBarTabCloseSplit => { key: "topbar.tab.close_split", en: "Close Split View" },
     TopBarTabReopenClosed => { key: "topbar.tab.reopen_closed", en: "Reopen Closed Tab" },
+    TopBarTabReopenClosedWindow => { key: "topbar.tab.reopen_closed_window", en: "Reopen Closed Window" },
     TopBarTabClose => { key: "topbar.tab.close", en: "Close Tab" },
 
     // Remaining zn-ui-chrome surfaces: advanced search, document scanner, duplicates merge, export, import, first-run wizard, edge cite sidebar, and integration dialog

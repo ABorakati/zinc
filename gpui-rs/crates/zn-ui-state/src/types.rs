@@ -73,6 +73,9 @@ pub struct LibraryTabInfo {
     pub title: String,
     pub library_id: i64,
     pub view: LibraryView,
+    pub filter_query: String,
+    pub qmode: QuickSearchMode,
+    pub selected_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +85,7 @@ pub struct ClosedTabEntry {
     pub reader_info: Option<ReaderTabInfo>,
     pub note_info: Option<NoteTabInfo>,
     pub library_info: Option<LibraryTabInfo>,
+    pub closed_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +108,7 @@ pub struct SharedFieldSummary {
     pub state: SharedFieldValue,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LibraryView {
     MyLibrary,
@@ -116,7 +120,7 @@ pub enum LibraryView {
     SavedSearch(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum QuickSearchMode {
     #[default]

@@ -18,7 +18,7 @@ pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1320.0, 804.0);
 const MIN_VISIBLE_FRACTION: f32 = 0.5;
 
 /// Whether the window was a normal window, maximized, or full screen.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowFrameState {
     #[default]

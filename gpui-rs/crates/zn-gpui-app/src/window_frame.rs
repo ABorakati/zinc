@@ -73,8 +73,8 @@ pub fn can_position_windows(cx: &App) -> bool {
     cx.compositor_name() != "Wayland"
 }
 
-/// Copies the window's current frame into `state`; true when it changed.
-fn record_frame(state: &Entity<AppState>, window: &Window, cx: &mut App) -> bool {
+/// Reads the window's current bounds, state, and display UUID as a [`SavedWindowFrame`].
+pub fn capture_frame(window: &Window, cx: &App) -> Option<SavedWindowFrame> {
     let (bounds, frame_state) = match window.window_bounds() {
         WindowBounds::Windowed(b) => (b, WindowFrameState::Windowed),
         WindowBounds::Maximized(b) => (b, WindowFrameState::Maximized),
@@ -84,7 +84,12 @@ fn record_frame(state: &Entity<AppState>, window: &Window, cx: &mut App) -> bool
         .display(cx)
         .and_then(|d| d.uuid().ok())
         .map(|u| u.to_string());
-    let Some(frame) = SavedWindowFrame::new(to_rect(bounds), frame_state, display) else {
+    SavedWindowFrame::new(to_rect(bounds), frame_state, display)
+}
+
+/// Copies the window's current frame into `state`; true when it changed.
+pub fn record_frame(state: &Entity<AppState>, window: &Window, cx: &mut App) -> bool {
+    let Some(frame) = capture_frame(window, cx) else {
         return false;
     };
     state.update(cx, |st, _| {
@@ -147,7 +152,10 @@ pub fn track_window_frame(
                 // Replacing the task drops (cancels) the previous one, so only the last move saves.
                 let task = cx.spawn(async move |_, cx| {
                     cx.background_executor().timer(SAVE_DELAY).await;
-                    cx.update(|cx| st.read(cx).save_prefs_now());
+                    cx.update(|cx| {
+                        st.read(cx).save_prefs_now();
+                        crate::window_session::on_window_frame_changed(&st, cx);
+                    });
                 });
                 *pending_moves.borrow_mut() = Some(task);
             });
@@ -176,4 +184,32 @@ pub fn track_window_frame(
         }
         remember_for_starter(&state, cx);
     })
+}
+
+/// Tracks a secondary library window's position, size, and display in its own `AppState` and
+/// updates the saved multi-window session after moves settle, without overwriting the main
+/// window's frame in `prefs.json`.
+pub fn track_secondary_window_frame(
+    window: &WindowHandle<ZincApp>,
+    state: Entity<AppState>,
+    cx: &mut App,
+) {
+    let pending: Rc<RefCell<Option<Task<()>>>> = Rc::default();
+    let st = state.clone();
+    let _ = window.update(cx, move |_, window, cx| {
+        cx.observe_window_bounds(window, move |_, window, cx| {
+            zn_ui_theme::hot_call(|| {
+                if !record_frame(&st, window, cx) {
+                    return;
+                }
+                let st = st.clone();
+                let task = cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(SAVE_DELAY).await;
+                    cx.update(|cx| crate::window_session::on_window_frame_changed(&st, cx));
+                });
+                *pending.borrow_mut() = Some(task);
+            });
+        })
+        .detach();
+    });
 }

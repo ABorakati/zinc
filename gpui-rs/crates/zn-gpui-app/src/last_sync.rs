@@ -50,10 +50,12 @@ pub fn quit(cx: &mut App) {
         for window in &windows {
             let _ = window.update(cx, |view, _, cx| view.flush_pending_edits(cx));
         }
+        crate::window_session::prepare_for_quit(cx);
         if !wait(cx) {
             end(cx);
             return;
         }
+        crate::window_session::unregister_all_reader_windows(cx);
         for window in windows {
             let view = window.update(cx, |view, window, cx| {
                 view.close_edge_cite_windows(cx);
@@ -90,6 +92,7 @@ pub(crate) fn wait(cx: &mut App) -> bool {
                 // The person opened Zinc again meanwhile.
                 if open_main_window_count(cx) > 0 {
                     explicit_quit.store(false, Ordering::SeqCst);
+                    crate::window_session::cancel_quit(cx);
                     cx.set_quit_mode(QuitMode::Default);
                     cx.set_global(LastSync::new(state.clone(), explicit_quit.clone()));
                     state.update(cx, |st, _| st.stays_after_all(noted == Some(true)));

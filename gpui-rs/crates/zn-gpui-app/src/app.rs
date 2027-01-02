@@ -864,6 +864,23 @@ pub fn open_main_window_count(cx: &App) -> usize {
     opening + open.filter(|w| w.downcast::<ZincApp>().is_some()).count()
 }
 
+/// Options for opening an additional independent main library window.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SecondaryWindowOptions {
+    pub db_path: Option<String>,
+    pub is_demo: bool,
+    pub theme_tokens: ThemeTokens,
+    /// Saved bounds, display, and maximized/fullscreen state to restore; `None` cascades from an
+    /// open window.
+    pub saved_frame: Option<zn_ui_state::window_frame::SavedWindowFrame>,
+    /// Saved tabs, split view, and library tab state to restore before the view renders.
+    pub saved_window: Option<zn_ui_state::backend::SavedWindow>,
+    /// When `true`, restore tabs in the strip but keep the Library tab in front (after a crash).
+    pub after_crash: bool,
+    pub focus: bool,
+    pub minimize: bool,
+}
+
 /// Open an additional independent main library window with its own `AppState`, tabs,
 /// column/search/item-pane settings, and `ZincApp` view.
 #[cfg(not(target_arch = "wasm32"))]
@@ -874,6 +891,40 @@ pub fn open_secondary_main_window(
     cx: &mut App,
     then: impl FnOnce(anyhow::Result<gpui::WindowHandle<ZincApp>>, &mut App) + 'static,
 ) -> anyhow::Result<Task<()>> {
+    open_secondary_main_window_with(
+        SecondaryWindowOptions {
+            db_path,
+            is_demo,
+            theme_tokens,
+            saved_frame: None,
+            saved_window: None,
+            after_crash: false,
+            focus: true,
+            minimize: false,
+        },
+        cx,
+        then,
+    )
+}
+
+/// Open an additional independent main library window, optionally restoring a saved frame and
+/// saved tabs/library state.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_secondary_main_window_with(
+    options: SecondaryWindowOptions,
+    cx: &mut App,
+    then: impl FnOnce(anyhow::Result<gpui::WindowHandle<ZincApp>>, &mut App) + 'static,
+) -> anyhow::Result<Task<()>> {
+    let SecondaryWindowOptions {
+        db_path,
+        is_demo,
+        theme_tokens,
+        saved_frame,
+        saved_window,
+        after_crash,
+        focus,
+        minimize,
+    } = options;
     let use_sync_open = is_demo
         || db_path
             .as_deref()
@@ -887,59 +938,84 @@ pub fn open_secondary_main_window(
         (initial_state.custom_titlebar, initial_state.show_menubar);
     cx.set_global(theme_tokens);
     let new_state = cx.new(|_| initial_state);
-    new_state.update(cx, |s, _| s.active_custom_titlebar = custom_titlebar);
-
-    let anchor_window = cx
-        .active_window()
-        .filter(|w| w.downcast::<ZincApp>().is_some())
-        .or_else(|| {
-            cx.windows()
-                .into_iter()
-                .find(|w| w.downcast::<ZincApp>().is_some())
-        });
-    let (base_bounds, display_id, display_visible) = anchor_window
-        .and_then(|w| {
-            w.update(cx, |_, window, cx| {
-                let disp = window.display(cx);
-                let id = disp.as_ref().map(|d| d.id());
-                let visible = disp.as_ref().map(|d| d.visible_bounds());
-                (window.bounds(), id, visible)
-            })
-            .ok()
-        })
-        .unwrap_or_else(|| {
-            (
-                gpui::Bounds::centered(None, gpui::size(px(1280.), px(820.)), cx),
-                None,
-                None,
-            )
-        });
-    let mut width_f = f32::from(base_bounds.size.width).max(WINDOW_MIN_SIZE.0);
-    let mut height_f = f32::from(base_bounds.size.height).max(WINDOW_MIN_SIZE.1);
-    if let Some(vis) = display_visible {
-        width_f = width_f.min(f32::from(vis.size.width).max(WINDOW_MIN_SIZE.0));
-        height_f = height_f.min(f32::from(vis.size.height).max(WINDOW_MIN_SIZE.1));
-    }
-    let offset = 32.0;
-    let mut ox = f32::from(base_bounds.origin.x) + offset;
-    let mut oy = f32::from(base_bounds.origin.y) + offset;
-    if let Some(vis) = display_visible {
-        let min_x = f32::from(vis.origin.x);
-        let min_y = f32::from(vis.origin.y);
-        let max_x = (min_x + f32::from(vis.size.width) - width_f).max(min_x);
-        let max_y = (min_y + f32::from(vis.size.height) - height_f).max(min_y);
-        if ox > max_x || oy > max_y {
-            ox = min_x + offset;
-            oy = min_y + offset;
+    new_state.update(cx, |s, cx| {
+        s.is_secondary_window = true;
+        s.active_custom_titlebar = custom_titlebar;
+        if let Some(frame) = saved_frame.as_ref() {
+            s.window_frame = Some(frame.clone());
         }
-        ox = ox.clamp(min_x, max_x);
-        oy = oy.clamp(min_y, max_y);
-    }
-    let bounds = gpui::WindowBounds::Windowed(gpui::Bounds::new(
-        gpui::point(px(ox), px(oy)),
-        gpui::size(px(width_f), px(height_f)),
-    ));
+        if let Some(saved) = saved_window {
+            s.restore_saved_window(saved, after_crash, cx);
+        }
+    });
 
+    let (bounds, display_id) = if let Some(frame) = saved_frame.as_ref() {
+        let (bounds, display_id, _) = crate::window_frame::initial_window_bounds(
+            Some(frame),
+            zn_ui_state::window_frame::LaunchRequest {
+                width: None,
+                height: None,
+                min_size: WINDOW_MIN_SIZE,
+                can_position: crate::window_frame::can_position_windows(cx),
+            },
+            cx,
+        );
+        (bounds, display_id)
+    } else {
+        let anchor_window = cx
+            .active_window()
+            .filter(|w| w.downcast::<ZincApp>().is_some())
+            .or_else(|| {
+                cx.windows()
+                    .into_iter()
+                    .find(|w| w.downcast::<ZincApp>().is_some())
+            });
+        let (base_bounds, display_id, display_visible) = anchor_window
+            .and_then(|w| {
+                w.update(cx, |_, window, cx| {
+                    let disp = window.display(cx);
+                    let id = disp.as_ref().map(|d| d.id());
+                    let visible = disp.as_ref().map(|d| d.visible_bounds());
+                    (window.bounds(), id, visible)
+                })
+                .ok()
+            })
+            .unwrap_or_else(|| {
+                (
+                    gpui::Bounds::centered(None, gpui::size(px(1280.), px(820.)), cx),
+                    None,
+                    None,
+                )
+            });
+        let mut width_f = f32::from(base_bounds.size.width).max(WINDOW_MIN_SIZE.0);
+        let mut height_f = f32::from(base_bounds.size.height).max(WINDOW_MIN_SIZE.1);
+        if let Some(vis) = display_visible {
+            width_f = width_f.min(f32::from(vis.size.width).max(WINDOW_MIN_SIZE.0));
+            height_f = height_f.min(f32::from(vis.size.height).max(WINDOW_MIN_SIZE.1));
+        }
+        let offset = 32.0;
+        let mut ox = f32::from(base_bounds.origin.x) + offset;
+        let mut oy = f32::from(base_bounds.origin.y) + offset;
+        if let Some(vis) = display_visible {
+            let min_x = f32::from(vis.origin.x);
+            let min_y = f32::from(vis.origin.y);
+            let max_x = (min_x + f32::from(vis.size.width) - width_f).max(min_x);
+            let max_y = (min_y + f32::from(vis.size.height) - height_f).max(min_y);
+            if ox > max_x || oy > max_y {
+                ox = min_x + offset;
+                oy = min_y + offset;
+            }
+            ox = ox.clamp(min_x, max_x);
+            oy = oy.clamp(min_y, max_y);
+        }
+        let bounds = gpui::WindowBounds::Windowed(gpui::Bounds::new(
+            gpui::point(px(ox), px(oy)),
+            gpui::size(px(width_f), px(height_f)),
+        ));
+        (bounds, display_id)
+    };
+
+    let explicit_quit = crate::window_session::explicit_quit_flag(cx);
     let state_view = new_state.clone();
     let attempt = Attempt::new(
         gpui::WindowOptions {
@@ -952,33 +1028,47 @@ pub fn open_secondary_main_window(
             window_min_size: Some(gpui::size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
             window_decorations: Some(build_window_decorations(custom_titlebar)),
             tabbing_identifier: Some("org.zinc.app.main".to_owned()),
-            focus: true,
-            show: true,
+            focus: focus && !minimize,
+            show: !minimize || cfg!(target_os = "macos"),
             ..Default::default()
         },
-        move |_window, cx| cx.new(|cx| ZincApp::new(state_view, cx)),
+        move |_window, cx| {
+            cx.new(|cx| {
+                let mut app = ZincApp::new(state_view, cx);
+                if let Some(flag) = explicit_quit {
+                    app.set_explicit_quit_flag(flag);
+                }
+                app
+            })
+        },
     );
     Ok(open_counted_main_window(
         vec![attempt],
         cx,
         move |opened, cx| {
             if let Ok(handle) = &opened {
-                wire_secondary_main_window(handle, new_state, cx);
+                wire_secondary_main_window(handle, new_state, focus, minimize, cx);
             }
             then(opened, cx);
         },
     ))
 }
 
-/// Appearance, closing and focus of a window [`open_secondary_main_window`] has opened.
+/// Appearance, closing, background hydration polling, and focus of a window
+/// [`open_secondary_main_window`] has opened.
 #[cfg(not(target_arch = "wasm32"))]
 fn wire_secondary_main_window(
     handle: &gpui::WindowHandle<ZincApp>,
     new_state: Entity<AppState>,
+    focus: bool,
+    minimize: bool,
     cx: &mut App,
 ) {
+    let win_id = crate::window_session::register_window(handle, new_state.clone(), true, cx);
+    start_secondary_hydration_poller(&new_state, cx);
     let state_obs_init = new_state.clone();
-    let state_close = new_state;
+    let state_close = new_state.clone();
+    let state_tray = new_state;
     let _ = handle.update(cx, |view, window, cx| {
         let appearance = window.appearance();
         state_obs_init.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
@@ -1003,26 +1093,85 @@ fn wire_secondary_main_window(
         .detach();
 
         let app_view = cx.entity().downgrade();
-        let should_close: CloseRequest = Rc::new(move |_window, cx| {
+        let should_close: CloseRequest = Rc::new(move |window, cx| {
             hot_call(|| {
-                let _ = app_view.update(cx, |view, cx| view.flush_pending_edits(cx));
-                state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
-                if open_main_window_count(cx) <= 1 {
-                    state_close.update(cx, |st, _| st.stop_services());
-                }
-                true
+                crate::desktop::close_secondary_main_window_request(
+                    win_id,
+                    app_view.clone(),
+                    state_close.clone(),
+                    window,
+                    cx,
+                )
             })
         });
         view.set_close_request(should_close.clone());
         window.on_window_should_close(cx, move |window, cx| should_close(window, cx));
 
-        let fh = view.focus_handle(cx);
-        window.focus(&fh, cx);
-        window.activate_window();
-        state_obs_init.update(cx, |s, cx| s.note_window_activated(cx));
+        if minimize {
+            window.minimize_window();
+            let open = open_main_window_count(cx);
+            state_tray.update(cx, |st, cx| {
+                st.set_main_windows(open, Some(true));
+                st.sync_reader_page_registry(cx);
+            });
+        } else {
+            let fh = view.focus_handle(cx);
+            window.focus(&fh, cx);
+            if focus {
+                window.activate_window();
+                state_obs_init.update(cx, |s, cx| s.note_window_activated(cx));
+            } else {
+                state_obs_init.update(cx, |s, cx| s.sync_reader_page_registry(cx));
+            }
+        }
     });
     crate::win_native::apply_window_icon();
     crate::sync_native_window_theme(cx.global::<ThemeTokens>());
+}
+
+/// Drains `AppState::open_fast`'s background item/collection-count hydration and on-demand tag
+/// loads for a secondary library window, stopping automatically with zero idle wakeups once done.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_secondary_hydration_poller(state: &Entity<AppState>, cx: &mut App) {
+    let polling = Rc::new(std::cell::Cell::new(false));
+    let spawn_if_needed = {
+        let polling = polling.clone();
+        move |state: &Entity<AppState>, cx: &mut App| {
+            if polling.get() || !state.read(cx).has_pending_secondary_hydration() {
+                return;
+            }
+            polling.set(true);
+            let polling_task = polling.clone();
+            let state_weak = state.downgrade();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(40))
+                        .await;
+                    let keep_going = cx.update(|cx| {
+                        let Some(state) = state_weak.upgrade() else {
+                            polling_task.set(false);
+                            return false;
+                        };
+                        let more = state.update(cx, |st, cx| st.poll_secondary_window(cx));
+                        if !more {
+                            polling_task.set(false);
+                        }
+                        more
+                    });
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    };
+    spawn_if_needed(state, cx);
+    cx.observe(state, move |state, cx| {
+        spawn_if_needed(&state, cx);
+    })
+    .detach();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1466,6 +1615,23 @@ impl ZincApp {
         }
     }
 
+    /// Test hook: counts of instantiated `(reader_views, web_views, image_views, note_tab_views)`.
+    #[doc(hidden)]
+    pub fn loaded_tab_view_counts_for_test(&self) -> (usize, usize, usize, usize) {
+        (
+            self.reader_views.len(),
+            self.web_views.len(),
+            self.image_views.len(),
+            self.note_tab_views.len(),
+        )
+    }
+
+    /// Test hook: the window's `AppState`.
+    #[doc(hidden)]
+    pub fn state_for_test(&self) -> &Entity<AppState> {
+        &self.state
+    }
+
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let _app_span = TraceSpan::start("zinc_app_new", "")
             .with_slow_warn(std::time::Duration::from_millis(250));
@@ -1703,6 +1869,53 @@ impl ZincApp {
                             );
                         });
                     }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if state.read(cx).has_pending_reopen_window()
+                    && let Some(saved_win) =
+                        state.update(cx, |st, _| st.take_pending_reopen_window())
+                {
+                    let (db_path, is_demo, theme) = {
+                        let st = state.read(cx);
+                        let raw_db = st.db_path.trim();
+                        let db_opt = if raw_db.is_empty() || st.is_demo {
+                            None
+                        } else {
+                            Some(raw_db.to_owned())
+                        };
+                        (db_opt, st.is_demo, cx.global::<ThemeTokens>().clone())
+                    };
+                    let state_err = state.clone();
+                    cx.defer(move |cx| {
+                        let report =
+                            |state: Entity<AppState>, err: anyhow::Error, cx: &mut App| {
+                                let msg = format!("{err:#}");
+                                state.update(cx, |st, cx| {
+                                    st.toast(
+                                        zn_ui_theme::tr(zn_i18n::MsgId::AppToastOpenWindowErr),
+                                        Some(msg),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            };
+                        let state_open = state_err.clone();
+                        match crate::window_session::reopen_closed_window(
+                            saved_win,
+                            db_path,
+                            is_demo,
+                            theme,
+                            cx,
+                            move |opened, cx| {
+                                if let Err(err) = opened {
+                                    report(state_open, err, cx);
+                                }
+                            },
+                        ) {
+                            Ok(open) => open.detach(),
+                            Err(err) => report(state_err, err, cx),
+                        }
+                    });
                 }
                 let drag = if state.read(cx).pending_drag_out.is_some() {
                     state.update(cx, |st, _| st.pending_drag_out.take())
@@ -1962,7 +2175,8 @@ impl ZincApp {
             }
         }
 
-        // Sync embedded views for saved pages, e-books and library sign-in.
+        // Sync embedded views for saved pages, e-books and library sign-in (created lazily when
+        // first shown so hidden restored tabs do not build WebViews until visited).
         let mut open_web_ids: HashSet<String> = HashSet::new();
         for tab in &tabs {
             #[cfg(not(target_arch = "wasm32"))]
@@ -1978,12 +2192,15 @@ impl ZincApp {
                 continue;
             }
             open_web_ids.insert(tab.id.clone());
+            let is_visible = visible_reader_ids.iter().any(|vid| vid == &tab.id);
             let recreate_sign_in = sign_in_url.as_deref().is_some_and(|url| {
                 self.web_views
                     .get(&tab.id)
                     .is_some_and(|wv| wv.read(cx).target_url() != Some(url))
             });
-            if recreate_sign_in || !self.web_views.contains_key(&tab.id) {
+            if recreate_sign_in && !is_visible {
+                self.web_views.remove(&tab.id);
+            } else if is_visible && (recreate_sign_in || !self.web_views.contains_key(&tab.id)) {
                 let kind = if let Some(url) = sign_in_url {
                     let capture_pdf = !state.read(cx).is_standalone_sign_in_tab(&tab.id);
                     WebTabKind::InstitutionalSignIn {
@@ -2012,14 +2229,16 @@ impl ZincApp {
         }
         self.web_views.retain(|k, _| open_web_ids.contains(k));
 
-        // Image tabs (PNG, JPEG, GIF, TIFF, WebP, BMP, SVG) use the simple image viewer.
+        // Image tabs (PNG, JPEG, GIF, TIFF, WebP, BMP, SVG) use the simple image viewer, created
+        // lazily when first shown.
         let mut open_image_ids: HashSet<String> = HashSet::new();
         for tab in &tabs {
             if !open_web_ids.contains(&tab.id)
                 && is_image_tab_content_type(&tab.content_type, tab.file_path.as_deref())
             {
                 open_image_ids.insert(tab.id.clone());
-                if !self.image_views.contains_key(&tab.id) {
+                let is_visible = visible_reader_ids.iter().any(|vid| vid == &tab.id);
+                if is_visible && !self.image_views.contains_key(&tab.id) {
                     let st = state.clone();
                     let (id, title, path) =
                         (tab.id.clone(), tab.title.clone(), tab.file_path.clone());

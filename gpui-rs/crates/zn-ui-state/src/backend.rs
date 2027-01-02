@@ -120,7 +120,12 @@ pub use tabs::{OpenReaderPageRegistry, ReaderPageSuggestion};
 #[cfg(not(target_arch = "wasm32"))]
 mod open_tabs;
 #[cfg(not(target_arch = "wasm32"))]
-pub use open_tabs::{reopen_tabs_after_first_picture, save_open_tabs_on_change};
+pub use open_tabs::{
+    ClosedWindows, SavedLibraryState, SavedLibraryTab, SavedSession, SavedSplit, SavedTab,
+    SavedWindow, closed_window_is_most_recent, has_closed_window, open_tabs_path,
+    parse_saved_session, persist_sync_for_tests, read_saved_session, record_closed_window,
+    save_open_tabs_on_change, save_saved_session, save_saved_session_now, serialize_saved_session,
+};
 pub use semantic_search::SemanticRuntimeState;
 pub mod text_recognition;
 pub use text_recognition::TextRecognition;
@@ -324,6 +329,10 @@ pub struct AppState {
     search_index_stopped: bool,
     pub attachments_base_dir: Option<String>,
     pub is_demo: bool,
+    /// True for additional main library windows opened alongside the primary window. Secondary
+    /// windows keep their own `window_frame` in `open-tabs.json` and must not overwrite the
+    /// primary window's `window_frame` in `prefs.json`.
+    pub is_secondary_window: bool,
     cite_runtime: Arc<CiteRuntime>,
     translators: TranslatorCatalog,
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
@@ -1727,6 +1736,7 @@ impl AppState {
             search_index_stopped: false,
             attachments_base_dir,
             is_demo,
+            is_secondary_window: false,
             cite_runtime,
             translators,
             plugin_host,
@@ -3509,6 +3519,7 @@ impl AppState {
     /// or falling back to `MyLibrary` (or `Trash` if trashed) so the item is always found.
     pub fn reveal_item_sync(&mut self, key: &str) -> bool {
         self.active_tab = ActiveTab::Library;
+        self.flush_deferred_library_tab_sync();
 
         let mut pos = self.items.iter().position(|i| i.key == key);
         if pos.is_none()
@@ -3749,6 +3760,7 @@ impl AppState {
     }
 
     pub fn set_filter_query(&mut self, q: String, cx: &mut Context<Self>) {
+        self.clear_pending_library_reload();
         self.filter_query = q;
         if !self.is_semantic_results_mode() {
             self.leave_semantic_results();
@@ -3758,6 +3770,7 @@ impl AppState {
     }
 
     pub fn set_qmode(&mut self, m: QuickSearchMode, cx: &mut Context<Self>) {
+        self.clear_pending_library_reload();
         self.qmode = m;
         if !self.is_semantic_results_mode() {
             self.leave_semantic_results();
@@ -6375,6 +6388,31 @@ impl AppState {
         if self.drain_bg_hydration() {
             cx.notify();
         }
+    }
+
+    /// The part of [`Self::poll_service_events`] a secondary library window needs: background
+    /// list/collection-count hydration and on-demand tag loading. Returns `true` while background
+    /// work is still in flight.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_secondary_window(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_settings_on_quit(cx);
+        let mut changed = false;
+        if self.drain_bg_hydration() {
+            changed = true;
+        }
+        if self.drain_bg_tags() {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        self.has_pending_secondary_hydration()
+    }
+
+    /// Whether this secondary window has an active background hydration or tags stream to drain.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_pending_secondary_hydration(&self) -> bool {
+        self.list_load.bg_hydrate_rx.is_some() || self.list_load.bg_tags_rx.is_some()
     }
 
     /// Show what something other than this window wrote to the library file.

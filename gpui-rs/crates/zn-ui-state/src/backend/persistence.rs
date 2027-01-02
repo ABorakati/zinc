@@ -486,7 +486,7 @@ impl AppState {
             let Ok(whole) = serde_json::to_string_pretty(&prefs) else {
                 return;
             };
-            let now = prefs_map(&prefs);
+            let mut now = prefs_map(&prefs);
             let mut saved = self.saved_prefs();
             let mut changes: PrefsMap = now
                 .iter()
@@ -495,9 +495,38 @@ impl AppState {
                 .collect();
             let gone = saved.keys().filter(|key| !now.contains_key(*key));
             changes.extend(gone.map(|key| (key.clone(), Value::Null)));
+            if self.is_secondary_window {
+                changes.remove("window_frame");
+                match saved.get("window_frame").cloned() {
+                    Some(prev) => {
+                        now.insert("window_frame".to_owned(), prev);
+                    }
+                    None => {
+                        now.remove("window_frame");
+                    }
+                }
+            }
             *saved = now;
             drop(saved);
+            if changes.is_empty() {
+                return;
+            }
             bg_persist::save_entries(path, changes, whole);
+        }
+    }
+
+    /// Mirrors a sibling window's `reopen_tabs` preference change without clobbering `prefs.json`
+    /// on this window's next preference write.
+    pub fn sync_reopen_tabs_from_sibling(&mut self, value: bool, cx: &mut Context<Self>) {
+        let changed = self.reopen_tabs != value;
+        self.reopen_tabs = value;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.saved_prefs()
+                .insert("reopen_tabs".to_owned(), Value::Bool(value));
+        }
+        if changed {
+            cx.notify();
         }
     }
 

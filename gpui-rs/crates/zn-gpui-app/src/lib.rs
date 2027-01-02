@@ -57,6 +57,8 @@ pub(crate) mod window_check;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod window_frame;
 pub mod window_open;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod window_session;
 
 pub use app::*;
 

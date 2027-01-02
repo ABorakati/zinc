@@ -218,10 +218,57 @@ impl WindowReaderPages {
     }
 }
 
-/// Internal sequence counters for newly created tabs.
+/// Saved state of a single library tab (collection/view, search, and selected paper).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LibraryTabSnapshot {
+    pub(super) library_id: i64,
+    pub(super) view: LibraryView,
+    pub(super) filter_query: String,
+    pub(super) qmode: QuickSearchMode,
+    pub(super) selected_key: Option<String>,
+}
+
+impl From<&LibraryTabInfo> for LibraryTabSnapshot {
+    fn from(info: &LibraryTabInfo) -> Self {
+        Self {
+            library_id: info.library_id,
+            view: info.view.clone(),
+            filter_query: info.filter_query.clone(),
+            qmode: info.qmode,
+            selected_key: info.selected_key.clone(),
+        }
+    }
+}
+
+/// What a deferred library tab still needs to load once `ActiveTab::Library` becomes visible.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PendingLibraryReload {
+    #[default]
+    None,
+    Items,
+    All,
+}
+
+/// Monotonic close-event sequence shared by closed tabs and closed windows so `Ctrl+Shift+T`
+/// reopens whichever was closed last.
+pub(super) fn next_close_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+/// Internal sequence counters and per-library-tab state.
 pub(super) struct TabsRuntimeState {
     pub(super) next_new_tab_seq: u64,
     pub(super) next_library_tab_seq: u64,
+    /// Saved state of the primary Library tab while an extra Library tab is active.
+    pub(super) primary_library_tab: Option<LibraryTabSnapshot>,
+    /// Deferred reload for a restored Library tab that was not visible at startup.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_library_reload: PendingLibraryReload,
+    /// A closed library window queued to reopen via `Ctrl+Shift+T`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_reopen_window: Option<super::open_tabs::SavedWindow>,
 }
 
 impl Default for TabsRuntimeState {
@@ -229,6 +276,11 @@ impl Default for TabsRuntimeState {
         Self {
             next_new_tab_seq: 1,
             next_library_tab_seq: 1,
+            primary_library_tab: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_library_reload: PendingLibraryReload::None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_reopen_window: None,
         }
     }
 }
@@ -472,6 +524,7 @@ impl AppState {
                 reader_info: Some(info),
                 note_info: None,
                 library_info: None,
+                closed_at: 0,
             });
             self.reader_tabs.retain(|t| t.id != att_key);
             self.reader_tab_pages.remove(att_key);
@@ -492,6 +545,7 @@ impl AppState {
             self.active_tab = ActiveTab::Library;
         }
         self.sync_reader_page_registry(cx);
+        self.maybe_load_deferred_library_tab(cx);
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_plugin_reader_state();
         cx.notify();
@@ -639,6 +693,7 @@ impl AppState {
         self.take_chat_as_tab(&tab);
         self.route_activated_tab_in_split(&tab);
         self.sync_reader_page_registry(cx);
+        self.maybe_load_deferred_library_tab(cx);
         cx.notify();
     }
 
@@ -679,6 +734,7 @@ impl AppState {
             });
             self.active_tab = comp;
             self.sync_reader_page_registry(cx);
+            self.maybe_load_deferred_library_tab(cx);
             cx.notify();
             return;
         }
@@ -717,6 +773,7 @@ impl AppState {
         });
         self.active_tab = secondary;
         self.sync_reader_page_registry(cx);
+        self.maybe_load_deferred_library_tab(cx);
         cx.notify();
     }
 
@@ -852,6 +909,7 @@ impl AppState {
                 reader_info: None,
                 note_info: None,
                 library_info: None,
+                closed_at: 0,
             });
         }
         self.pinned_tabs.remove(&closed);
@@ -862,6 +920,7 @@ impl AppState {
             self.active_tab = ActiveTab::Library;
         }
         self.sync_reader_page_registry(cx);
+        self.maybe_load_deferred_library_tab(cx);
         cx.notify();
     }
 
@@ -944,6 +1003,7 @@ impl AppState {
                 reader_info: None,
                 note_info: Some(info),
                 library_info: None,
+                closed_at: 0,
             });
         }
         self.pinned_tabs.remove(&closed);
@@ -954,6 +1014,7 @@ impl AppState {
             self.active_tab = ActiveTab::Library;
         }
         self.sync_reader_page_registry(cx);
+        self.maybe_load_deferred_library_tab(cx);
         cx.notify();
     }
 
@@ -1075,6 +1136,7 @@ impl AppState {
                 reader_info: None,
                 note_info: None,
                 library_info: None,
+                closed_at: 0,
             });
         }
         self.pinned_tabs.remove(&ActiveTab::Settings);
@@ -1084,11 +1146,13 @@ impl AppState {
             self.active_tab = ActiveTab::Library;
         }
         self.sync_reader_page_registry(cx);
+        self.maybe_load_deferred_library_tab(cx);
         cx.notify();
     }
 
-    pub(super) fn push_closed_tab(&mut self, entry: ClosedTabEntry) {
+    pub(super) fn push_closed_tab(&mut self, mut entry: ClosedTabEntry) {
         const MAX_CLOSED_TAB_HISTORY: usize = 25;
+        entry.closed_at = next_close_seq();
         if self.closed_tab_history.len() >= MAX_CLOSED_TAB_HISTORY {
             let overflow = self.closed_tab_history.len() + 1 - MAX_CLOSED_TAB_HISTORY;
             self.closed_tab_history.drain(0..overflow);
@@ -1105,11 +1169,32 @@ impl AppState {
         cx.notify();
     }
 
-    /// Reopen the most recently closed tab from `closed_tab_history` (`Ctrl+Shift+T`).
+    /// Reopen the most recently closed tab or library window (`Ctrl+Shift+T`).
     pub fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if super::open_tabs::closed_window_is_most_recent(self, cx)
+            && let Some(window) = cx.global_mut::<super::open_tabs::ClosedWindows>().pop()
+        {
+            self.tabs_rt.pending_reopen_window = Some(window);
+            cx.notify();
+            return true;
+        }
         let Some(entry) = self.closed_tab_history.pop() else {
             return false;
         };
+        self.reopen_closed_tab_entry(entry, cx)
+    }
+
+    /// Reopen a specific closed tab from `closed_tab_history` (e.g. from the Tabs Switcher).
+    pub fn reopen_closed_tab_at(&mut self, hist_idx: usize, cx: &mut Context<Self>) -> bool {
+        if hist_idx >= self.closed_tab_history.len() {
+            return false;
+        }
+        let entry = self.closed_tab_history.remove(hist_idx);
+        self.reopen_closed_tab_entry(entry, cx)
+    }
+
+    fn reopen_closed_tab_entry(&mut self, entry: ClosedTabEntry, cx: &mut Context<Self>) -> bool {
         match entry.tab {
             ActiveTab::Reader(id) => {
                 if let Some(info) = entry.reader_info {
@@ -1188,11 +1273,22 @@ impl AppState {
                 } else {
                     self.route_activated_tab_in_split(&ActiveTab::Library);
                     self.sync_reader_page_registry(cx);
+                    self.maybe_load_deferred_library_tab(cx);
                     cx.notify();
                     true
                 }
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_pending_reopen_window(&self) -> bool {
+        self.tabs_rt.pending_reopen_window.is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_pending_reopen_window(&mut self) -> Option<super::open_tabs::SavedWindow> {
+        self.tabs_rt.pending_reopen_window.take()
     }
 
     pub fn open_tabs_switcher(&mut self, cx: &mut Context<Self>) {
@@ -1245,6 +1341,328 @@ impl AppState {
         }
     }
 
+    pub(super) fn current_library_tab_snapshot(&self) -> LibraryTabSnapshot {
+        LibraryTabSnapshot {
+            library_id: self.library_id,
+            view: self.view.clone(),
+            filter_query: self.filter_query.clone(),
+            qmode: self.qmode,
+            selected_key: self.primary_selected.clone(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn primary_library_tab_snapshot(&self) -> LibraryTabSnapshot {
+        if self.active_library_tab_id.is_none() {
+            self.current_library_tab_snapshot()
+        } else {
+            self.tabs_rt
+                .primary_library_tab
+                .clone()
+                .unwrap_or_else(|| self.current_library_tab_snapshot())
+        }
+    }
+
+    pub(super) fn clear_pending_library_reload(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.tabs_rt.pending_library_reload = PendingLibraryReload::None;
+        }
+    }
+
+    fn save_active_library_tab_state(&mut self) {
+        let snap = self.current_library_tab_snapshot();
+        if let Some(active_id) = self.active_library_tab_id.clone() {
+            let new_title = self
+                .extra_library_tabs
+                .iter()
+                .find(|t| t.id == active_id)
+                .filter(|t| t.library_id != snap.library_id || t.view != snap.view)
+                .map(|_| self.library_tab_title(snap.library_id, &snap.view));
+            if let Some(tab) = self
+                .extra_library_tabs
+                .iter_mut()
+                .find(|t| t.id == active_id)
+            {
+                if let Some(title) = new_title {
+                    tab.title = title;
+                }
+                tab.library_id = snap.library_id;
+                tab.view = snap.view;
+                tab.filter_query = snap.filter_query;
+                tab.qmode = snap.qmode;
+                tab.selected_key = snap.selected_key;
+            }
+        } else {
+            self.tabs_rt.primary_library_tab = Some(snap);
+        }
+    }
+
+    /// Record a library tab's collection, search, and selection without querying items yet, so
+    /// tabs restored behind a PDF or Note tab load their list only once shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn defer_library_tab_state(&mut self, snap: LibraryTabSnapshot) {
+        let library_changed = self.library_id != snap.library_id;
+        self.library_id = snap.library_id;
+        self.selected_views.clear();
+        self.view = snap.view;
+        self.tag_filter.clear();
+        self.filter_query = snap.filter_query;
+        self.qmode = snap.qmode;
+        self.active_advanced_search = None;
+        self.active_advanced_search_tree = None;
+        self.active_advanced_search_level =
+            zn_search::searches::types::SearchResultLevel::TopLevelItems;
+        self.fulltext_hits.clear();
+        self.fulltext_total = 0;
+        self.hybrid_search_hits.clear();
+        self.editing_field = None;
+        self.editing_note_key = None;
+        if let Some(key) = snap.selected_key {
+            self.selected_keys = vec![key.clone()];
+            self.primary_selected = Some(key);
+        } else {
+            self.selected_keys.clear();
+            self.primary_selected = None;
+        }
+        self.focus_index = 0;
+        self.selected_detail = None;
+        self.invalidate_selection_cache();
+        // Always drop any pre-loaded first-paint rows while the Library tab is hidden so
+        // revealing it reloads the full saved view and never loses a selection past row 60.
+        self.list_load.cancel_hydration();
+        if library_changed {
+            self.list_load.bg_tags_rx = None;
+        }
+        self.items.clear();
+        self.groups.clear();
+        self.total_items = 0;
+        if library_changed {
+            self.collections.clear();
+            self.tags.clear();
+            self.auto_only_tags.clear();
+            self.expanded_items.clear();
+            self.item_children.clear();
+            self.list_load.duplicates_loaded = false;
+            self.list_load.duplicates_library_id = None;
+            self.duplicates_loading = false;
+            self.tags_loaded = false;
+            self.tags_loading = false;
+            self.list_load.tags_library_id = None;
+        }
+        self.bump_items_revision();
+        self.tabs_rt.pending_library_reload = if library_changed {
+            PendingLibraryReload::All
+        } else {
+            PendingLibraryReload::Items
+        };
+    }
+
+    pub(super) fn maybe_load_deferred_library_tab(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.tabs_rt.pending_library_reload == PendingLibraryReload::None
+                || !self.is_tab_visible(&ActiveTab::Library)
+            {
+                return;
+            }
+            let reload = std::mem::take(&mut self.tabs_rt.pending_library_reload);
+            let snap = self.current_library_tab_snapshot();
+            self.apply_library_tab_state(
+                snap,
+                false,
+                true,
+                reload == PendingLibraryReload::All,
+                cx,
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
+    }
+
+    pub(super) fn flush_deferred_library_tab_sync(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let reload = std::mem::take(&mut self.tabs_rt.pending_library_reload);
+            match reload {
+                PendingLibraryReload::None => {}
+                PendingLibraryReload::All => self.reload_all_sync(),
+                PendingLibraryReload::Items => self.reload_items_sync(),
+            }
+        }
+    }
+
+    /// Apply a library tab's collection, search, and selection in a single transition.
+    pub(super) fn apply_library_tab_state(
+        &mut self,
+        snap: LibraryTabSnapshot,
+        activate_tab: bool,
+        force_reload_items: bool,
+        force_reload_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_pending_library_reload();
+        let library_changed = force_reload_all || self.library_id != snap.library_id;
+        let query_changed = library_changed
+            || force_reload_items
+            || self.view != snap.view
+            || self.filter_query != snap.filter_query
+            || self.qmode != snap.qmode
+            || !self.selected_views.is_empty()
+            || !self.tag_filter.is_empty()
+            || self.active_advanced_search.is_some();
+
+        self.library_id = snap.library_id;
+        if let LibraryView::Collection(ref key) = snap.view {
+            self.record_recent_collection(key);
+        }
+        self.selected_views.clear();
+        self.view = snap.view;
+        if activate_tab {
+            self.route_activated_tab_in_split(&ActiveTab::Library);
+            self.sync_reader_page_registry(cx);
+        }
+        self.tag_filter.clear();
+        self.filter_query = snap.filter_query;
+        self.qmode = snap.qmode;
+        self.active_advanced_search = None;
+        self.active_advanced_search_tree = None;
+        self.active_advanced_search_level =
+            zn_search::searches::types::SearchResultLevel::TopLevelItems;
+        self.editing_field = None;
+        self.editing_note_key = None;
+
+        if !query_changed && !self.items.is_empty() {
+            match snap.selected_key {
+                Some(key) => {
+                    if let Some(idx) = self.items.iter().position(|i| i.key == key) {
+                        self.selected_keys = vec![key.clone()];
+                        self.primary_selected = Some(key);
+                        self.focus_index = idx;
+                    } else if self.library_still_loading() {
+                        self.selected_keys = vec![key.clone()];
+                        self.primary_selected = Some(key);
+                        self.focus_index = 0;
+                        self.list_load.select_first_after_query = false;
+                    } else {
+                        self.selected_keys.clear();
+                        self.primary_selected = None;
+                        self.focus_index = 0;
+                    }
+                    self.invalidate_selection_cache();
+                    self.load_selected_detail_sync();
+                    self.sync_services_selection();
+                }
+                None => {
+                    self.selected_keys.clear();
+                    self.primary_selected = None;
+                    self.focus_index = 0;
+                    self.selected_detail = None;
+                    self.invalidate_selection_cache();
+                    self.sync_services_selection();
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        self.fulltext_hits.clear();
+        self.fulltext_total = 0;
+        self.hybrid_search_hits.clear();
+        if library_changed {
+            self.expanded_items.clear();
+            self.item_children.clear();
+            self.list_load.duplicates_loaded = false;
+            self.list_load.duplicates_library_id = None;
+            self.duplicates_loading = false;
+            self.tags_loaded = false;
+            self.tags_loading = false;
+            self.list_load.tags_library_id = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.list_load.bg_tags_rx = None;
+                self.list_load.cancel_hydration();
+            }
+        }
+        if matches!(self.view, LibraryView::Duplicates) {
+            self.ensure_duplicates_loaded_async(cx);
+        }
+        if self.async_ui_ops_ok() {
+            self.items.clear();
+            self.groups.clear();
+            self.total_items = 0;
+            if library_changed {
+                self.collections.clear();
+                self.tags.clear();
+                self.auto_only_tags.clear();
+            }
+            self.bump_items_revision();
+            match snap.selected_key {
+                Some(key) => {
+                    self.selected_keys = vec![key.clone()];
+                    self.primary_selected = Some(key);
+                    self.focus_index = 0;
+                    self.list_load.select_first_after_query = false;
+                    self.invalidate_selection_cache();
+                    self.load_selected_detail_sync();
+                }
+                None => {
+                    self.selected_keys.clear();
+                    self.primary_selected = None;
+                    self.focus_index = 0;
+                    self.selected_detail = None;
+                    self.list_load.select_first_after_query = true;
+                    self.invalidate_selection_cache();
+                }
+            }
+            self.sync_services_selection();
+            if library_changed {
+                self.search_pending = true;
+                self.reload_all_async(cx);
+            } else {
+                self.reload_items_async_or_sync(cx);
+            }
+            cx.notify();
+        } else {
+            if library_changed {
+                self.reload_all_sync();
+            } else {
+                self.reload_items_sync();
+            }
+            self.search_semantically_again(cx);
+            match snap.selected_key {
+                Some(key) => {
+                    if let Some(idx) = self.items.iter().position(|i| i.key == key) {
+                        self.selected_keys = vec![key.clone()];
+                        self.primary_selected = Some(key);
+                        self.focus_index = idx;
+                    } else {
+                        self.selected_keys.clear();
+                        self.primary_selected = None;
+                        self.focus_index = 0;
+                    }
+                }
+                None => {
+                    if let Some(first) = self.items.first().map(|i| i.key.clone()) {
+                        self.selected_keys = vec![first.clone()];
+                        self.primary_selected = Some(first);
+                        self.focus_index = 0;
+                    } else {
+                        self.selected_keys.clear();
+                        self.primary_selected = None;
+                        self.focus_index = 0;
+                    }
+                }
+            }
+            self.invalidate_selection_cache();
+            self.load_selected_detail_sync();
+            self.sync_services_selection();
+            #[cfg(target_arch = "wasm32")]
+            self.spawn_wasm_hydration_if_needed(cx);
+            cx.notify();
+        }
+    }
+
     /// Open an additional Library tab scoped to `(library_id, view)` and activate it.
     pub fn open_library_tab(
         &mut self,
@@ -1253,24 +1671,46 @@ impl AppState {
         title: String,
         cx: &mut Context<Self>,
     ) -> String {
+        self.save_active_library_tab_state();
         let id = self.tabs_rt.alloc_library_tab_id();
         let clean_title = if title.trim().is_empty() {
             self.library_tab_title(library_id, &view)
         } else {
             title.trim().to_owned()
         };
+        let qmode = self.qmode;
         self.extra_library_tabs.push(LibraryTabInfo {
             id: id.clone(),
             title: clean_title,
             library_id,
-            view,
+            view: view.clone(),
+            filter_query: String::new(),
+            qmode,
+            selected_key: None,
         });
-        self.activate_library_tab(Some(&id), cx);
+        self.active_library_tab_id = Some(id.clone());
+        self.apply_library_tab_state(
+            LibraryTabSnapshot {
+                library_id,
+                view,
+                filter_query: String::new(),
+                qmode,
+                selected_key: None,
+            },
+            true,
+            false,
+            false,
+            cx,
+        );
         id
     }
 
     /// Close an extra Library tab by `id` and record it in `closed_tab_history`.
     pub fn close_library_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        let was_active_library = self.active_library_tab_id.as_deref() == Some(id);
+        if was_active_library {
+            self.save_active_library_tab_state();
+        }
         let Some(pos) = self.extra_library_tabs.iter().position(|t| t.id == id) else {
             return;
         };
@@ -1281,10 +1721,24 @@ impl AppState {
             reader_info: None,
             note_info: None,
             library_info: Some(info),
+            closed_at: 0,
         });
-        if self.active_library_tab_id.as_deref() == Some(id) {
-            let next = self.extra_library_tabs.last().map(|t| t.id.clone());
-            self.activate_library_tab(next.as_deref(), cx);
+        if was_active_library {
+            if let Some(next) = self.extra_library_tabs.last().cloned() {
+                let snap = LibraryTabSnapshot::from(&next);
+                self.active_library_tab_id = Some(next.id);
+                self.apply_library_tab_state(snap, true, false, false, cx);
+            } else {
+                self.active_library_tab_id = None;
+                if let Some(primary) = self.tabs_rt.primary_library_tab.clone() {
+                    self.apply_library_tab_state(primary, true, false, false, cx);
+                } else {
+                    self.route_activated_tab_in_split(&ActiveTab::Library);
+                    self.sync_reader_page_registry(cx);
+                    self.maybe_load_deferred_library_tab(cx);
+                    cx.notify();
+                }
+            }
         } else {
             cx.notify();
         }
@@ -1292,23 +1746,38 @@ impl AppState {
 
     /// Activate an extra Library tab by `id`, or the primary `ActiveTab::Library` when `None`.
     pub fn activate_library_tab(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        if self.active_library_tab_id.as_deref() == id {
+            self.route_activated_tab_in_split(&ActiveTab::Library);
+            self.sync_reader_page_registry(cx);
+            self.maybe_load_deferred_library_tab(cx);
+            cx.notify();
+            return;
+        }
         match id {
             Some(target_id) => {
-                if let Some(info) = self
+                let Some(snap) = self
                     .extra_library_tabs
                     .iter()
                     .find(|t| t.id == target_id)
-                    .cloned()
-                {
-                    self.active_library_tab_id = Some(info.id);
-                    self.switch_library(info.library_id, info.view, cx);
-                }
+                    .map(LibraryTabSnapshot::from)
+                else {
+                    return;
+                };
+                self.save_active_library_tab_state();
+                self.active_library_tab_id = Some(target_id.to_owned());
+                self.apply_library_tab_state(snap, true, false, false, cx);
             }
             None => {
+                self.save_active_library_tab_state();
                 self.active_library_tab_id = None;
-                self.route_activated_tab_in_split(&ActiveTab::Library);
-                self.sync_reader_page_registry(cx);
-                cx.notify();
+                if let Some(primary) = self.tabs_rt.primary_library_tab.clone() {
+                    self.apply_library_tab_state(primary, true, false, false, cx);
+                } else {
+                    self.route_activated_tab_in_split(&ActiveTab::Library);
+                    self.sync_reader_page_registry(cx);
+                    self.maybe_load_deferred_library_tab(cx);
+                    cx.notify();
+                }
             }
         }
     }

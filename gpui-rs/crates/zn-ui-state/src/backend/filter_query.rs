@@ -597,6 +597,7 @@ impl AppState {
     /// synchronously on `:memory:`, demo, and browser libraries (with cooperative page
     /// hydration on `wasm32`).
     pub(super) fn reload_items_async_or_sync(&mut self, cx: &mut Context<Self>) {
+        self.clear_pending_library_reload();
         if self.is_semantic_results_mode() {
             // A list that is still loading is not the results.
             self.list_load.begin_list_load();
@@ -682,6 +683,7 @@ impl AppState {
             return;
         }
         let was_pending = self.search_pending;
+        self.clear_pending_library_reload();
         self.filter_query = q;
         let generation = self.list_load.begin_typed_search();
         self.search_pending = true;

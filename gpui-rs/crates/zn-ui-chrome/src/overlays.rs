@@ -7997,12 +7997,7 @@ fn activate_switcher_open_entry(
 }
 
 fn reopen_closed_tab_at(st: &mut AppState, hist_idx: usize, cx: &mut Context<AppState>) {
-    if hist_idx >= st.closed_tab_history.len() {
-        return;
-    }
-    let entry = st.closed_tab_history.remove(hist_idx);
-    st.closed_tab_history.push(entry);
-    st.reopen_closed_tab(cx);
+    st.reopen_closed_tab_at(hist_idx, cx);
 }
 
 pub(crate) fn dialog_description(desc: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {

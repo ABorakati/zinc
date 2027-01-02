@@ -1478,6 +1478,7 @@ fn wire_main_window(
     } else {
         Box::new(|_, _| {})
     };
+    let win_id = crate::window_session::register_window(window, app_state.clone(), false, cx);
 
     // The "System" theme follows the operating system's light or dark setting, now and
     // whenever it changes while Zinc is open.
@@ -1538,104 +1539,16 @@ fn wire_main_window(
         let app_view = cx.entity().downgrade();
         let should_close: crate::CloseRequest = std::rc::Rc::new(move |window, cx| {
             zn_ui_theme::hot_call(|| {
-                let _ = app_view.update(cx, |view, cx| view.flush_pending_edits(cx));
                 save_frame_on_close(window, cx);
-
-                let is_last_main_window = open_main_window_count(cx) <= 1;
-                if !is_last_main_window
-                    && !quit_flag_close.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
-                    return true;
-                }
-
-                let close_auxiliary_windows = |cx: &mut App| {
-                    let _ = app_view.update(cx, |v, cx| {
-                        v.close_edge_cite_windows(cx);
-                        v.close_integration_dialog_window(cx);
-                    });
-                };
-
-                if !allow_background_handoff
-                    || quit_flag_close.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    close_auxiliary_windows(cx);
-                    return true;
-                }
-
-                let (bg_mode, db_path, keep_edge_tab) = {
-                    let st = state_close.read(cx);
-                    let mode = if st.has_pending_startup_work() {
-                        zn_engine_ctl::zotero_compat::load_zotero_compat_settings().background_mode
-                    } else {
-                        st.zotero_compat_settings().background_mode
-                    };
-                    (
-                        mode,
-                        st.db_path.clone(),
-                        st.universal_picker_edge_tab_enabled,
-                    )
-                };
-
-                let tray_active = app_view
-                    .upgrade()
-                    .is_some_and(|v| v.read(cx).has_active_tray());
-                // Watched documents and note folders stay current after the window closes. On
-                // macOS the app itself keeps running then.
-                let watching = !cfg!(target_os = "macos")
-                    && state_close.read(cx).watches_while_closed();
-                let minimize_to_tray = |window: &mut Window, cx: &mut App| {
-                    minimize_main_window_to_tray(window, &state_close, cx);
-                };
-
-                match bg_mode {
-                    zn_engine_ctl::zotero_compat::BackgroundServiceMode::HeadlessDaemon => {
-                        close_auxiliary_windows(cx);
-                        handoff_to_headless_daemon(&state_close, &db_path, cx);
-                        if keep_edge_tab {
-                            spawn_edge_sidebar_after_handoff(&db_path);
-                        }
-                        quit_after_background_handoff(cx);
-                        true
-                    }
-                    zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray => {
-                        if tray_active {
-                            minimize_to_tray(window, cx);
-                            false
-                        } else {
-                            close_auxiliary_windows(cx);
-                            handoff_to_headless_daemon(&state_close, &db_path, cx);
-                            if keep_edge_tab {
-                                spawn_edge_sidebar_after_handoff(&db_path);
-                            }
-                            quit_after_background_handoff(cx);
-                            true
-                        }
-                    }
-                    zn_engine_ctl::zotero_compat::BackgroundServiceMode::Off => {
-                        if tray_active {
-                            minimize_to_tray(window, cx);
-                            false
-                        } else if watching
-                            || zn_engine_ctl::zotero_compat::on_demand::engine_start()
-                                == zn_engine_ctl::zotero_compat::on_demand::EngineStart::AtLogin
-                        {
-                            // Apps may use the engine while Zinc is closed, and this computer
-                            // cannot start it for them.
-                            close_auxiliary_windows(cx);
-                            handoff_to_headless_daemon(&state_close, &db_path, cx);
-                            quit_after_background_handoff(cx);
-                            true
-                        } else {
-                            // This ends Zinc, but not on a Mac.
-                            if !cfg!(target_os = "macos") {
-                                close_auxiliary_windows(cx);
-                                crate::last_sync::wait(cx);
-                            }
-                            true
-                        }
-                    }
-                }
+                close_main_window_request(
+                    win_id,
+                    app_view.clone(),
+                    state_close.clone(),
+                    Some(quit_flag_close.clone()),
+                    allow_background_handoff,
+                    window,
+                    cx,
+                )
             })
         });
         // The desktop's close button, and the one Zinc draws where the desktop draws no title bar.
@@ -1643,6 +1556,173 @@ fn wire_main_window(
         window.on_window_should_close(cx, move |window, cx| should_close(window, cx));
         view.poll_desktop_integrations(window, cx);
     });
+}
+
+/// Shared close-request handler for both the primary main window and secondary main windows so
+/// whichever window closes last flushes edits, closes auxiliary windows, hands off to the tray or
+/// daemon when configured, and waits for pre-quit sync.
+pub(crate) fn close_main_window_request(
+    win_id: u64,
+    app_view: gpui::WeakEntity<ZincApp>,
+    state_close: gpui::Entity<AppState>,
+    explicit_quit: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    allow_background_handoff: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let _ = app_view.update(cx, |view, cx| view.flush_pending_edits(cx));
+
+    let is_explicit_quit = explicit_quit
+        .as_ref()
+        .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+    let is_last_main_window = open_main_window_count(cx) <= 1;
+    if !is_last_main_window && !is_explicit_quit {
+        crate::window_session::on_window_closing(win_id, window, true, cx);
+        state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
+        return true;
+    }
+
+    let close_auxiliary_windows = |cx: &mut App| {
+        let _ = app_view.update(cx, |v, cx| {
+            v.close_edge_cite_windows(cx);
+            v.close_integration_dialog_window(cx);
+        });
+        if let Some(primary_view) = cx.try_global::<MainWindow>().map(|m| m.view.clone())
+            && app_view
+                .upgrade()
+                .is_none_or(|v| v.entity_id() != primary_view.entity_id())
+        {
+            primary_view.update(cx, |v, cx| {
+                v.close_edge_cite_windows(cx);
+                v.close_integration_dialog_window(cx);
+            });
+        }
+    };
+
+    if !allow_background_handoff || is_explicit_quit {
+        crate::window_session::on_window_closing(win_id, window, true, cx);
+        state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
+        close_auxiliary_windows(cx);
+        if !is_explicit_quit && !cfg!(target_os = "macos") {
+            crate::last_sync::wait(cx);
+        }
+        return true;
+    }
+
+    let (bg_mode, db_path, keep_edge_tab) = {
+        let st = state_close.read(cx);
+        let mode = if st.has_pending_startup_work() {
+            zn_engine_ctl::zotero_compat::load_zotero_compat_settings().background_mode
+        } else {
+            st.zotero_compat_settings().background_mode
+        };
+        (
+            mode,
+            st.db_path.clone(),
+            st.universal_picker_edge_tab_enabled,
+        )
+    };
+
+    let tray_active = app_view
+        .upgrade()
+        .is_some_and(|v| v.read(cx).has_active_tray())
+        || cx
+            .try_global::<MainWindow>()
+            .is_some_and(|m| m.view.read(cx).has_active_tray());
+    // Watched documents and note folders stay current after the window closes. On
+    // macOS the app itself keeps running then.
+    let watching = !cfg!(target_os = "macos") && state_close.read(cx).watches_while_closed();
+    let minimize_to_tray = |window: &mut Window, cx: &mut App| {
+        minimize_main_window_to_tray(window, &state_close, cx);
+    };
+
+    match bg_mode {
+        zn_engine_ctl::zotero_compat::BackgroundServiceMode::HeadlessDaemon => {
+            crate::window_session::on_window_closing(win_id, window, true, cx);
+            state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
+            close_auxiliary_windows(cx);
+            handoff_to_headless_daemon(&state_close, &db_path, cx);
+            if keep_edge_tab {
+                spawn_edge_sidebar_after_handoff(&db_path);
+            }
+            quit_after_background_handoff(cx);
+            true
+        }
+        zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray => {
+            if tray_active {
+                crate::window_session::on_window_closing(win_id, window, false, cx);
+                minimize_to_tray(window, cx);
+                false
+            } else {
+                crate::window_session::on_window_closing(win_id, window, true, cx);
+                state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
+                close_auxiliary_windows(cx);
+                handoff_to_headless_daemon(&state_close, &db_path, cx);
+                if keep_edge_tab {
+                    spawn_edge_sidebar_after_handoff(&db_path);
+                }
+                quit_after_background_handoff(cx);
+                true
+            }
+        }
+        zn_engine_ctl::zotero_compat::BackgroundServiceMode::Off => {
+            if tray_active {
+                crate::window_session::on_window_closing(win_id, window, false, cx);
+                minimize_to_tray(window, cx);
+                false
+            } else if watching
+                || zn_engine_ctl::zotero_compat::on_demand::engine_start()
+                    == zn_engine_ctl::zotero_compat::on_demand::EngineStart::AtLogin
+            {
+                // Apps may use the engine while Zinc is closed, and this computer
+                // cannot start it for them.
+                crate::window_session::on_window_closing(win_id, window, true, cx);
+                state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
+                close_auxiliary_windows(cx);
+                handoff_to_headless_daemon(&state_close, &db_path, cx);
+                quit_after_background_handoff(cx);
+                true
+            } else {
+                // This ends Zinc, but not on a Mac.
+                crate::window_session::on_window_closing(win_id, window, true, cx);
+                state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
+                if !cfg!(target_os = "macos") {
+                    close_auxiliary_windows(cx);
+                    crate::last_sync::wait(cx);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Close-request handler for secondary main windows; shares the full last-window shutdown path
+/// with [`wire_main_window`] when a secondary window outlives the primary window.
+pub(crate) fn close_secondary_main_window_request(
+    win_id: u64,
+    app_view: gpui::WeakEntity<ZincApp>,
+    state_close: gpui::Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let (explicit_quit, allow_background_handoff) = cx
+        .try_global::<MainWindow>()
+        .map(|m| (Some(m.setup.explicit_quit.clone()), m.setup.allow_background_handoff))
+        .unwrap_or_else(|| (crate::window_session::explicit_quit_flag(cx), false));
+    let is_last = open_main_window_count(cx) <= 1;
+    let should_close = close_main_window_request(
+        win_id,
+        app_view,
+        state_close.clone(),
+        explicit_quit,
+        allow_background_handoff,
+        window,
+        cx,
+    );
+    if should_close && is_last && !crate::last_sync::is_waiting(cx) {
+        state_close.update(cx, |st, _| st.stop_services());
+    }
+    should_close
 }
 
 /// While a restore is half done, the library is not in its place. Opening it finishes the restore.
@@ -2662,9 +2742,29 @@ fn finish_startup_with_state(
     if startup_error.is_none() {
         app_state.update(cx, |s, cx| s.read_files_after_restore(cx));
     }
-    if main_window_stays {
-        zn_ui_state::backend::reopen_tabs_after_first_picture(&app_state, had_prev_crash, cx);
+    let (session_db_path, session_reopen_tabs) = {
+        let st = app_state.read(cx);
+        (st.db_path.clone(), st.reopen_tabs)
+    };
+    let saved_session = (main_window_stays && session_reopen_tabs)
+        .then(|| zn_ui_state::backend::read_saved_session(&session_db_path))
+        .flatten();
+    if main_window_stays
+        && launch.width.is_none()
+        && launch.height.is_none()
+        && let Some(frame) = saved_session
+            .as_ref()
+            .and_then(|s| s.windows.first())
+            .and_then(|w| w.frame.clone())
+    {
+        app_state.update(cx, |st, _| st.window_frame = Some(frame));
     }
+    crate::window_session::init(
+        session_db_path,
+        main_window_stays,
+        Some(explicit_quit.clone()),
+        cx,
+    );
 
     // Apply initial tab selection if requested via CLI
     let initial_tab = if launch.open_reader {
@@ -2740,6 +2840,10 @@ fn finish_startup_with_state(
         None
     };
     let started_in_tray = initial_tray.is_some() && !launch.focus_dialog;
+    let restore_guard_held = main_window_stays && saved_session.is_some();
+    if restore_guard_held {
+        crate::window_session::begin_restore(cx);
+    }
 
     cx.set_global(crate::last_sync::LastSync::new(app_state.clone(), explicit_quit.clone()));
     let app_state_view = app_state.clone();
@@ -2764,6 +2868,18 @@ fn finish_startup_with_state(
         cx,
         move |opened, cx| {
             let (window, (win_w, win_h)) = opened.expect("failed to open Zinc GPUI window");
+            if main_window_stays {
+                // Start restoring saved tabs and secondary windows only after window 0 is
+                // registered so window 0 is always at index 0 in `WindowSession`.
+                crate::window_session::restore_after_first_picture(
+                    &app_state,
+                    saved_session,
+                    had_prev_crash,
+                    started_in_tray,
+                    restore_guard_held,
+                    cx,
+                );
+            }
             // The window that shows the library now; on macOS clicking the Dock icon replaces it
             // after it was closed (`reopen_main_window`), and the poll loop below follows it.
             let main_window = std::rc::Rc::new(std::cell::Cell::new(window));
