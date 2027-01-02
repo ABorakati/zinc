@@ -340,6 +340,9 @@ fn item_field_str<'a>(item: &'a ItemSummary, key: &str) -> &'a str {
 }
 
 pub(super) fn cmp_item_by_key(a: &ItemSummary, b: &ItemSummary, key: &str) -> std::cmp::Ordering {
+    if let Some(tag) = tag_columns::tag_of_column(key) {
+        return tag_columns::has_tag(a, tag).cmp(&tag_columns::has_tag(b, tag));
+    }
     match key {
         "year" => a.year.cmp(&b.year),
         "attachmentCount" => a.attachment_count.cmp(&b.attachment_count),
@@ -406,7 +409,7 @@ impl AppState {
         let rows = ListOptions {
             tags: None,
             extra_filter: None,
-            sort: self.results_sort.as_ref().map(|level| level.key.clone()),
+            sort: self.results_sort.as_ref().map(|level| tag_columns::db_sort_key(&level.key)),
             dir: self.results_sort.as_ref().map(|level| level.dir.as_str().to_owned()),
             then: Some("title:asc".to_owned()),
             ..options(&LibraryView::MyLibrary)

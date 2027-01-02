@@ -237,6 +237,17 @@ fn resolve_sort(sort: &str) -> Option<SortSpec> {
             expr: "(SELECT count(*) FROM items c WHERE c.parent_key = i.key AND c.item_type = 'attachment' AND c.deleted = 0)".into(),
             nulls_last: false,
         }),
+        // `tag.` and the name of a tag in hexadecimal: the papers with this tag, or those without it, come first.
+        _ if sort.starts_with("tag.") => {
+            let name = sort.strip_prefix("tag.")?;
+            let valid = !name.is_empty() && name.len().is_multiple_of(2) && name.bytes().all(|b| b.is_ascii_hexdigit());
+            valid.then(|| SortSpec {
+                expr: format!(
+                    "EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag = CAST(x'{name}' AS TEXT))"
+                ),
+                nulls_last: false,
+            })
+        }
         _ => {
             let field = canonical_field(sort)?;
             let value = format!("NULLIF(json_extract(i.data, '$.{field}'), '')");
@@ -3403,6 +3414,29 @@ mod tests {
         patch_item(&db, "BBBBBBB2", &obj(json!({ "inPublications": false }))).unwrap();
         let detail = get_item_detail(&db, "BBBBBBB2").unwrap().unwrap();
         assert!(!detail.data.contains_key("inPublications"));
+    }
+
+    #[test]
+    fn papers_with_a_tag_come_first_or_last() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let odd = "a:b,'c\"; ü";
+        for (title, tags) in [("B", vec![odd]), ("D", vec![]), ("A", vec!["other"]), ("C", vec![odd, "other"])] {
+            let tags: Vec<_> = tags.iter().map(|tag| json!({ "tag": tag })).collect();
+            let data = json!({ "itemType": "book", "title": title, "tags": tags });
+            create_item(&db, data.as_object().unwrap(), None, CreateItemOptions::default()).unwrap();
+        }
+        let sorted = |sort: &str, dir: &str, then: &str| {
+            let (sort, dir, then) = (Some(sort.to_owned()), Some(dir.to_owned()), Some(then.to_owned()));
+            let options = ListOptions { sort, dir, then, ..Default::default() };
+            list_items(&db, &options).map(|found| found.items.into_iter().map(|item| item.title).collect::<String>())
+        };
+        let key = format!("tag.{}", odd.bytes().map(|byte| format!("{byte:02x}")).collect::<String>());
+        assert_eq!(sorted(&key, "desc", "title:asc").unwrap(), "BCAD");
+        assert_eq!(sorted(&key, "asc", "title:desc").unwrap(), "DACB");
+        assert_eq!(sorted("itemType", "asc", &format!("{key}:desc,title:desc")).unwrap(), "CBDA");
+        for wrong in ["tag.", "tag.6", "tag.zz", "tag.61' OR 1"] {
+            assert!(sorted(wrong, "asc", "").is_err(), "{wrong}");
+        }
     }
 
     #[test]

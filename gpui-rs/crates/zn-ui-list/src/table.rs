@@ -8,7 +8,7 @@ use gpui::{
     DispatchPhase, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, HitboxBehavior,
     Hsla, InteractiveElement, IntoElement, ListHorizontalSizingBehavior, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TextRun, UniformListScrollHandle,
+    ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled, TextRun, UniformListScrollHandle,
     Window, canvas, div, point, px, relative, size, uniform_list,
 };
 use zn_i18n::MsgId;
@@ -17,6 +17,7 @@ use zn_ui_state::{
     PluginColumnAlign, PluginColumnDef, SortDir, SortLevel, TableColumnAction, ViewMode,
 };
 use zn_ui_state::backend::is_plugin_column_id;
+use zn_ui_state::backend::tag_columns::{has_tag, tag_of_column};
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
     DirExt, LogicalStyled, ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener,
@@ -45,6 +46,7 @@ pub(crate) fn row_height(theme: &ThemeTokens) -> f32 {
     theme.fixed_height(ROW_H)
 }
 const CHECKBOX_COL_W: f32 = 32.0;
+const TAG_COL_W: f32 = 110.0;
 pub const MIN_COL_WIDTH: f32 = 48.0;
 pub const MAX_COL_WIDTH: f32 = 640.0;
 
@@ -333,6 +335,8 @@ pub(crate) struct TableCol {
     pub align: ColAlign,
     pub header_icon: Option<&'static str>,
     pub plugin_id: Option<String>,
+    /// The column has a check box for this tag.
+    pub tag: Option<String>,
 }
 
 pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
@@ -342,6 +346,19 @@ pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
     for id in &st.visible_columns {
         let canon = canonical_column_id(id);
         if !seen_canon.insert(canon) {
+            continue;
+        }
+        if tag_of_column(id).is_some() {
+            cols.extend(st.tag_column(id).map(|column| TableCol {
+                id: id.clone(),
+                label: column.title.clone(),
+                sort_key: Some(id.clone()),
+                width: clamp_col_width(st.column_widths.get(id).copied().unwrap_or(TAG_COL_W)),
+                align: ColAlign::Center,
+                header_icon: None,
+                plugin_id: None,
+                tag: Some(column.tag.clone()),
+            }));
             continue;
         }
         if is_plugin_column_id(id) {
@@ -375,6 +392,7 @@ pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
             align,
             header_icon,
             plugin_id: None,
+            tag: None,
         });
     }
 
@@ -404,12 +422,16 @@ fn plugin_table_col(st: &AppState, column: &PluginColumnDef) -> Option<TableCol>
         },
         header_icon: None,
         plugin_id: Some(column.plugin_id.clone()),
+        tag: None,
     })
 }
 
 pub(crate) fn cell_text(st: &AppState, column_id: &str, item: &ItemSummary) -> String {
     if is_plugin_column_id(column_id) {
         return st.plugin_cell_text(column_id, &item.key);
+    }
+    if let Some(tag) = tag_of_column(column_id) {
+        return if has_tag(item, tag) { "✓".to_owned() } else { String::new() };
     }
 
     match canonical_column_id(column_id) {
@@ -1627,6 +1649,7 @@ fn render_table_header(
                         let menu = column_picker_menu(
                             &st.visible_columns,
                             &st.plugins.columns,
+                            &st.tag_columns,
                             Some(&col_id_ctx),
                         );
                         st.open_popup_menu(ev.position, 224., menu, cx);
@@ -1780,7 +1803,7 @@ fn render_table_header(
             move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
                 state_ctx.update(cx, |st, cx| {
-                    let menu = column_picker_menu(&st.visible_columns, &st.plugins.columns, None);
+                    let menu = column_picker_menu(&st.visible_columns, &st.plugins.columns, &st.tag_columns, None);
                     st.open_popup_menu(ev.position, 224., menu, cx);
                 });
             },
@@ -1958,6 +1981,33 @@ fn is_strict_ltr_col(canon_col: &str) -> bool {
             | "attachmentCount"
             | "noteCount"
     )
+}
+
+/// The check box that shows whether a paper has `tag`, and changes that. In a read-only library it is paler, and a
+/// click says why nothing changes.
+#[expect(clippy::too_many_arguments, reason = "one check box of one row")]
+pub(crate) fn tag_checkbox(
+    id: SharedString,
+    state: &Entity<AppState>,
+    st: &AppState,
+    item: &ItemSummary,
+    tag: &str,
+    title: &str,
+    focus_handle: &FocusHandle,
+    theme: &ThemeTokens,
+) -> Stateful<gpui::Div> {
+    let (state, key, tag_name) = (state.clone(), item.key.clone(), tag.to_owned());
+    let (focus, selector) = (focus_handle.clone(), id.to_string());
+    list_checkbox(id, has_tag(item, tag), false, theme)
+        .debug_selector(move || selector)
+        .aria_label(title.to_owned())
+        .when(st.is_active_library_readonly(), |d| d.opacity(0.5))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            focus.focus(window, cx);
+            state.update(cx, |st, cx| st.toggle_tag_in_column(&key, &tag_name, cx));
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2184,6 +2234,20 @@ fn render_table_row(
     let item_lang_opt = item_lang.as_deref();
 
     for col in cols {
+        if let Some(tag) = &col.tag {
+            let id = SharedString::from(format!("table-tag-{row_idx}-{tag}"));
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(col.width))
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .child(tag_checkbox(id, state, st, item, tag, &col.label, focus_handle, theme)),
+            );
+            continue;
+        }
         let canon = canonical_column_id(&col.id);
         let cell = match canon {
             "title" => {
@@ -2748,6 +2812,7 @@ mod tests {
                 align: spec.align,
                 header_icon: spec.header_icon,
                 plugin_id: None,
+                tag: None,
             })
             .collect();
 
@@ -2781,7 +2846,7 @@ mod tests {
     #[test]
     fn column_header_menu_includes_autofit_and_fit_to_window_actions() {
         let visible: Vec<String> = vec!["title".into(), "creator".into(), "year".into()];
-        let items = column_picker_menu(&visible, &[], Some("creator"));
+        let items = column_picker_menu(&visible, &[], &[], Some("creator"));
         let labels: Vec<&str> = items
             .iter()
             .filter_map(|it| match it {
@@ -2795,7 +2860,7 @@ mod tests {
         assert!(labels.contains(&"Restore Default Columns"));
 
         // Right-clicking empty header area omits "Autofit this column"
-        let empty_items = column_picker_menu(&visible, &[], None);
+        let empty_items = column_picker_menu(&visible, &[], &[], None);
         let empty_labels: Vec<&str> = empty_items
             .iter()
             .filter_map(|it| match it {

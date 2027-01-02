@@ -46,6 +46,24 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
 
 **Customising columns.** In the Classic view, click the **Customise Classic View** icon at the right of the sort bar (or choose **Tools > Customise Classic View**, or right-click a column header). The panel stays open beside the list while you choose. There you can also show or hide the selection checkboxes. You can choose Creator, Year, Publication, Item Type, Citation Key, DOI, Tags, Publisher, Language, Extra, Date Added, Date Modified, Attachments and Notes, and under **More fields** also Date, Journal Abbreviation, Volume, Issue, Pages, Number, Edition, Series, Section, Place, Short Title, ISBN, ISSN, PMID, PMCID, URL, Accessed, Library Catalog, Call Number, Archive, Archive Location and Rights. The title is always there. The Attachments column shows an icon with the number of attachments. The default columns are Title, Creator, Year, Publication, Date Added and Attachments.
 
+### A check box for a status tag
+
+Many people use tags for the status of a paper, for example `/unread` or `/important`. Zinc can show such a tag as a column with a check box. A check mark means that the paper has the tag. For Zinc, a status tag is a normal tag: you decide which tags you use in this way.
+
+1. Click the **Customise Classic View** icon, or right-click a column header, and choose **Add a Column for a Status Tag…**.
+2. Type a title for the column. If you leave it empty, Zinc makes one from the tag: for `/to-be-read` it is "To be read".
+3. Choose one of the existing tags, or type a new one. The list shows the tags that contain what you type.
+
+A click on the check box adds the tag to the paper or removes it. If several papers are selected, a click on one of them changes all of them. `Ctrl+Z` takes the change back. A click on the header sorts the list: the papers with the tag come first.
+
+You can add several of these columns. To change or remove one, right-click its header and choose the entry **Edit** with its title, or click the pencil beside it in the panel. If you remove the column, the papers keep the tag.
+
+In the **List** view, the same check boxes can be on the cards: choose **Add a Check Box for a Status Tag…** in **Customise List View**. The check boxes come first in the line of the extra fields. A tag that you added in one view is offered in the other one too.
+
+The columns are part of the settings of this computer. The tags themselves are normal tags: they sync, and Zotero shows them too. If you rename a tag, its column follows, unless papers of another library still have the old name.
+
+### Columns of plugins
+
 Plugins can add columns of their own, for example with a rating or a number of citations. The panel lists them under **From plugins**, and the menu of the column headers under **Plugin Columns**. They are hidden until you choose them, and you can move and resize them like the other columns. A click on the header sorts the list if the plugin allows it. When the list is grouped by first author or by whether an item has a PDF, these columns do not sort inside the groups.
 
 ### Grouping and sorting

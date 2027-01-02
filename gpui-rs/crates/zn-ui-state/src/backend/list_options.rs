@@ -2,7 +2,7 @@
 
 use zn_base::schema::canonical_field;
 
-use super::{AppState, is_plugin_column_id, saved_search_full};
+use super::{AppState, is_plugin_column_id, saved_search_full, tag_columns::tag_of_column};
 use crate::types::{CardOption, MenuAction, PluginColumnDef};
 
 /// Fields that the panel offers under "More fields", with the names of the item schema.
@@ -33,7 +33,12 @@ impl AppState {
 
     /// The extra fields of a card that exist now. Those of a plugin that is off wait for it.
     pub fn shown_card_fields(&self) -> impl Iterator<Item = &str> {
-        let exists = |id: &&str| !is_plugin_column_id(id) || self.plugins.columns.iter().any(|column| column.id == *id);
+        let exists = |id: &&str| {
+            if tag_of_column(id).is_some() {
+                return self.tag_column(id).is_some();
+            }
+            !is_plugin_column_id(id) || self.plugins.columns.iter().any(|column| column.id == *id)
+        };
         self.card_fields.iter().map(String::as_str).filter(exists)
     }
 
@@ -56,6 +61,8 @@ impl AppState {
         for id in self.visible_columns.iter().chain(&self.card_fields) {
             let key = if is_plugin_column_id(id) {
                 self.plugins.columns.iter().find(|column| column.id == *id && column.sortable).map(|_| id.as_str())
+            } else if tag_of_column(id).is_some() {
+                self.tag_column(id).map(|_| id.as_str())
             } else {
                 canonical_field(id).filter(|id| *id != "title" && *id != "publicationTitle")
             };

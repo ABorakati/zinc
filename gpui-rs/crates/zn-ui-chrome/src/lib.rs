@@ -6,6 +6,8 @@ mod advanced_search;
 pub mod first_run;
 pub mod overlays;
 pub mod question;
+mod tag_column_dialog;
+mod tag_pills;
 pub mod sidebar;
 pub mod top_bar;
 

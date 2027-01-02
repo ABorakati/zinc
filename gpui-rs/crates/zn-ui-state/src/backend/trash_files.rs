@@ -51,6 +51,7 @@ pub(crate) fn rename_tag_in_app(
                 }
             }
             st.tag_filter = updated;
+            st.column_follows_tag(old, clean);
             st.record_tag_change(format!("Rename tag \"{old}\" to \"{clean}\""), before);
             st.after_tag_change(cx);
             st.toast(
@@ -93,6 +94,7 @@ pub(crate) fn merge_tag_in_app(
             if had_source && !st.tag_filter.iter().any(|t| t == clean) {
                 st.tag_filter.push(clean.to_owned());
             }
+            st.column_follows_tag(source, clean);
             st.record_tag_change(format!("Merge tag \"{source}\" into \"{clean}\""), before);
             st.after_tag_change(cx);
             st.toast(

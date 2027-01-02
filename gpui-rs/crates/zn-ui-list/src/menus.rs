@@ -4,6 +4,7 @@ use zn_ui_state::{
     AppState, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
     PluginColumnDef, PopupMenuItem, QuickSearchMode, SortLevel, ViewMode,
 };
+use zn_ui_state::backend::tag_columns::TagColumn;
 use zn_ui_theme::{tp, tr};
 
 use crate::groups::{field_str, is_regular, is_starred, open_icon, open_label};
@@ -1205,6 +1206,7 @@ fn item_menu_entry_items(
 pub fn column_picker_menu(
     visible_columns: &[String],
     plugin_columns: &[PluginColumnDef],
+    tag_columns: &[TagColumn],
     clicked_column: Option<&str>,
 ) -> Vec<PopupMenuItem> {
     let mut out = Vec::new();
@@ -1255,6 +1257,22 @@ pub fn column_picker_menu(
             MenuAction::ToggleColumn(toggle_id),
         ));
     }
+    out.push(PopupMenuItem::Separator);
+    if !tag_columns.is_empty() {
+        out.push(PopupMenuItem::Heading(tr(MsgId::TagColumns).into()));
+        for column in tag_columns {
+            let id = column.id();
+            let shown = visible_columns.contains(&id);
+            out.push(action_item(&column.title, None, None, shown, false, false, MenuAction::ToggleColumn(id)));
+        }
+    }
+    if let Some(column) = clicked_column.and_then(|id| tag_columns.iter().find(|column| column.id() == id)) {
+        let label = zn_ui_theme::tf(MsgId::TagColumnEdit, &[("title", Arg::Text(&column.title))]);
+        let action = MenuAction::OpenTagColumnDialog(Some(column.tag.clone()));
+        out.push(action_item(label, Some("pencil"), None, false, false, false, action));
+    }
+    let add = MenuAction::OpenTagColumnDialog(None);
+    out.push(action_item(tr(MsgId::TagColumnAddToTable), Some("plus"), None, false, false, false, add));
     let mut plugin_columns = plugin_columns.iter().filter(|c| c.in_picker).peekable();
     if plugin_columns.peek().is_some() {
         out.push(PopupMenuItem::Separator);

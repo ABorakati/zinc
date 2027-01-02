@@ -186,6 +186,7 @@ mod plugin_columns;
 pub use plugin_columns::is_plugin_column_id;
 pub mod child_menu;
 pub mod list_options;
+pub mod tag_columns;
 pub mod menus_extra;
 mod proxies;
 mod read_state;
@@ -457,6 +458,8 @@ pub struct AppState {
     pub show_card_citekey: bool,
     /// Fields in the extra line of the cards, in the order they were chosen.
     pub card_fields: Vec<String>,
+    /// The columns with a check box for a tag.
+    pub tag_columns: Vec<tag_columns::TagColumn>,
     pub show_card_actions: bool,
     pub show_card_action_primary: bool,
     pub show_card_action_webpage: bool,
@@ -1789,6 +1792,7 @@ impl AppState {
             show_card_doi: prefs.show_card_doi,
             show_card_citekey: prefs.show_card_citekey,
             card_fields: prefs.card_fields,
+            tag_columns: prefs.tag_columns,
             show_card_actions: prefs.show_card_actions,
             show_card_action_primary: prefs.show_card_action_primary,
             show_card_action_webpage: prefs.show_card_action_webpage,
@@ -7349,6 +7353,7 @@ impl AppState {
                     cx.notify();
                 }
             }
+            MenuAction::OpenTagColumnDialog(tag) => self.open_tag_column_dialog(tag, cx),
             MenuAction::OpenRenameTagDialog(tag) => {
                 self.open_dialog = Some(ActiveDialog::RenameTag { tag });
                 cx.notify();

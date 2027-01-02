@@ -37,6 +37,7 @@ use crate::open::{open_child, open_item_in_place, open_note_of};
 use crate::rows::{build_rows, ListRow};
 use crate::ItemsPaneView;
 use zn_ui_state::backend::is_plugin_column_id;
+use zn_ui_state::backend::tag_columns::tag_of_column;
 
 /// Vertical padding `(top, bottom)` of a group header row; always equal so content is centred.
 pub(crate) fn group_header_padding(_scale: f32) -> (f32, f32) {
@@ -2747,16 +2748,19 @@ fn render_card_row(
     if cfg.extra_line {
         main = main.child(
             div()
+                .flex_row_dir(theme.dir)
+                .items_center()
+                .gap(px(12.))
                 .mt(px(m.meta_mt))
                 .h(px(m.meta_lh))
                 .w_full()
                 .min_w_0()
+                .overflow_hidden()
                 .text_size(px(m.meta_font))
                 .line_height(px(m.meta_lh))
                 .text_color(theme.muted_foreground)
-                .text_start(theme.dir)
-                .truncate()
-                .child(extra_line(st, item)),
+                .children(tag_boxes(state, st, item, row_idx, focus_handle, &m, theme))
+                .child(div().flex_1().min_w_0().text_start(theme.dir).truncate().child(extra_line(st, item))),
         );
     }
 
@@ -3140,10 +3144,38 @@ fn render_source_line(
     row
 }
 
+/// The tags with a check box, before the other fields of that line. They are at the same place on every card.
+fn tag_boxes(
+    state: &Entity<AppState>,
+    st: &AppState,
+    item: &ItemSummary,
+    row_idx: usize,
+    focus_handle: &FocusHandle,
+    m: &CardMetrics,
+    theme: &ThemeTokens,
+) -> Vec<Div> {
+    let columns = st.shown_card_fields().filter_map(|id| st.tag_column(id));
+    let boxes = columns.map(|column| {
+        let id = SharedString::from(format!("card-tag-box-{row_idx}-{}", column.tag));
+        let size = px((m.meta_lh - 3.).min(16.));
+        div()
+            .flex_row_dir(theme.dir)
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .child(
+                crate::table::tag_checkbox(id, state, st, item, &column.tag, &column.title, focus_handle, theme)
+                    .size(size),
+            )
+            .child(div().max_w(px(160. * theme.scale)).truncate().child(column.title.clone()))
+    });
+    boxes.collect()
+}
+
 /// The fields that were chosen besides the usual ones: "Volume 12 · Pages 3-9".
 fn extra_line(st: &AppState, item: &ItemSummary) -> String {
     let mut line = String::new();
-    for id in st.shown_card_fields() {
+    for id in st.shown_card_fields().filter(|id| tag_of_column(id).is_none()) {
         let value = crate::table::cell_text(st, id, item);
         if value.is_empty() {
             continue;

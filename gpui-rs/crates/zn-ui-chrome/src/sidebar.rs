@@ -29,9 +29,8 @@ use zn_ui_theme::{
     is_context_menu_key, is_tab_key, parse_hex_color, sidebar_glow_layer, tr, with_alpha,
 };
 
+use crate::tag_pills::{compute_visible_tags_top, more_tags, no_tags, tag_pill, tag_pills};
 use crate::top_bar::topbar_tooltip;
-
-const TAG_LIMIT: usize = 500;
 
 /// The menu of the Group Libraries heading, and of one group.
 fn groups_menu(st: &AppState, library_id: Option<i64>) -> Vec<PopupMenuItem> {
@@ -2654,24 +2653,10 @@ impl SidebarView {
             }
         }
 
-        let hover_ring = with_alpha(theme.primary, 0.5);
-        let mut wrap = div().flex().flex_wrap().items_start().gap(px(4.)).w_full();
+        let mut wrap = tag_pills();
 
         if extra_active.is_empty() && shown_tags.is_empty() {
-            wrap = wrap.child(
-                div()
-                    .px(px(4.))
-                    .py(px(2.))
-                    .text_size(px(12. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .child(if snap.tags_loading {
-                        tr(MsgId::SidebarLoadingTags)
-                    } else if !has_visible_tags {
-                        tr(MsgId::SidebarNoTags)
-                    } else {
-                        tr(MsgId::SidebarNoMatchingTags)
-                    }),
-            );
+            wrap = wrap.child(no_tags(snap.tags_loading, has_visible_tags, theme));
         } else {
             for (idx, tag) in extra_active
                 .iter()
@@ -2680,44 +2665,15 @@ impl SidebarView {
                 .enumerate()
             {
                 let active = snap.tag_filter.iter().any(|t| t == &tag.tag);
-                let color_info = snap.tag_colors.get(&tag.tag);
-                let dot_color = color_info.and_then(|c| parse_hex_color(&c.color));
-                let slot_num = color_info
-                    .filter(|c| c.position < 9)
-                    .map(|c| c.position + 1);
-                let has_color = dot_color.is_some();
                 let tag_for_click = tag.tag.clone();
                 let tag_for_drop = tag.tag.clone();
                 let tag_for_menu = tag.tag.clone();
                 let tag_drop_bg = theme.primary_tint;
                 let tag_drop_border = theme.primary;
-                let active_border = with_alpha(theme.primary, 0.55);
-                let active_hover_border = theme.primary;
+                let has_color =
+                    snap.tag_colors.get(&tag.tag).is_some_and(|c| parse_hex_color(&c.color).is_some());
 
-                let mut pill = div()
-                    .id(("tag-pill", idx))
-                    .debug_selector(move || format!("sidebar-tag-pill-{idx}"))
-                    .flex()
-                    .flex_none()
-                    .h(px(crate::grow(theme.scale, 24.)))
-                    .max_w_full()
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded_full()
-                    .border_1()
-                    .px(px(10.))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(theme.primary_tint)
-                            .border_color(active_border)
-                            .shadow(theme.sm_shadow())
-                            .hover(move |s| s.border_color(active_hover_border))
-                    })
-                    .when(!active, |d| {
-                        d.bg(theme.background)
-                            .border_color(theme.border)
-                            .hover(move |s| s.border_color(hover_ring))
-                    })
+                let pill = tag_pill("sidebar-tag-pill", idx, &tag.tag, active, &snap.tag_colors, theme)
                     .drag_over::<DragItemsPayload>(move |style, _payload, _window, _cx| {
                         style.bg(tag_drop_bg).border_color(tag_drop_border)
                     })
@@ -2794,68 +2750,10 @@ impl SidebarView {
                         }),
                     );
 
-                if active {
-                    pill = pill.child(icon("check", 12., theme.primary_deep));
-                }
-
-                if let Some(c) = dot_color {
-                    pill = pill.child(div().size(px(7.)).flex_none().rounded_full().bg(c));
-                }
-
-                pill = pill.child(
-                    div()
-                        .max_w(px(crate::grow(theme.scale, 200.)))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(12. * theme.scale))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            theme.primary_deep
-                        } else {
-                            theme.secondary_foreground
-                        })
-                        .when(is_rtl(&tag.tag), |d| d.text_right())
-                        .child(auto_bidi(&tag.tag)),
-                );
-
-                if let Some(slot) = slot_num {
-                    pill = pill.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10. * theme.scale))
-                            .font_family(theme.font_mono.clone())
-                            .text_color(if active {
-                                theme.primary_deep
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(slot.to_string()),
-                    );
-                }
-
                 wrap = wrap.child(pill);
             }
 
-            if total_filtered > TAG_LIMIT {
-                wrap = wrap.child(
-                    div()
-                        .flex()
-                        .h(px(crate::grow(theme.scale, 24.)))
-                        .items_center()
-                        .px(px(6.))
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(zn_ui_theme::tf(
-                        MsgId::SidebarPlusMore,
-                        &[("count", zn_i18n::Arg::Int((total_filtered - TAG_LIMIT) as i64))],
-                    )),
-                );
-            }
+            wrap = wrap.children(more_tags(total_filtered, theme));
         }
 
         pane.child(elastic_viewport_with_inertia(
@@ -3296,65 +3194,6 @@ pub(crate) fn hash_theme_sig(st: &AppState, theme: Option<&ThemeTokens>) -> u64 
         t.font_title.hash(&mut h);
     }
     h.finish()
-}
-
-fn contains_ascii_ignore_case(haystack: &str, needle_ascii_lower: &str) -> bool {
-    let q = needle_ascii_lower.as_bytes();
-    if q.is_empty() {
-        return true;
-    }
-    let h = haystack.as_bytes();
-    if q.len() > h.len() {
-        return false;
-    }
-    h.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q))
-}
-
-fn cmp_ascii_lowercase(a: &str, b: &str) -> std::cmp::Ordering {
-    a.bytes()
-        .map(|x| x.to_ascii_lowercase())
-        .cmp(b.bytes().map(|y| y.to_ascii_lowercase()))
-}
-
-fn compute_visible_tags_top(st: &AppState, query_lower: &str) -> (bool, usize, Rc<[TagCount]>) {
-    let filter_auto = !st.show_auto_tags && !st.auto_only_tags.is_empty();
-    let has_query = !query_lower.is_empty();
-    let mut has_visible_tags = false;
-    let mut matching: Vec<(&TagCount, usize)> = Vec::new();
-    for t in &st.tags {
-        if filter_auto
-            && st.auto_only_tags.contains(&t.tag)
-            && !st.tag_colors.contains_key(&t.tag)
-        {
-            continue;
-        }
-        has_visible_tags = true;
-        if has_query && !contains_ascii_ignore_case(&t.tag, query_lower) {
-            continue;
-        }
-        let pos = st
-            .tag_colors
-            .get(&t.tag)
-            .map(|c| c.position)
-            .unwrap_or(usize::MAX);
-        matching.push((t, pos));
-    }
-    let total_filtered = matching.len();
-    let cmp = |a: &(&TagCount, usize), b: &(&TagCount, usize)| {
-        a.1.cmp(&b.1)
-            .then_with(|| cmp_ascii_lowercase(&a.0.tag, &b.0.tag))
-    };
-    if matching.len() > TAG_LIMIT {
-        matching.select_nth_unstable_by(TAG_LIMIT, cmp);
-        matching.truncate(TAG_LIMIT);
-    }
-    matching.sort_unstable_by(cmp);
-    let shown: Rc<[TagCount]> = matching
-        .into_iter()
-        .map(|(t, _)| t.clone())
-        .collect::<Vec<_>>()
-        .into();
-    (has_visible_tags, total_filtered, shown)
 }
 
 fn step_nav_target(
