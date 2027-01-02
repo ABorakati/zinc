@@ -1126,7 +1126,7 @@ fn launch_standalone_edge_sidebar(
     on_first_open: Box<dyn FnOnce(&mut App)>,
     cx: &mut App,
 ) {
-    app_state.update(cx, |st, _cx| {
+    app_state.update(cx, |st, cx| {
         st.suppress_startup_connector_prompt();
         st.set_rich_clipboard_writer(std::sync::Arc::new(
             zn_clipboard::write_plain_and_html,
@@ -1137,7 +1137,14 @@ fn launch_standalone_edge_sidebar(
         st.set_system_paste_fn(std::sync::Arc::new(
             crate::paste_into_previous_window,
         ));
+        st.set_foreground_app_fn(std::sync::Arc::new(
+            crate::foreground_app::foreground_app,
+        ));
         st.universal_picker_edge_tab_enabled = true;
+        crate::sidebar_instance::tell(st.window_news());
+        if crate::sidebar_instance::take_asked() {
+            st.set_edge_cite_sidebar_open(true, cx);
+        }
     });
     let shortcuts = app_state.read(cx).shortcuts.clone();
     crate::apply_app_shortcuts(cx, &shortcuts);
@@ -1228,6 +1235,9 @@ fn launch_standalone_edge_sidebar(
 
                 let (should_exit, next) = zn_ui_theme::hot_call(|| {
                     state_poll.update(cx, |st, cx| {
+                        if crate::sidebar_instance::take_asked() {
+                            st.set_edge_cite_sidebar_open(true, cx);
+                        }
                         st.poll_service_events(cx);
                         if st.service_status.connector_running
                             || st.service_status.api_port != 0
@@ -2399,12 +2409,14 @@ fn finish_startup_with_state(
                                     }
                                     if want_edge_sidebar {
                                         state_poll.update(cx, |st, _| st.stop_services());
+                                        // The new process reads that it is at the side now.
+                                        zn_ui_state::backend::flush_saved_prefs();
                                         let trimmed = db_path.trim();
                                         let db_opt = (!trimmed.is_empty() && trimmed != ":memory:")
                                             .then_some(trimmed);
                                         if let Ok(exe) = std::env::current_exe()
                                             && let Err(err) =
-                                                zn_engine_ctl::zotero_compat::spawn_edge_sidebar(&exe, db_opt)
+                                                zn_engine_ctl::zotero_compat::spawn_cite_picker(&exe, db_opt)
                                         {
                                             log::warn!(
                                                 "zinc-gpui --cite-picker: failed to spawn edge sidebar on dock: {err}"
@@ -3209,7 +3221,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
         return run_prompt_window();
     }
 
-    let launch = parse_args();
+    let mut launch = parse_args();
     // Asked before Zinc shows anything and becomes the app in front itself.
     let source_app = launch
         .cite_picker
@@ -3289,12 +3301,25 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
             telemetry::trace_mark("cite_picker_ipc_wake", "ok");
             return;
         }
+        if zn_ui_state::backend::saved_citation_manager_docked() {
+            launch.cite_picker = false;
+            launch.edge_sidebar = true;
+            crate::sidebar_instance::ask_to_open();
+        }
     }
 
     if launch.edge_sidebar && !launch.demo && !is_automation {
         let api_port = zn_engine_ctl::configured_api_port();
         if zn_engine_ctl::zotero_compat::is_desktop_app_running(api_port) {
             telemetry::trace_mark("edge_sidebar_desktop_active", "skip");
+            return;
+        }
+        if let Some(library) = resolved_db_path.as_deref().filter(|path| *path != ":memory:")
+            && !crate::sidebar_instance::claim(
+                platform::app_data_dir().join("citation-sidebar"),
+                library,
+            )
+        {
             return;
         }
     }

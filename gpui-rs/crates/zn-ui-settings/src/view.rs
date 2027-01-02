@@ -2215,10 +2215,8 @@ impl SettingsView {
                         let chosen_id = installed.id.clone();
                         let chosen_title = installed.title.clone();
                         view.state.update(cx, |s, cx| {
-                            s.cite_style = chosen_id;
                             s.clear_style_preview(cx);
-                            s.refresh_cite_preview(cx);
-                            s.save_prefs_now();
+                            s.set_cite_style(chosen_id, cx);
                             s.toast(
                                 tr_args(
                                     MsgId::SettingsCiteInstalledTitle,
@@ -2292,10 +2290,7 @@ impl SettingsView {
             CslPickerTab::Installed => {
                 self.state.update(cx, |s, cx| {
                     s.clear_style_preview(cx);
-                    s.cite_style = row.id;
-                    s.refresh_cite_preview(cx);
-                    s.save_prefs_now();
-                    cx.notify();
+                    s.set_cite_style(row.id, cx);
                 });
             }
             CslPickerTab::Online => self.select_online_row(&row, cx),
@@ -2343,9 +2338,7 @@ impl SettingsView {
                 let style_title = installed.title.clone();
                 let target_s = target_dir.display().to_string();
                 self.state.update(cx, |s, cx| {
-                    s.cite_style = style_id;
-                    s.refresh_cite_preview(cx);
-                    s.save_prefs_now();
+                    s.set_cite_style(style_id, cx);
                     s.toast(
                         tr_args(
                             MsgId::SettingsCiteInstalledTitle,
@@ -4930,10 +4923,7 @@ impl SettingsView {
                                     let target = style_id.clone();
                                     st.update(cx, |s, cx| {
                                         s.clear_style_preview(cx);
-                                        s.cite_style = target;
-                                        s.refresh_cite_preview(cx);
-                                        s.save_prefs_now();
-                                        cx.notify();
+                                        s.set_cite_style(target, cx);
                                     });
                                 })
                                 .child(
@@ -5264,10 +5254,7 @@ impl SettingsView {
                                                     let target = use_id.clone();
                                                     st.update(cx, |s, cx| {
                                                         s.clear_style_preview(cx);
-                                                        s.cite_style = target;
-                                                        s.refresh_cite_preview(cx);
-                                                        s.save_prefs_now();
-                                                        cx.notify();
+                                                        s.set_cite_style(target, cx);
                                                     });
                                                 },
                                             ),
@@ -5814,10 +5801,7 @@ impl SettingsView {
                 let target = id.clone();
                 this.state.update(cx, |s, cx| {
                     s.clear_style_preview(cx);
-                    s.cite_style = target;
-                    s.refresh_cite_preview(cx);
-                    s.save_prefs_now();
-                    cx.notify();
+                    s.set_cite_style(target, cx);
                 });
             }))
             .into_any_element()

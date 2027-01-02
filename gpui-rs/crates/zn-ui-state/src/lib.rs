@@ -81,7 +81,7 @@ pub use backend::zotero_local_sync::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::universal_cite::cite_picker_command;
 pub use backend::universal_cite::{
-    ForegroundAppFn, RichClipboardReader, RichClipboardWriter, SystemPasteFn,
+    ForegroundAppFn, RECENT_CITE_STYLES, RichClipboardReader, RichClipboardWriter, SystemPasteFn,
     UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use zn_services::{CiteFolderConfig, CiteFolderStatus, CiteWatchStatus};
@@ -94,7 +94,7 @@ pub use zn_cite_runtime::{
 pub use zn_doc_cite::{
     ClipboardRefreshResult, LATEX_CITE_COMMANDS, ScanDocumentKind, ScanDocumentResult,
     ScanPreviewResult, ScanPreviewRow, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
-    UnmatchedMarker, default_scanned_output_path, format_latex_cluster, format_pandoc_cluster,
+    UnmatchedMarker, default_scanned_output_path, format_key_cluster, format_latex_cluster, format_pandoc_cluster,
     format_scannable_cluster, normalize_latex_command,
 };
 pub use backend::{
@@ -174,6 +174,7 @@ pub fn universal_cite_format_label(fmt: UniversalCiteFormat) -> zn_i18n::SharedT
         UniversalCiteFormat::Formatted => zn_i18n::t(MsgId::CiteFmtRichCitation),
         UniversalCiteFormat::Bibliography => zn_i18n::t(MsgId::CiteFmtBibliography),
         UniversalCiteFormat::Scannable => zn_i18n::t(MsgId::CiteFmtScannable),
+        UniversalCiteFormat::CitationKey => zn_i18n::t(MsgId::CiteFmtCitationKey),
         UniversalCiteFormat::Latex | UniversalCiteFormat::Pandoc => SharedText::Static(fmt.label()),
     }
 }

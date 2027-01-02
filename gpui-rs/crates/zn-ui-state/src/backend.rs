@@ -106,7 +106,7 @@ use persistence::read_prefs_file;
 use persistence::{LoadedPrefs, PrefsProblem, load_prefs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use persistence::{
-    default_user_db_path, saved_cite_watch_config, saved_fulltext_settings,
+    default_user_db_path, flush_saved_prefs, saved_citation_manager_docked, saved_cite_watch_config, saved_fulltext_settings,
     saved_prefs_watch_documents,
 };
 pub use persistence::{
@@ -584,6 +584,8 @@ pub struct AppState {
     /// Zotero's "Include URLs of paper articles in references" (off by default).
     pub cite_paper_article_urls: bool,
     pub cite_style: String,
+    /// The citation styles chosen last, newest first (see [`AppState::set_cite_style`]).
+    pub recent_cite_styles: Vec<String>,
     pub style_list_sort: StyleSort,
     pub style_list_group: StyleGroupBy,
     /// Only citation styles of this field of study (`"medicine"`); not kept after a restart.
@@ -599,12 +601,21 @@ pub struct AppState {
     pub universal_picker_app_formats:
         std::collections::BTreeMap<String, zn_doc_cite::UniversalCiteFormat>,
     pub universal_picker_latex_command: String,
+    /// The Citation Manager is kept at the side of the screen instead of in a window.
+    pub citation_manager_docked: bool,
+    pub citation_manager_tab: crate::types::CitationTab,
+    pub citation_window: crate::types::CitationWindowPlace,
+    /// When the sidebar last closed because the person clicked somewhere else.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) citation_sidebar_left_at: Option<std::time::Instant>,
     pub universal_picker_pinned: bool,
     pub universal_picker_edge_tab_enabled: bool,
     pub edge_cite_sidebar_open: bool,
     pub edge_cite_sidebar_width: f32,
     pub edge_cite_sidebar_focus_on_open: bool,
     pub universal_hotkey_status: String,
+    /// The desktop takes the shortcut. True until it says no.
+    pub universal_hotkey_works: bool,
     /// Internal citation preview, warm-up, and universal citation picker runtime state.
     cite_rt: CiteRuntimeState,
     /// Documents whose citations are refreshed after each save.
@@ -839,6 +850,8 @@ pub(super) struct CiteRuntimeState {
     pub(super) universal_picker_seq: u64,
     /// App the open picker was called from (`zn_doc_cite::normalize_app_id`).
     pub(super) universal_picker_app: Option<String>,
+    /// The open picker was called from a window of Zinc, so a paste would end up in Zinc.
+    pub(super) picker_from_zinc: bool,
     pub(super) foreground_app_fn: Option<ForegroundAppFn>,
     /// Pastes asked for with **Insert** that have not reached the writing app yet.
     pub(super) pending_pastes: usize,
@@ -858,6 +871,7 @@ impl Default for CiteRuntimeState {
             copy_progress_toast: None,
             universal_picker_seq: 0,
             universal_picker_app: None,
+            picker_from_zinc: false,
             foreground_app_fn: None,
             pending_pastes: 0,
             rich_clipboard_writer: None,
@@ -1494,6 +1508,7 @@ impl AppState {
 
         let (
             prefs,
+            saved_prefs,
             had_existing_prefs_on_load,
             prefs_problem,
             fulltext_settings,
@@ -1506,6 +1521,10 @@ impl AppState {
                 existed: had_existing_prefs_on_load,
                 problem: prefs_problem,
             } = load_prefs(is_demo);
+            #[cfg(not(target_arch = "wasm32"))]
+            let saved_prefs = persistence::prefs_map(&prefs);
+            #[cfg(target_arch = "wasm32")]
+            let saved_prefs = ();
             let fulltext_settings = prefs.fulltext_settings.take().unwrap_or_else(|| {
                 if is_demo || db_path == ":memory:" {
                     return Default::default();
@@ -1526,12 +1545,17 @@ impl AppState {
             let collection_styles = CollectionStyleStore::load(collection_style_path(is_demo));
             (
                 prefs,
+                saved_prefs,
                 had_existing_prefs_on_load,
                 prefs_problem,
                 fulltext_settings,
                 collection_styles,
             )
         };
+        #[cfg(target_arch = "wasm32")]
+        let () = saved_prefs;
+        let (picker_default_format, picker_last_format, picker_app_formats) =
+            prefs.picker_formats();
         let (read_state_file, initial_read_keys, read_meta) = {
             let _span =
                 TraceSpan::start("read_state_open", "").with_slow_warn(Duration::from_millis(50));
@@ -1846,6 +1870,8 @@ impl AppState {
                 read_meta,
                 prefs_save_blocked: matches!(prefs_problem, Some(PrefsProblem::Unreadable)),
                 #[cfg(not(target_arch = "wasm32"))]
+                saved_prefs: std::sync::Mutex::new(saved_prefs),
+                #[cfg(not(target_arch = "wasm32"))]
                 quit_flush: None,
             },
             extra: extra_state,
@@ -1902,6 +1928,7 @@ impl AppState {
             cite_engine: prefs.cite_engine,
             cite_paper_article_urls: prefs.cite_paper_article_urls,
             cite_style: prefs.cite_style,
+            recent_cite_styles: prefs.recent_cite_styles,
             style_list_sort: prefs.style_list_sort,
             style_list_group: prefs.style_list_group,
             style_list_field: None,
@@ -1909,9 +1936,14 @@ impl AppState {
             citeproc_js_error: None,
             universal_picker_hotkey_enabled: prefs.universal_picker_hotkey_enabled,
             universal_picker_hotkey: prefs.universal_picker_hotkey,
-            universal_picker_default_format: prefs.universal_picker_default_format,
-            universal_picker_last_format: prefs.universal_picker_last_format,
-            universal_picker_app_formats: prefs.universal_picker_app_formats,
+            universal_picker_default_format: picker_default_format,
+            universal_picker_last_format: picker_last_format,
+            universal_picker_app_formats: picker_app_formats,
+            citation_manager_docked: prefs.citation_manager_docked,
+            citation_manager_tab: prefs.citation_manager_tab,
+            citation_window: prefs.citation_window,
+            #[cfg(not(target_arch = "wasm32"))]
+            citation_sidebar_left_at: None,
             universal_picker_latex_command: prefs.universal_picker_latex_command,
             universal_picker_pinned: prefs.universal_picker_pinned,
             universal_picker_edge_tab_enabled: prefs.universal_picker_edge_tab_enabled,
@@ -1920,6 +1952,7 @@ impl AppState {
                 .edge_cite_sidebar_width
                 .clamp(EDGE_CITE_SIDEBAR_MIN_W, EDGE_CITE_SIDEBAR_MAX_W),
             edge_cite_sidebar_focus_on_open: true,
+            universal_hotkey_works: true,
             universal_hotkey_status: if prefs.universal_picker_hotkey_enabled {
                 "Initializing…".to_owned()
             } else {
@@ -6111,6 +6144,8 @@ impl AppState {
             ) {
                 self.open_dialog = None;
                 self.cite_rt.universal_picker_app = None;
+                // Its last place may still wait to be saved, and a picker on its own quits now.
+                self.save_prefs_now();
             }
             cx.notify();
             return;
@@ -7393,6 +7428,11 @@ impl AppState {
                 cx.notify();
             }
             MenuAction::OpenUniversalCitePicker => {
+                self.open_universal_cite_picker(cx);
+            }
+            MenuAction::OpenCitePickerWithSelection => self.open_cite_picker_with_selection(cx),
+            MenuAction::ToggleCitationManagerDocked => {
+                self.set_citation_manager_docked(!self.citation_manager_docked, cx);
                 self.open_universal_cite_picker(cx);
             }
             MenuAction::OpenDocumentScanner => {

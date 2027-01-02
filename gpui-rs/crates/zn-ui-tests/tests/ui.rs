@@ -16,6 +16,7 @@ mod attachment_previews;
 mod attachments_and_loading;
 mod bbt_app;
 mod child_menu;
+mod citation_manager;
 mod cite_preview;
 mod citeproc_js_install_ui;
 mod connectors_and_wasm;

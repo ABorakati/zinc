@@ -13,10 +13,45 @@ pub(super) struct PersistenceState {
         allow(dead_code, reason = "the browser edition keeps no preferences file")
     )]
     pub(super) prefs_save_blocked: bool,
+    /// The preferences as this process last read or saved them. Only what differs is saved, so
+    /// that the app and a Citation Manager started on its own keep each other's changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) saved_prefs: std::sync::Mutex<PrefsMap>,
     /// Writes queued preference and read-mark files before the process ends.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) quit_flush: Option<Subscription>,
 }
+
+/// `prefs.json` as plain JSON.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type PrefsMap = serde_json::Map<String, Value>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn prefs_map(prefs: &PersistedPrefs) -> PrefsMap {
+    match serde_json::to_value(prefs) {
+        Ok(Value::Object(map)) => map,
+        _ => PrefsMap::new(),
+    }
+}
+
+/// Preferences the Citation Manager reads again each time it opens: another process may have
+/// changed them.
+#[cfg(not(target_arch = "wasm32"))]
+const CITATION_PREFS: &[&str] = &[
+    "cite_style",
+    "recent_cite_styles",
+    "universal_picker_default_format",
+    "universal_picker_last_format",
+    "universal_picker_app_formats",
+    "citation_key_format",
+    "universal_picker_latex_command",
+    "universal_picker_pinned",
+    "universal_picker_edge_tab_enabled",
+    "edge_cite_sidebar_width",
+    "citation_manager_docked",
+    "citation_manager_tab",
+    "citation_window",
+];
 
 /// Coalesced atomic background JSON writer for `prefs.json` and `read-state.json`.
 ///
@@ -30,10 +65,67 @@ pub(super) mod bg_persist {
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use serde_json::{Map, Value};
+
     const COALESCE_DELAY: Duration = Duration::from_millis(120);
 
+    enum Write {
+        /// The whole file.
+        File(String),
+        /// Only these entries of a JSON object, `null` to remove one; `whole` if there is no file.
+        Entries { changes: Map<String, Value>, whole: String },
+    }
+
+    impl Write {
+        /// This write with a later one of the same file.
+        fn then(self, later: Self) -> Self {
+            match (self, later) {
+                (Self::Entries { mut changes, .. }, Self::Entries { changes: new, whole }) => {
+                    changes.extend(new);
+                    Self::Entries { changes, whole }
+                }
+                (_, later) => later,
+            }
+        }
+
+        fn run(&self, path: &Path) -> std::io::Result<()> {
+            match self {
+                Self::File(content) => write_file_atomic(path, content),
+                Self::Entries { changes, whole } => write_entries(path, changes, whole),
+            }
+        }
+    }
+
+    /// Change entries of the JSON object in `path`. Two processes that do so take turns.
+    fn write_entries(
+        path: &Path,
+        changes: &Map<String, Value>,
+        whole: &str,
+    ) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock = std::fs::File::create(path.with_extension("json.lock"))?;
+        // Without the lock (some network folders have none) saving still beats losing the change.
+        let _ = lock.lock();
+        let saved = std::fs::read(path).ok();
+        let Some(mut saved) =
+            saved.and_then(|raw| serde_json::from_slice::<Map<String, Value>>(&raw).ok())
+        else {
+            return write_file_atomic(path, whole);
+        };
+        for (key, value) in changes {
+            if value.is_null() {
+                saved.remove(key);
+            } else {
+                saved.insert(key.clone(), value.clone());
+            }
+        }
+        write_file_atomic(path, &serde_json::to_string_pretty(&saved)?)
+    }
+
     struct State {
-        pending: HashMap<PathBuf, String>,
+        pending: HashMap<PathBuf, Write>,
         deadline: Option<Instant>,
         flush_requested: bool,
         writing: bool,
@@ -94,7 +186,7 @@ pub(super) mod bg_persist {
             let _ = std::thread::Builder::new()
                 .name("zn-bg-persist".into())
                 .spawn(move || loop {
-                    let batch: HashMap<PathBuf, String> = {
+                    let batch: HashMap<PathBuf, Write> = {
                         let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if st.pending.is_empty() {
@@ -123,8 +215,8 @@ pub(super) mod bg_persist {
                         st.writing = true;
                         std::mem::take(&mut st.pending)
                     };
-                    for (path, content) in batch {
-                        let _ = write_file_atomic(&path, &content);
+                    for (path, write) in batch {
+                        let _ = write.run(&path);
                     }
                     let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.writing = false;
@@ -139,17 +231,38 @@ pub(super) mod bg_persist {
 
     /// Writes `content` to `path`: soon and off the UI thread, or at once in tests.
     pub(in crate::backend) fn save(path: PathBuf, content: String) {
+        save_write(path, Write::File(content));
+    }
+
+    /// Like [`save`] for some entries of a JSON object; `whole` is the file if there is none yet.
+    pub(in crate::backend) fn save_entries(
+        path: PathBuf,
+        changes: Map<String, Value>,
+        whole: String,
+    ) {
+        save_write(path, Write::Entries { changes, whole });
+    }
+
+    fn save_write(path: PathBuf, write: Write) {
         if !should_persist_sync() {
-            enqueue(path, content);
-        } else if let Err(err) = write_file_atomic(&path, &content) {
+            enqueue_write(path, write);
+        } else if let Err(err) = write.run(&path) {
             eprintln!("zinc-gpui: could not save {}: {err}", path.display());
         }
     }
 
     pub(in crate::backend) fn enqueue(path: PathBuf, content: String) {
+        enqueue_write(path, Write::File(content));
+    }
+
+    fn enqueue_write(path: PathBuf, write: Write) {
         let w = writer();
         let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.pending.insert(path, content);
+        let write = match st.pending.remove(&path) {
+            Some(earlier) => earlier.then(write),
+            None => write,
+        };
+        st.pending.insert(path, write);
         st.deadline = Some(Instant::now() + COALESCE_DELAY);
         w.cv.notify_all();
     }
@@ -229,7 +342,7 @@ impl AppState {
             if self.is_demo || self.persistence_rt.prefs_save_blocked {
                 return;
             }
-            let prefs = PersistedPrefs {
+            let mut prefs = PersistedPrefs {
                 ui_locale: self.ui_locale.clone(),
                 theme_mode: self.theme_mode,
                 color_scheme: self.color_scheme,
@@ -337,11 +450,17 @@ impl AppState {
                 item_menu_switches: self.item_menu.to_prefs().1,
                 window_frame: self.window_frame.clone(),
                 watched_folders: self.watched_folders.clone(),
+                recent_cite_styles: self.recent_cite_styles.clone(),
                 universal_picker_hotkey_enabled: self.universal_picker_hotkey_enabled,
                 universal_picker_hotkey: self.universal_picker_hotkey.clone(),
-                universal_picker_default_format: self.universal_picker_default_format,
-                universal_picker_last_format: self.universal_picker_last_format,
-                universal_picker_app_formats: self.universal_picker_app_formats.clone(),
+                // Set below.
+                universal_picker_default_format: Default::default(),
+                universal_picker_last_format: None,
+                universal_picker_app_formats: Default::default(),
+                citation_key_format: Default::default(),
+                citation_manager_docked: self.citation_manager_docked,
+                citation_manager_tab: self.citation_manager_tab,
+                citation_window: self.citation_window.clone(),
                 universal_picker_latex_command: self.universal_picker_latex_command.clone(),
                 universal_picker_pinned: self.universal_picker_pinned,
                 universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
@@ -356,10 +475,111 @@ impl AppState {
                 semantic_model_update_dismissed: self.semantic.legacy_notice_dismissed,
                 ai_chat: self.ai_chat.clone(),
             };
-            if let Some(path) = prefs_file_path() {
-                if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-                    bg_persist::save(path, json);
+            prefs.set_picker_formats((
+                self.universal_picker_default_format,
+                self.universal_picker_last_format,
+                self.universal_picker_app_formats.clone(),
+            ));
+            let Some(path) = prefs_file_path() else {
+                return;
+            };
+            let Ok(whole) = serde_json::to_string_pretty(&prefs) else {
+                return;
+            };
+            let now = prefs_map(&prefs);
+            let mut saved = self.saved_prefs();
+            let mut changes: PrefsMap = now
+                .iter()
+                .filter(|(key, value)| saved.get(*key) != Some(*value))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let gone = saved.keys().filter(|key| !now.contains_key(*key));
+            changes.extend(gone.map(|key| (key.clone(), Value::Null)));
+            *saved = now;
+            drop(saved);
+            bg_persist::save_entries(path, changes, whole);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn saved_prefs(&self) -> std::sync::MutexGuard<'_, PrefsMap> {
+        self.persistence_rt
+            .saved_prefs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Take over what another process changed in the options of the Citation Manager.
+    pub(super) fn read_citation_prefs_again(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_demo || self.persistence_rt.prefs_save_blocked {
+                return;
+            }
+            // What this process changed last may still be on its way to the file.
+            bg_persist::flush();
+            let Some(file) = prefs_file_path()
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|raw| serde_json::from_slice::<PrefsMap>(&raw).ok())
+            else {
+                return;
+            };
+            let mut changed: PrefsMap = {
+                let mut saved = self.saved_prefs();
+                let changed: PrefsMap = CITATION_PREFS
+                    .iter()
+                    .filter_map(|key| Some((*key, file.get(*key)?)))
+                    .filter(|(key, value)| saved.get(*key) != Some(*value))
+                    .map(|(key, value)| (key.to_owned(), value.clone()))
+                    .collect();
+                saved.extend(changed.clone());
+                changed
+            };
+            if changed.is_empty() {
+                return;
+            }
+            // The formats are kept in several entries that belong together.
+            for key in CITATION_PREFS.iter().filter(|key| key.contains("format")) {
+                if let Some(value) = file.get(*key) {
+                    changed.insert((*key).to_owned(), value.clone());
                 }
+            }
+            let has = |key: &str| changed.contains_key(key);
+            let Ok(prefs) = serde_json::from_value::<PersistedPrefs>(Value::Object(changed.clone()))
+            else {
+                return;
+            };
+            (
+                self.universal_picker_default_format,
+                self.universal_picker_last_format,
+                self.universal_picker_app_formats,
+            ) = prefs.picker_formats();
+            if has("cite_style") {
+                self.cite_style = prefs.cite_style;
+            }
+            if has("recent_cite_styles") {
+                self.recent_cite_styles = prefs.recent_cite_styles;
+            }
+            if has("universal_picker_latex_command") {
+                self.universal_picker_latex_command = prefs.universal_picker_latex_command;
+            }
+            if has("universal_picker_pinned") {
+                self.universal_picker_pinned = prefs.universal_picker_pinned;
+            }
+            if has("universal_picker_edge_tab_enabled") {
+                self.universal_picker_edge_tab_enabled = prefs.universal_picker_edge_tab_enabled;
+            }
+            if has("edge_cite_sidebar_width") {
+                self.edge_cite_sidebar_width = prefs.edge_cite_sidebar_width;
+            }
+            if has("citation_manager_docked") {
+                self.citation_manager_docked = prefs.citation_manager_docked;
+            }
+            if has("citation_manager_tab") {
+                self.citation_manager_tab = prefs.citation_manager_tab;
+            }
+            if has("citation_window") {
+                self.citation_window = prefs.citation_window;
             }
         }
     }
@@ -504,6 +724,21 @@ pub fn saved_cite_watch_config() -> Option<zn_services::CiteWatchConfig> {
     let raw = std::fs::read(prefs_path()?).ok()?;
     let prefs: PersistedPrefs = serde_json::from_slice(&raw).ok()?;
     Some(prefs.cite_watch_config())
+}
+
+/// Whether the saved preferences keep the Citation Manager at the side of the screen.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn saved_citation_manager_docked() -> bool {
+    prefs_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|raw| serde_json::from_slice::<PersistedPrefs>(&raw).ok())
+        .is_some_and(|prefs| prefs.citation_manager_docked)
+}
+
+/// Write preferences that are on their way to the file now.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn flush_saved_prefs() {
+    bg_persist::flush();
 }
 
 /// Where the saved preferences say to look for PDFs, `None` when they cannot be read or say nothing.

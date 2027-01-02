@@ -27,7 +27,7 @@ use zn_doc_cite::DocWatchConfig;
 
 use super::AppState;
 use crate::types::{
-    ActiveDialog, EDGE_CITE_SIDEBAR_MAX_W, EDGE_CITE_SIDEBAR_MIN_W, ToastKind,
+    ActiveDialog, CitationTab, CitationWindowPlace, EDGE_CITE_SIDEBAR_MAX_W, EDGE_CITE_SIDEBAR_MIN_W, ToastKind,
     default_edge_cite_sidebar_width,
 };
 
@@ -93,6 +93,29 @@ fn cite_picker_command_for(exe: &Path) -> String {
 /// or the only one is in the tray.
 fn is_main_window_closed(open: usize, in_tray: bool) -> bool {
     open <= usize::from(in_tray)
+}
+
+/// How many citation styles used last are remembered.
+pub const RECENT_CITE_STYLES: usize = 3;
+
+/// Whether the person is in a window of Zinc right now. Wayland does not say which other app is in
+/// front, but every desktop says this.
+fn is_zinc_in_front(cx: &gpui::App) -> bool {
+    cx.active_window().is_some()
+}
+
+/// An item for [`AppState::open_cite_picker_with`].
+pub(super) fn picker_item(key: &str, data: &serde_json::Map<String, Value>, page: &str) -> Value {
+    let cols = zn_db::db::keys::derive_columns(data);
+    json!({
+        "key": key,
+        "title": cols.title,
+        "creators": cols.creators_summary,
+        "year": cols.year.map(|y| y.to_string()).unwrap_or_default(),
+        "citationKey": data.get("citationKey").and_then(Value::as_str).unwrap_or_default(),
+        "locator": page,
+        "label": "page",
+    })
 }
 
 impl AppState {
@@ -271,9 +294,15 @@ impl AppState {
     }
 
     /// Update the live runtime status of the OS global hotkey backend for Settings > Citations.
-    pub fn set_universal_hotkey_status(&mut self, status: String, cx: &mut Context<Self>) {
-        if self.universal_hotkey_status != status {
+    pub fn set_universal_hotkey_status(
+        &mut self,
+        status: String,
+        works: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.universal_hotkey_status != status || self.universal_hotkey_works != works {
             self.universal_hotkey_status = status;
+            self.universal_hotkey_works = works;
             cx.notify();
         }
     }
@@ -298,6 +327,7 @@ impl AppState {
         self.universal_picker_edge_tab_enabled = enabled;
         if !enabled {
             self.edge_cite_sidebar_open = false;
+            self.citation_manager_docked = false;
         }
         self.save_prefs_now();
         cx.notify();
@@ -334,6 +364,10 @@ impl AppState {
         }
         if open {
             self.edge_cite_sidebar_focus_on_open = focus;
+            // Without the focus it only comes back after an Insert.
+            if focus {
+                self.note_calling_app(cx);
+            }
         }
         self.edge_cite_sidebar_open = open;
         if need_enable {
@@ -357,10 +391,115 @@ impl AppState {
 
     /// Open the floating citation picker in Universal / Anywhere mode (not tied to a word-processor
     /// TCP socket). Never lifts the main Zinc library window when hosted in a standalone window.
+    ///
+    /// Kept at the side of the screen, it slides out there instead.
     pub fn open_universal_cite_picker(&mut self, cx: &mut Context<Self>) {
-        // Asked before the picker's window takes the focus.
-        self.cite_rt.universal_picker_app =
-            self.cite_rt.foreground_app_fn.as_ref().and_then(|app| app());
+        self.read_citation_prefs_again();
+        if self.citation_manager_docked && !cfg!(target_arch = "wasm32") {
+            self.set_edge_cite_sidebar_open(true, cx);
+        } else {
+            self.show_cite_picker(Vec::new(), false, cx);
+        }
+    }
+
+    /// Keep the Citation Manager at the side of the screen, with its tab there, or in a window.
+    pub fn set_citation_manager_docked(&mut self, docked: bool, cx: &mut Context<Self>) {
+        self.citation_manager_docked = docked;
+        self.set_universal_picker_edge_tab_enabled(docked, cx);
+        if docked && let Some(id) = self.open_picker_id().map(str::to_owned) {
+            self.answer_integration_dialog(&id, "", None, cx);
+        }
+        self.save_prefs_now();
+        cx.notify();
+    }
+
+    /// Remember the tab the person chose in the Citation Manager's window.
+    pub fn set_citation_manager_tab(&mut self, tab: CitationTab, cx: &mut Context<Self>) {
+        if self.citation_manager_tab != tab {
+            self.citation_manager_tab = tab;
+            self.save_prefs_now();
+            cx.notify();
+        }
+    }
+
+    /// Remember where the Citation Manager's window is and how big it was made.
+    pub fn set_citation_window(&mut self, place: CitationWindowPlace, cx: &mut Context<Self>) {
+        if self.citation_window == place {
+            return;
+        }
+        self.citation_window = place.clone();
+        // A window that is dragged changes its place many times a second.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |st, _| {
+                if st.citation_window == place {
+                    st.save_prefs_now();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The selected rows, as Copy Reference takes them.
+    pub fn keys_to_cite(&self) -> &[String] {
+        if self.selected_keys.is_empty() {
+            self.primary_selected.as_slice()
+        } else {
+            &self.selected_keys
+        }
+    }
+
+    /// Open the picker with the selected items filled in. A selected note or file stands for the
+    /// item it belongs to. Without any selected item, nothing opens.
+    pub fn open_cite_picker_with_selection(&mut self, cx: &mut Context<Self>) {
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<Value> = self
+            .keys_to_cite()
+            .iter()
+            .filter_map(|key| {
+                let mut key = key.clone();
+                let mut data = get_item_detail(&*self.db, &key).ok()??.data;
+                while let Some(parent) = data.get("parentItem").and_then(Value::as_str) {
+                    key = parent.to_owned();
+                    data = get_item_detail(&*self.db, &key).ok()??.data;
+                }
+                let kind = data.get("itemType").and_then(Value::as_str);
+                let citable = !matches!(kind, Some("note" | "attachment"));
+                (citable && seen.insert(key.clone())).then(|| picker_item(&key, &data, ""))
+            })
+            .collect();
+        if !items.is_empty() {
+            self.open_cite_picker_with(items, true, cx);
+        }
+    }
+
+    /// Open the picker with `items` (see [`picker_item`]) already in the citation.
+    pub(super) fn open_cite_picker_with(
+        &mut self,
+        items: Vec<Value>,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.read_citation_prefs_again();
+        self.show_cite_picker(items, copy, cx);
+    }
+
+    /// Note which app the person comes from. Asked before the Citation Manager takes the focus;
+    /// while it is open it has the focus itself, and the first answer stands.
+    fn note_calling_app(&mut self, cx: &gpui::App) {
+        let app = self.cite_rt.foreground_app_fn.as_ref().and_then(|app| app());
+        let open = self.open_picker_id().is_some() || self.edge_cite_sidebar_open;
+        if !open || app.is_some() {
+            self.cite_rt.picker_from_zinc = app.is_none() && is_zinc_in_front(cx);
+            self.cite_rt.universal_picker_app = app;
+        }
+    }
+
+    /// `copy` puts the citation of `items` on the clipboard at once.
+    fn show_cite_picker(&mut self, items: Vec<Value>, copy: bool, cx: &mut Context<Self>) {
+        self.note_calling_app(cx);
         self.cite_rt.universal_picker_seq = self.cite_rt.universal_picker_seq.saturating_add(1);
         let id = format!(
             "{UNIVERSAL_CITE_DIALOG_PREFIX}{}",
@@ -371,7 +510,8 @@ impl AppState {
             "style": self.cite_style,
             "format": format.id(),
             "latexCommand": self.universal_picker_latex_command,
-            "items": [],
+            "copy": copy,
+            "items": items,
         });
         let dlg = zn_engine_ctl::PendingIntegrationDialog {
             id,
@@ -380,6 +520,82 @@ impl AppState {
             payload,
         };
         self.open_dialog = Some(ActiveDialog::IntegrationDialog(dlg));
+        cx.notify();
+    }
+
+    fn open_picker_id(&self) -> Option<&str> {
+        match &self.open_dialog {
+            Some(ActiveDialog::IntegrationDialog(d)) if d.kind == UNIVERSAL_CITE_DIALOG_KIND => {
+                Some(&d.id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the Citation Manager is open, in its window or at the side of the screen.
+    pub fn is_citation_manager_open(&self) -> bool {
+        self.open_picker_id().is_some() || self.edge_cite_sidebar_open
+    }
+
+    /// The person clicked somewhere else, and the sidebar that is not pinned closes.
+    pub fn leave_edge_cite_sidebar(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.citation_sidebar_left_at = Some(std::time::Instant::now());
+        }
+        self.set_edge_cite_sidebar_open(false, cx);
+    }
+
+    /// Whether the click that is being handled closed the sidebar already.
+    fn just_left_sidebar(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            const ONE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+            self.citation_sidebar_left_at.take().is_some_and(|at| at.elapsed() < ONE_CLICK)
+        }
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// The keys that open the Citation Manager from any app, when they are switched on and the
+    /// desktop allows them.
+    pub fn citation_manager_keys(&self) -> Option<String> {
+        (self.universal_picker_hotkey_enabled
+            && self.universal_hotkey_works
+            && !cfg!(target_arch = "wasm32"))
+        .then(|| self.universal_picker_hotkey.clone())
+    }
+
+    /// What the button in the top bar does: open the Citation Manager, or close the open one.
+    pub fn toggle_citation_manager(&mut self, cx: &mut Context<Self>) {
+        if !self.is_citation_manager_open() {
+            if !self.just_left_sidebar() {
+                self.open_universal_cite_picker(cx);
+            }
+            return;
+        }
+        if let Some(id) = self.open_picker_id().map(str::to_owned) {
+            self.answer_integration_dialog(&id, "", None, cx);
+        }
+        self.set_edge_cite_sidebar_open(false, cx);
+    }
+
+    /// Whether the open picker was called from Zinc itself, where Insert has no document to paste
+    /// into: then Copy is the main button.
+    pub fn is_picker_from_zinc(&self) -> bool {
+        self.cite_rt.picker_from_zinc
+    }
+
+    /// Use `style` for everything that is cited from now on, and remember it as used last.
+    pub fn set_cite_style(&mut self, style: String, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.cite_style, style);
+        for used in [old, self.cite_style.clone()] {
+            self.recent_cite_styles.retain(|s| !s.eq_ignore_ascii_case(&used));
+            self.recent_cite_styles.insert(0, used);
+        }
+        self.recent_cite_styles.truncate(RECENT_CITE_STYLES);
+        self.refresh_cite_preview(cx);
+        self.save_prefs_now();
         cx.notify();
     }
 

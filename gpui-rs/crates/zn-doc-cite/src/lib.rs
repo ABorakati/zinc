@@ -45,7 +45,7 @@ pub use universal_cite::{
     LATEX_CITE_COMMANDS, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions,
     UniversalCiteOutput, ZN_CITE_HREF_PREFIX, ZN_CITE_TAG_PREFIX, app_display_name,
     decode_zn_cite_href, encode_zn_cite_href, format_for_app, format_latex_cluster,
-    format_locator_short, format_pandoc_cluster, format_scannable_cluster,
+    format_locator_short, format_key_cluster, format_pandoc_cluster, format_scannable_cluster,
     format_universal_cluster, normalize_app_id, normalize_latex_command,
     wrap_citation_html_with_anchor,
 };

@@ -31,6 +31,7 @@ use crate::RemoveTagColorTarget;
 
 mod add_items_dialog;
 mod backup_dialog;
+mod cite_menus;
 pub mod edge_cite_sidebar;
 pub(crate) mod integration_dialog;
 mod plugin_dialog_render;

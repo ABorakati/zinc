@@ -1622,7 +1622,7 @@ mod tests {
         assert_eq!(decoded[3].0, 7);
         assert_eq!(
             <&str>::try_from(&decoded[3].1["label"]).unwrap(),
-            "Quick Cite Picker…"
+            "Citation Manager…"
         );
         assert!(bool::try_from(&decoded[3].1["enabled"]).unwrap());
 

@@ -95,6 +95,18 @@ fn click_selector<V: gpui::Render + 'static>(
     draw_view(vcx, view, w, h);
 }
 
+/// Choose a format in the menu of the Citation Manager's window.
+fn pick_format<V: gpui::Render + 'static>(
+    vcx: &mut VisualTestContext,
+    view: &Entity<V>,
+    selector: &'static str,
+    w: f32,
+    h: f32,
+) {
+    click_selector(vcx, view, "cite-picker-format-dropdown-btn", w, h);
+    click_selector(vcx, view, selector, w, h);
+}
+
 #[gpui::test]
 fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_formats(
     cx: &mut TestAppContext,
@@ -122,20 +134,25 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
         }
     });
 
-    // All 6 output format pills must be visible.
+    // The closed menu shows the format; open, it has all of them.
+    click_selector(vcx, &picker, "cite-picker-format-dropdown-btn", 580., 560.);
     for sel in [
-        "universal-format-pill-0",
-        "universal-format-pill-1",
-        "universal-format-pill-2",
-        "universal-format-pill-3",
-        "universal-format-pill-4",
-        "universal-format-pill-5",
+        "cite-picker-fmt-0",
+        "cite-picker-fmt-1",
+        "cite-picker-fmt-2",
+        "cite-picker-fmt-3",
+        "cite-picker-fmt-4",
+        "cite-picker-fmt-5",
+        "cite-picker-fmt-6",
     ] {
-        assert!(
-            vcx.debug_bounds(sel).is_some(),
-            "missing format pill `{sel}`"
-        );
+        assert!(vcx.debug_bounds(sel).is_some(), "missing format `{sel}`");
     }
+    vcx.simulate_keystrokes("escape");
+    draw_view(vcx, &picker, 580., 560.);
+    assert!(
+        vcx.read(|cx| state.read(cx).open_dialog.is_some()),
+        "Escape closes the menu, not the window"
+    );
 
     // Search for Patel's unique citation key (avoiding the unkeyed duplicate ITEM0008).
     vcx.simulate_input("patel2026foundation");
@@ -166,7 +183,7 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
 
     // Verify all 6 output modes via pill clicks and live preview output.
     // 0: Plain Text (default)
-    click_selector(vcx, &picker, "universal-format-pill-0", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-0", 580., 560.);
     assert_eq!(
         vcx.read(|cx| picker.read(cx).universal_format()),
         UniversalCiteFormat::PlainText
@@ -177,7 +194,7 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
     assert!(plain_preview.contains("Plain text"), "{plain_preview}");
 
     // 1: Rich Citation (Formatted)
-    click_selector(vcx, &picker, "universal-format-pill-1", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-1", 580., 560.);
     assert_eq!(
         vcx.read(|cx| picker.read(cx).universal_format()),
         UniversalCiteFormat::Formatted
@@ -188,7 +205,7 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
     assert!(formatted_preview.contains("in-text"), "{formatted_preview}");
 
     // 2: Bibliography
-    click_selector(vcx, &picker, "universal-format-pill-2", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-2", 580., 560.);
     assert_eq!(
         vcx.read(|cx| picker.read(cx).universal_format()),
         UniversalCiteFormat::Bibliography
@@ -199,7 +216,7 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
     assert!(bib_preview.contains("bibliography"), "{bib_preview}");
 
     // 3: LaTeX
-    click_selector(vcx, &picker, "universal-format-pill-3", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-3", 580., 560.);
     assert_eq!(
         vcx.read(|cx| picker.read(cx).universal_format()),
         UniversalCiteFormat::Latex
@@ -215,7 +232,7 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
     );
 
     // 4: Pandoc
-    click_selector(vcx, &picker, "universal-format-pill-4", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-4", 580., 560.);
     assert_eq!(
         vcx.read(|cx| picker.read(cx).universal_format()),
         UniversalCiteFormat::Pandoc
@@ -229,7 +246,7 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
     );
 
     // 5: Scannable
-    click_selector(vcx, &picker, "universal-format-pill-5", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-5", 580., 560.);
     assert_eq!(
         vcx.read(|cx| picker.read(cx).universal_format()),
         UniversalCiteFormat::Scannable
@@ -334,7 +351,7 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
     vcx.simulate_input("patel");
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
-    click_selector(vcx, &picker, "universal-format-pill-1", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-1", 580., 560.);
     click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
 
     // Brief confirmation flash appears right after copy.
@@ -368,7 +385,7 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
     vcx.simulate_input("patel");
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
-    click_selector(vcx, &picker, "universal-format-pill-2", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-2", 580., 560.);
     click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
 
     let (bib_plain, bib_html) = last_write();
@@ -529,14 +546,13 @@ fn universal_picker_renders_embedded_in_overlay_host_and_copies_pandoc(cx: &mut 
     let st = state.clone();
     let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
 
-    // Trigger via MenuAction (Tools > Quick Cite Picker…).
+    // Trigger via MenuAction (Tools > Citation Manager…).
     state.update(vcx, |s, cx| {
         s.run_menu_action(MenuAction::OpenUniversalCitePicker, cx)
     });
     draw_view(vcx, &overlay, 1024., 760.);
 
-    assert!(vcx.debug_bounds("universal-format-pill-4").is_some());
-    click_selector(vcx, &overlay, "universal-format-pill-4", 1024., 760.);
+    pick_format(vcx, &overlay, "cite-picker-fmt-4", 1024., 760.);
     vcx.simulate_input("patel2026foundation");
     draw_view(vcx, &overlay, 1024., 760.);
     click_selector(vcx, &overlay, "integration-result-0", 1024., 760.);
@@ -832,7 +848,7 @@ fn universal_picker_pin_keeps_picker_open_after_copy(cx: &mut TestAppContext) {
     vcx.simulate_input("patel2026foundation");
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
-    click_selector(vcx, &picker, "universal-format-pill-4", 580., 560.);
+    pick_format(vcx, &picker, "cite-picker-fmt-4", 580., 560.);
     click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
 
     let copied = vcx
@@ -2121,8 +2137,8 @@ fn wordcraft_and_word_docx_scanner_watch_on_save_and_live_protocol(cx: &mut Test
             "live word-processor dialog must not render universal-only clipboard refresh button"
         );
         assert!(
-            vcx.debug_bounds("universal-format-pill-0").is_none(),
-            "live word-processor dialog must not render universal-only format pills"
+            vcx.debug_bounds("cite-picker-format-dropdown-btn").is_none(),
+            "live word-processor dialog must not render the format menu"
         );
 
         vcx.simulate_input("patel2026foundation");
@@ -2316,8 +2332,7 @@ fn standalone_cite_settings_panel_updates_engine_style_sample_and_prefs(cx: &mut
             "edge-cite-engine-rs",
             "edge-cite-engine-js",
             "edge-cite-engine-hayagriva",
-            "edge-cite-style-apa",
-            "edge-cite-style-vancouver",
+            "edge-cite-recent-style-apa",
             "edge-cite-sample-article",
             "edge-cite-sample-book",
             "edge-cite-sample-webpage",
@@ -2348,11 +2363,15 @@ fn standalone_cite_settings_panel_updates_engine_style_sample_and_prefs(cx: &mut
             CiteEngine::CiteprocRs
         );
 
-        // Switch citation style: apa -> vancouver
+        // Switch citation style: apa -> vancouver, which the search finds
+        let sidebar_ref = sidebar.clone();
+        vcx.update(|window, cx| {
+            sidebar_ref.update(cx, |v, cx| v.set_style_search_query_for_test("vanc", window, cx));
+        });
         click_selector(
             vcx,
             &sidebar,
-            "edge-cite-style-vancouver",
+            "edge-cite-installed-style-vancouver",
             EDGE_CITE_SIDEBAR_W,
             1100.,
         );
@@ -2496,7 +2515,7 @@ fn standalone_cite_settings_panel_updates_engine_style_sample_and_prefs(cx: &mut
         for sel in [
             "cite-picker-settings-back-btn",
             "cite-picker-engine-hayagriva",
-            "cite-picker-style-apa",
+            "cite-picker-recent-style-apa",
             "cite-picker-sample-book",
             "cite-picker-live-preview-card",
         ] {
@@ -2507,7 +2526,7 @@ fn standalone_cite_settings_panel_updates_engine_style_sample_and_prefs(cx: &mut
         }
 
         click_selector(vcx, &picker, "cite-picker-engine-hayagriva", 580., 560.);
-        click_selector(vcx, &picker, "cite-picker-style-apa", 580., 560.);
+        click_selector(vcx, &picker, "cite-picker-recent-style-apa", 580., 560.);
         click_selector(vcx, &picker, "cite-picker-sample-book", 580., 560.);
         vcx.read(|cx| {
             let s = state.read(cx);
@@ -2885,7 +2904,7 @@ fn edge_cite_sidebar_format_dropdown_and_style_dropdown_single_row(cx: &mut Test
     );
     assert!(!vcx.read(|cx| sidebar.read(cx).format_dropdown_open_for_test()));
 
-    // Open Format dropdown, verify all 6 options render, select LaTeX, and verify dropdown closes.
+    // Open Format dropdown, verify all options render, select LaTeX, and verify dropdown closes.
     click_selector(
         vcx,
         &sidebar,
@@ -2902,6 +2921,7 @@ fn edge_cite_sidebar_format_dropdown_and_style_dropdown_single_row(cx: &mut Test
         "edge-cite-fmt-3",
         "edge-cite-fmt-4",
         "edge-cite-fmt-5",
+        "edge-cite-fmt-6",
     ] {
         assert!(
             vcx.debug_bounds(sel).is_some(),

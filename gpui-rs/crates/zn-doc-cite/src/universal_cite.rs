@@ -8,6 +8,7 @@
 //! 4. [`UniversalCiteFormat::Latex`] — `\cite{k1,k2}` / `\cite[p. 12]{k}` (configurable command)
 //! 5. [`UniversalCiteFormat::Pandoc`] — `[@k1, p. 12; -@k2]`
 //! 6. [`UniversalCiteFormat::Scannable`] — `{Author, Year #key}` / `{prefix | Author, Year, p. 12 | suffix #key}`
+//! 7. [`UniversalCiteFormat::CitationKey`] — `k1,k2`, to paste into an existing `\cite{}`
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -35,18 +36,33 @@ pub enum UniversalCiteFormat {
     Pandoc,
     /// Scannable citation marker such as `{Author, Year #key}` for RTF / Markdown scanning.
     Scannable,
+    /// The citation keys alone, such as `key1,key2`, to paste into an existing `\cite{}`.
+    #[serde(rename = "citation-key")]
+    CitationKey,
 }
 
 impl UniversalCiteFormat {
-    /// All supported output modes in segmented-control order (`Alt+1` through `Alt+6`).
-    pub const ALL: [Self; 6] = [
+    /// All supported output modes in segmented-control order (`Alt+1` through `Alt+7`).
+    pub const ALL: [Self; 7] = [
         Self::PlainText,
         Self::Formatted,
         Self::Bibliography,
         Self::Latex,
         Self::Pandoc,
         Self::Scannable,
+        Self::CitationKey,
     ];
+
+    /// Whether the citation style changes what is copied. The other formats only name the item, and
+    /// the style is chosen where they are turned into citations.
+    pub const fn uses_style(self) -> bool {
+        matches!(self, Self::PlainText | Self::Formatted | Self::Bibliography)
+    }
+
+    /// Whether page, prefix, suffix and a left-out author end up in what is copied.
+    pub const fn uses_details(self) -> bool {
+        !matches!(self, Self::CitationKey)
+    }
 
     /// Stable serialized identifier.
     pub const fn id(self) -> &'static str {
@@ -57,6 +73,7 @@ impl UniversalCiteFormat {
             Self::Latex => "latex",
             Self::Pandoc => "pandoc",
             Self::Scannable => "scannable",
+            Self::CitationKey => "citation-key",
         }
     }
 
@@ -69,6 +86,7 @@ impl UniversalCiteFormat {
             "latex" | "tex" | "biblatex" => Some(Self::Latex),
             "pandoc" | "markdown" | "md" => Some(Self::Pandoc),
             "scannable" | "rtf" | "marker" => Some(Self::Scannable),
+            "citation-key" | "citekey" | "key" => Some(Self::CitationKey),
             _ => None,
         }
     }
@@ -82,6 +100,7 @@ impl UniversalCiteFormat {
             Self::Latex => "LaTeX",
             Self::Pandoc => "Pandoc",
             Self::Scannable => "Scannable",
+            Self::CitationKey => "Citation Key",
         }
     }
 
@@ -94,6 +113,7 @@ impl UniversalCiteFormat {
             Self::Latex => "Copy LaTeX",
             Self::Pandoc => "Copy Pandoc",
             Self::Scannable => "Copy Marker",
+            Self::CitationKey => "Copy Citation Key",
         }
     }
 
@@ -106,10 +126,11 @@ impl UniversalCiteFormat {
             Self::Latex => "\\cite{key} / \\cite[p. 12]{key}",
             Self::Pandoc => "[@key, p. 12; -@key2]",
             Self::Scannable => "{Author, Year #key}",
+            Self::CitationKey => "key1,key2",
         }
     }
 
-    /// 1-based digit (`'1'`..`'6'`) for `Alt+1..6` shortcuts.
+    /// 1-based digit (`'1'`..`'7'`) for `Alt+1..7` shortcuts.
     pub const fn shortcut_digit(self) -> char {
         match self {
             Self::PlainText => '1',
@@ -118,10 +139,11 @@ impl UniversalCiteFormat {
             Self::Latex => '4',
             Self::Pandoc => '5',
             Self::Scannable => '6',
+            Self::CitationKey => '7',
         }
     }
 
-    /// Look up by 0-based index (`0..=5`).
+    /// Look up by 0-based index (`0..=6`).
     pub const fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::PlainText),
@@ -130,6 +152,7 @@ impl UniversalCiteFormat {
             3 => Some(Self::Latex),
             4 => Some(Self::Pandoc),
             5 => Some(Self::Scannable),
+            6 => Some(Self::CitationKey),
             _ => None,
         }
     }
@@ -142,19 +165,21 @@ impl UniversalCiteFormat {
             Self::Bibliography => Self::Latex,
             Self::Latex => Self::Pandoc,
             Self::Pandoc => Self::Scannable,
-            Self::Scannable => Self::PlainText,
+            Self::Scannable => Self::CitationKey,
+            Self::CitationKey => Self::PlainText,
         }
     }
 
     /// Move to the previous output mode (wrapping around).
     pub const fn prev(self) -> Self {
         match self {
-            Self::PlainText => Self::Scannable,
+            Self::PlainText => Self::CitationKey,
             Self::Formatted => Self::PlainText,
             Self::Bibliography => Self::Formatted,
             Self::Latex => Self::Bibliography,
             Self::Pandoc => Self::Latex,
             Self::Scannable => Self::Pandoc,
+            Self::CitationKey => Self::Scannable,
         }
     }
 }
@@ -900,12 +925,21 @@ pub fn wrap_citation_html_with_anchor(formatted_html: &str, items: &[UniversalCi
     format!(r#"<a href="{href}" style="color:inherit;text-decoration:none;">{text}</a>"#)
 }
 
+/// The citation keys of a cluster, joined with commas and without spaces, as `\cite{}` takes them.
+pub fn format_key_cluster(items: &[UniversalCiteItem]) -> String {
+    items
+        .iter()
+        .map(UniversalCiteItem::effective_citekey)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Format a citation cluster in any [`UniversalCiteFormat`].
 ///
 /// - For [`UniversalCiteFormat::Formatted`] and [`UniversalCiteFormat::Bibliography`], runs
 ///   through `citeproc-rs` and returns both plain text and rich HTML suitable for pasting into
 ///   Google Docs, Notion, Word, Apple Pages, or email.
-/// - For `LaTeX`, `Pandoc`, and `Scannable`, formats synchronously without invoking CSL.
+/// - For `LaTeX`, `Pandoc`, `Scannable` and the citation keys, formats synchronously without invoking CSL.
 pub fn format_universal_cluster(
     runtime: &dyn CiteFormatter,
     items_json: &[Value],
@@ -926,6 +960,10 @@ pub fn format_universal_cluster(
         }),
         UniversalCiteFormat::Scannable => Ok(UniversalCiteOutput {
             plain: format_scannable_cluster(cluster_items),
+            html: None,
+        }),
+        UniversalCiteFormat::CitationKey => Ok(UniversalCiteOutput {
+            plain: format_key_cluster(cluster_items),
             html: None,
         }),
         UniversalCiteFormat::PlainText => {
@@ -1287,7 +1325,7 @@ mod tests {
 
     #[test]
     fn universal_format_enum_cycles_and_normalizes_commands() {
-        assert_eq!(UniversalCiteFormat::ALL.len(), 6);
+        assert_eq!(UniversalCiteFormat::ALL.len(), 7);
         assert_eq!(UniversalCiteFormat::default(), UniversalCiteFormat::PlainText);
         assert_eq!(UniversalCiteFormat::PlainText.label(), "Plain Text");
         assert_eq!(UniversalCiteFormat::PlainText.id(), "plain");

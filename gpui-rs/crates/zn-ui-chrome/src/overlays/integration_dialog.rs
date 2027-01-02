@@ -14,9 +14,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use zn_ui_state::{
-    ActiveDialog, AppState, CiteEngine, CitePreviewSample, ItemSummary, UNIVERSAL_CITE_DIALOG_KIND,
-    UniversalCiteFormat, UniversalCiteItem, format_latex_cluster, format_pandoc_cluster,
-    format_scannable_cluster,
+    ActiveDialog, AppState, CitationTab, CiteEngine, CitePreviewSample, ItemSummary,
+    UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat, UniversalCiteItem, format_key_cluster,
+    format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, WindowDragState, ZnTextInput, button,
@@ -24,9 +24,11 @@ use zn_ui_theme::{
     window_drag_area, window_frame, with_alpha,
 };
 
-use super::edge_cite_sidebar::{
-    StandaloneStylePickerState, cite_settings_tooltip, render_standalone_cite_settings,
+use super::cite_menus::{
+    CiteMenuHost, CiteMenus, cite_tooltip, handle_menu_key, load_cached_online_styles,
+    render_menu_row,
 };
+use super::edge_cite_sidebar::render_standalone_cite_settings;
 use super::{MiniJson, dialog_description, dialog_title, parse_mini_json};
 
 /// Preferred native floating window title and initial dimensions `(title, width, height)` for an
@@ -91,7 +93,7 @@ pub fn integration_dialog_desired_size(
     match kind {
         UNIVERSAL_CITE_DIALOG_KIND => {
             if has_cluster_items {
-                (600.0, 660.0)
+                (600.0, 600.0)
             } else {
                 (600.0, 440.0)
             }
@@ -136,6 +138,26 @@ pub(crate) enum PickerMode {
     Citations,
     Annotations,
     Library,
+}
+
+impl From<PickerMode> for CitationTab {
+    fn from(mode: PickerMode) -> Self {
+        match mode {
+            PickerMode::Citations => Self::Citations,
+            PickerMode::Annotations => Self::Annotations,
+            PickerMode::Library => Self::Library,
+        }
+    }
+}
+
+impl From<CitationTab> for PickerMode {
+    fn from(tab: CitationTab) -> Self {
+        match tab {
+            CitationTab::Citations => Self::Citations,
+            CitationTab::Annotations => Self::Annotations,
+            CitationTab::Library => Self::Library,
+        }
+    }
 }
 
 /// PDF annotation row shown in the citation picker's **Annotations** mode.
@@ -291,6 +313,8 @@ pub(crate) struct CitationPayload {
     pub is_note: bool,
     pub unsorted: bool,
     pub style: String,
+    /// Put `items` on the clipboard straight away, as adding them by hand does.
+    pub copy: bool,
     pub items: Vec<ClusterItem>,
     pub cited_keys: Vec<String>,
 }
@@ -336,7 +360,7 @@ pub(crate) struct BibEntry {
 pub struct IntegrationDialogView {
     pub(crate) state: Entity<AppState>,
     pub(crate) integration_dialog: IntegrationDialogState,
-    style_picker: StandaloneStylePickerState,
+    menus: CiteMenus,
     results_scroll: ScrollHandle,
     lib_left_scroll: ScrollHandle,
     lib_right_scroll: ScrollHandle,
@@ -348,6 +372,9 @@ pub struct IntegrationDialogView {
     standalone: bool,
     last_window_title: Option<SharedString>,
     last_window_size: Option<(f32, f32)>,
+    /// The size last asked for, where the window then was, and when. What changes afterwards, the
+    /// person did.
+    placed: Option<PlacedWindow>,
     /// Set while the screen is too short for the standalone window: the height its content
     /// keeps, and scrolls in.
     scrolled_content_h: Option<f32>,
@@ -463,12 +490,54 @@ impl IntegrationDialogObserveSnapshot {
     }
 }
 
+/// Tells what the person did to a window from what Zinc and the desktop did when it opened or
+/// changed its size.
+#[derive(Debug)]
+struct PlacedWindow {
+    size: (f32, f32),
+    origin: Option<(f32, f32)>,
+    at: std::time::Instant,
+}
+
+impl PlacedWindow {
+    /// Time the desktop has to put the window in place.
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(700);
+
+    fn new(size: (f32, f32)) -> Self {
+        Self {
+            size,
+            origin: None,
+            at: std::time::Instant::now(),
+        }
+    }
+
+    /// The new place and size, as far as the person chose them.
+    #[allow(clippy::type_complexity, reason = "two optional pairs")]
+    fn change(
+        &mut self,
+        origin: (f32, f32),
+        size: (f32, f32),
+    ) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+        let differs =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() > 2.0 || (a.1 - b.1).abs() > 2.0;
+        let before = self.origin.replace(origin);
+        if self.at.elapsed() < Self::SETTLE {
+            return (None, None);
+        }
+        let moved = before.is_none_or(|before| differs(before, origin)).then_some(origin);
+        let resized = differs(self.size, size).then_some(size);
+        if resized.is_some() {
+            self.size = size;
+        }
+        (moved, resized)
+    }
+}
+
 impl IntegrationDialogView {
     pub fn new(state: Entity<AppState>, standalone: bool, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let mut integration_dialog = IntegrationDialogState::new(cx);
-        let style_picker =
-            StandaloneStylePickerState::new(|this: &mut Self, cx| this.handle_escape(cx), cx);
+        let menus = CiteMenus::new(cx);
 
         let mut last_snapshot = IntegrationDialogObserveSnapshot::from_state(
             state.read(cx),
@@ -547,7 +616,7 @@ impl IntegrationDialogView {
         Self {
             state,
             integration_dialog,
-            style_picker,
+            menus,
             results_scroll: ScrollHandle::new(),
             lib_left_scroll: ScrollHandle::new(),
             lib_right_scroll: ScrollHandle::new(),
@@ -559,9 +628,42 @@ impl IntegrationDialogView {
             standalone,
             last_window_title: None,
             last_window_size: None,
+            placed: None,
             scrolled_content_h: None,
             window_drag: WindowDragState::default(),
         }
+    }
+
+    /// The window moved or got another size. If the person did that, the Citation Manager opens
+    /// like this from now on.
+    pub fn window_bounds_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.integration_dialog.is_universal() {
+            return;
+        }
+        let Some(placed) = &mut self.placed else {
+            return;
+        };
+        let origin = window.bounds().origin;
+        let size = window.viewport_size();
+        let (moved, resized) = placed.change(
+            (f32::from(origin.x), f32::from(origin.y)),
+            (f32::from(size.width), f32::from(size.height)),
+        );
+        let mut place = self.state.read(cx).citation_window.clone();
+        if let Some(size) = resized {
+            place.size = Some(size);
+            self.last_window_size = Some(size);
+        }
+        // Wayland tells no app where its windows are.
+        if moved.is_some() && cx.compositor_name() != "Wayland" {
+            place.position = moved;
+            place.display = window
+                .display(cx)
+                .and_then(|d| d.uuid().ok())
+                .map(|id| id.to_string());
+        }
+        self.state
+            .update(cx, |st, cx| st.set_citation_window(place, cx));
     }
 
     pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
@@ -575,9 +677,10 @@ impl IntegrationDialogView {
         });
     }
 
-    pub fn handle_escape(&mut self, cx: &mut Context<Self>) {
-        if self.integration_dialog.is_universal() && self.settings_open {
-            self.settings_open = false;
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        if self.integration_dialog.is_universal()
+            && (self.menus.close() || std::mem::take(&mut self.settings_open))
+        {
             self.needs_input_focus = true;
             cx.notify();
             return;
@@ -595,7 +698,7 @@ impl IntegrationDialogView {
     }
 
     pub fn style_search_focus_handle(&self, cx: &App) -> FocusHandle {
-        self.style_picker.focus_handle(cx)
+        self.menus.style_focus_handle(cx)
     }
 
     pub fn live_copied_text_for_test(&self) -> Option<&str> {
@@ -606,19 +709,11 @@ impl IntegrationDialogView {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.needs_settings_focus = true;
-            self.style_picker
-                .ensure_repo_loaded_if_cached(|this: &mut Self| &mut this.style_picker, cx);
+            self.menus.close();
+            load_cached_online_styles(self, cx);
             self.state.update(cx, |st, cx| st.ensure_cite_preview(cx));
         } else {
             self.needs_input_focus = true;
-        }
-        cx.notify();
-    }
-
-    fn on_cite_style_changed(&mut self, cx: &mut Context<Self>) {
-        if self.integration_dialog.is_universal() && !self.integration_dialog.cluster.is_empty() {
-            let state = self.state.clone();
-            self.integration_dialog.sync_universal_cluster(&state, cx);
         }
         cx.notify();
     }
@@ -680,6 +775,7 @@ impl IntegrationDialogView {
             ),
             UniversalCiteFormat::Pandoc => format_pandoc_cluster(&preview_items),
             UniversalCiteFormat::Scannable => format_scannable_cluster(&preview_items),
+            UniversalCiteFormat::CitationKey => format_key_cluster(&preview_items),
             UniversalCiteFormat::PlainText => zn_ui_theme::tf(
                 zn_i18n::MsgId::CiteFmtDetailPlain,
                 &[("style", zn_i18n::Arg::Text(&style_label))],
@@ -722,6 +818,39 @@ impl IntegrationDialogView {
     }
 }
 
+impl CiteMenuHost for IntegrationDialogView {
+    const PREFIX: &'static str = "cite-picker";
+
+    fn app_state(&self) -> &Entity<AppState> {
+        &self.state
+    }
+
+    fn menus(&mut self) -> &mut CiteMenus {
+        &mut self.menus
+    }
+
+    fn cite_format(&self) -> UniversalCiteFormat {
+        self.integration_dialog.universal_format
+    }
+
+    fn choose_format(&mut self, format: UniversalCiteFormat, cx: &mut Context<Self>) {
+        self.set_universal_format(format, cx);
+    }
+
+    fn cite_style_changed(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        self.integration_dialog.sync_universal_cluster(&state, cx);
+    }
+
+    fn focus_library_search(&mut self, _cx: &mut Context<Self>) {
+        self.needs_input_focus = true;
+    }
+
+    fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        self.leave(cx);
+    }
+}
+
 impl Focusable for IntegrationDialogView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -736,6 +865,8 @@ impl Render for IntegrationDialogView {
             if self.settings_open && self.needs_settings_focus {
                 self.needs_settings_focus = false;
                 let fh = self.focus_handle.clone();
+                window.focus(&fh, cx);
+            } else if let Some(fh) = self.menus.take_style_focus(cx) {
                 window.focus(&fh, cx);
             } else if !self.settings_open && self.needs_input_focus {
                 self.needs_input_focus = false;
@@ -759,6 +890,7 @@ impl Render for IntegrationDialogView {
                             &p.kind,
                             &payload_json,
                             &theme,
+                            window,
                             cx,
                         )
                     }
@@ -782,7 +914,12 @@ impl Render for IntegrationDialogView {
                     }
                     let (w, h) = integration_dialog_desired_size(&p.kind, has_cluster, has_bib);
                     // The window grows with large interface text, so its rows still fit.
-                    let desired = (crate::grow(theme.scale, w), crate::grow(theme.scale, h));
+                    let mut desired = (crate::grow(theme.scale, w), crate::grow(theme.scale, h));
+                    if self.integration_dialog.is_universal()
+                        && let Some(size) = self.state.read(cx).citation_window.size
+                    {
+                        desired = size;
+                    }
                     if self.last_window_size != Some(desired) {
                         let screen_h = window
                             .display(cx)
@@ -796,6 +933,7 @@ impl Render for IntegrationDialogView {
                         if (cur_w - desired.0).abs() > 2.0 || (cur_h - height).abs() > 2.0 {
                             window.resize(gpui::size(px(desired.0), px(height)));
                         }
+                        self.placed = Some(PlacedWindow::new((desired.0, height)));
                         self.last_window_size = Some(desired);
                     }
                     let payload_json = p.payload.to_string();
@@ -805,6 +943,7 @@ impl Render for IntegrationDialogView {
                         &p.kind,
                         &payload_json,
                         &theme,
+                        window,
                         cx,
                     );
                     match self.scrolled_content_h {
@@ -862,36 +1001,7 @@ impl Render for IntegrationDialogView {
                         return;
                     }
                     if this.integration_dialog.is_universal() {
-                        if ev.keystroke.modifiers.alt
-                            && !ev.keystroke.modifiers.control
-                            && !ev.keystroke.modifiers.platform
-                        {
-                            let idx = match ev.keystroke.key.as_str() {
-                                "1" => Some(0),
-                                "2" => Some(1),
-                                "3" => Some(2),
-                                "4" => Some(3),
-                                "5" => Some(4),
-                                "6" => Some(5),
-                                _ => None,
-                            };
-                            if let Some(fmt) = idx.and_then(UniversalCiteFormat::from_index) {
-                                this.set_universal_format(fmt, cx);
-                                cx.stop_propagation();
-                                return;
-                            }
-                        }
-                        if ev.keystroke.key == "tab"
-                            && !ev.keystroke.modifiers.control
-                            && !ev.keystroke.modifiers.platform
-                            && !ev.keystroke.modifiers.alt
-                        {
-                            let next = if ev.keystroke.modifiers.shift {
-                                this.integration_dialog.universal_format.prev()
-                            } else {
-                                this.integration_dialog.universal_format.next()
-                            };
-                            this.set_universal_format(next, cx);
+                        if handle_menu_key(this, ev, cx) {
                             cx.stop_propagation();
                             return;
                         }
@@ -1447,12 +1557,22 @@ impl IntegrationDialogState {
                     self.universal_format = st.effective_universal_picker_format();
                     self.universal_latex_command = st.universal_picker_latex_command.clone();
                 }
-                let ph = self.search_placeholder_for_mode(PickerMode::Citations);
+                if kind == UNIVERSAL_CITE_DIALOG_KIND {
+                    self.picker_mode = state.read(cx).citation_manager_tab.into();
+                    // The papers that came along are shown above every list but this one.
+                    if self.picker_mode == PickerMode::Annotations && !self.cluster.is_empty() {
+                        self.picker_mode = PickerMode::Citations;
+                    }
+                }
+                let ph = self.search_placeholder_for_mode(self.picker_mode);
                 self.search_input.update(cx, |inp, cx| {
                     inp.set_placeholder(ph, cx);
                     inp.set_text("", cx);
                 });
                 self.sync_active_item_inputs(cx);
+                if parsed.copy {
+                    self.sync_universal_cluster(state, cx);
+                }
             }
             "prefs" => {
                 let parsed = parse_doc_prefs_payload(payload_json, &fallback_style);
@@ -2016,11 +2136,12 @@ impl IntegrationDialogView {
         kind: &str,
         _payload_json: &str,
         theme: &ThemeTokens,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match kind {
             "citation" | UNIVERSAL_CITE_DIALOG_KIND => {
-                self.render_integration_citation(id, theme, cx)
+                self.render_integration_citation(id, theme, window, cx)
             }
             "prefs" => self.render_integration_prefs(theme, cx),
             "bibliography" => self.render_integration_bibliography(theme, cx),
@@ -2032,6 +2153,7 @@ impl IntegrationDialogView {
         &mut self,
         _id: &str,
         theme: &ThemeTokens,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_universal = self.integration_dialog.is_universal();
@@ -2192,21 +2314,10 @@ impl IntegrationDialogView {
                                 .hover(move |s| s.bg(btn_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |st, cx| {
-                                        st.set_universal_picker_edge_tab_enabled(true, cx);
+                                        // While the window is open, it knows the app it was
+                                        // called from.
                                         st.set_edge_cite_sidebar_open(true, cx);
-                                        if let Some(ActiveDialog::IntegrationDialog(pending)) =
-                                            st.open_dialog.clone()
-                                        {
-                                            st.answer_integration_dialog(
-                                                &pending.id,
-                                                &pending.secret,
-                                                None,
-                                                cx,
-                                            );
-                                        } else {
-                                            st.open_dialog = None;
-                                            cx.notify();
-                                        }
+                                        st.set_citation_manager_docked(true, cx);
                                     });
                                 }))
                                 .child(icon("panel-right", 13., theme.muted_foreground))
@@ -2223,7 +2334,7 @@ impl IntegrationDialogView {
                             div()
                                 .id("cite-picker-settings-btn")
                                 .debug_selector(|| "cite-picker-settings-btn".into())
-                                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteManagerSettingsTip)))
+                                .tooltip(cite_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteManagerSettingsTip)))
                                 .flex()
                                 .size(px(26.))
                                 .items_center()
@@ -2262,12 +2373,8 @@ impl IntegrationDialogView {
         if settings_open {
             let view = cx.entity();
             let settings_panel = render_standalone_cite_settings(
-                "cite-picker",
-                &self.state,
-                &mut self.style_picker,
-                &self.settings_scroll,
-                |this: &mut Self| &mut this.style_picker,
-                Self::on_cite_style_changed,
+                self,
+                &self.settings_scroll.clone(),
                 theme,
                 move |_window, cx| {
                     view.update(cx, |this, cx| {
@@ -2362,18 +2469,7 @@ impl IntegrationDialogView {
             }
         }
 
-        let subtitle = if is_universal {
-            let style = if self.integration_dialog.citation_style_label.is_empty() {
-                "APA"
-            } else {
-                self.integration_dialog.citation_style_label.as_str()
-            };
-            universal_format_line(
-                self.integration_dialog.universal_format,
-                self.state.read(cx).universal_picker_app_name(),
-                style,
-            )
-        } else if self.integration_dialog.citation_style_label.is_empty() {
+        let subtitle = if self.integration_dialog.citation_style_label.is_empty() {
             zn_ui_theme::tr(zn_i18n::MsgId::IntSubtitleClickAdd).to_string()
         } else {
             zn_ui_theme::tf(
@@ -2393,79 +2489,21 @@ impl IntegrationDialogView {
             .w_full()
             .when(self.standalone, |d| d.flex_1().min_h_0())
             .child(header_el)
-            .child(dialog_description(&subtitle, theme));
+            .when(!is_universal, |d| d.child(dialog_description(&subtitle, theme)));
 
-        // Universal mode: compact segmented output-format pill bar (Alt+1..6 or Tab)
         if is_universal {
-            let active_fmt = self.integration_dialog.universal_format;
-            let pill_hover = with_alpha(theme.primary, 0.08);
-            let mut pills = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.))
-                .w_full()
-                .rounded(px(theme.radius_lg))
-                .border_1()
-                .border_color(theme.border_soft)
-                .bg(theme.muted)
-                .p(px(3.));
-            for (idx, fmt) in UniversalCiteFormat::ALL.iter().copied().enumerate() {
-                let is_sel = fmt == active_fmt;
-                pills = pills.child(
-                    div()
-                        .id(("universal-format-pill", idx))
-                        .debug_selector(move || format!("universal-format-pill-{idx}"))
-                        .flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(4.))
-                        .h(px(crate::grow(theme.scale, 26.)))
-                        .px(px(8.))
-                        .rounded(px(theme.radius_md))
-                        .cursor_pointer()
-                        .when(is_sel, |d| {
-                            d.bg(theme.background)
-                                .border_1()
-                                .border_color(theme.primary_line)
-                        })
-                        .when(!is_sel, |d| d.hover(move |s| s.bg(pill_hover)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_universal_format(fmt, cx);
-                            let fh = this.input_focus_handle(cx);
-                            window.focus(&fh, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(11.5 * theme.scale))
-                                .font_weight(if is_sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_sel {
-                                    theme.primary_deep
-                                } else {
-                                    theme.secondary_foreground
-                                })
-                                .whitespace_nowrap()
-                                .child(zn_ui_state::universal_cite_format_label(fmt).to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10. * theme.scale))
-                                .text_color(theme.muted_foreground)
-                                .whitespace_nowrap()
-                                .child(SharedString::from(format!(
-                                    "{}+{}",
-                                    alt_key_name(),
-                                    fmt.shortcut_digit()
-                                ))),
-                        ),
-                );
+            // The window less its frame, or the card that shows the dialog in the browser.
+            let window_w = f32::from(window.viewport_size().width) - ROOT_FRAME_H;
+            let content_w =
+                if self.standalone { window_w } else { window_w.min(crate::grow(theme.scale, 540.)) };
+            col = col.child(render_menu_row(self, content_w, theme, window, cx));
+            if !self.standalone {
+                col = col.on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if handle_menu_key(this, ev, cx) {
+                        cx.stop_propagation();
+                    }
+                }));
             }
-            col = col.child(pills);
 
             if let Some(ref copied_preview) = self.integration_dialog.universal_copied_flash {
                 col = col.child(
@@ -2565,6 +2603,11 @@ impl IntegrationDialogView {
                         let state = this.state.clone();
                         this.integration_dialog
                             .set_picker_mode(tab_mode, &state, cx);
+                        if this.integration_dialog.is_universal() {
+                            state.update(cx, |st, cx| {
+                                st.set_citation_manager_tab(tab_mode.into(), cx);
+                            });
+                        }
                         cx.notify();
                     }))
                     .child(icon(
@@ -3650,6 +3693,7 @@ impl IntegrationDialogView {
 
         // Quick fields for the active cluster item
         if mode != PickerMode::Annotations
+            && (!is_universal || self.integration_dialog.universal_format.uses_details())
             && let Some(active_idx) = self.integration_dialog.active_cluster_idx
             && let Some(active_item) = self.integration_dialog.cluster.get(active_idx)
         {
@@ -3959,6 +4003,8 @@ impl IntegrationDialogView {
             .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
         );
 
+        // Insert would paste into Zinc itself.
+        let copy_first = self.state.read(cx).is_picker_from_zinc();
         if is_universal {
             action_buttons = action_buttons
                 .child(
@@ -3966,7 +4012,11 @@ impl IntegrationDialogView {
                         "cite-picker-copy-btn",
                         zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy),
                         Some("copy"),
-                        ButtonVariant::Outline,
+                        if can_submit && copy_first {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        },
                         30.,
                         theme,
                     )
@@ -3984,7 +4034,7 @@ impl IntegrationDialogView {
                         "cite-picker-insert-btn",
                         zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteInsert),
                         Some("check"),
-                        if can_submit {
+                        if can_submit && !copy_first {
                             ButtonVariant::Primary
                         } else {
                             ButtonVariant::Outline
@@ -4653,34 +4703,6 @@ pub(super) fn alt_key_name() -> &'static str {
         "Option"
     } else {
         "Alt"
-    }
-}
-
-/// Says which format the picker will copy, why it starts with that one, and how to change it.
-fn universal_format_line(format: UniversalCiteFormat, app: Option<&str>, style: &str) -> String {
-    let format = zn_ui_state::universal_cite_format_label(format);
-    let format = format.as_str();
-    let alt = alt_key_name();
-    match app {
-        Some(app) => zn_ui_theme::tf(
-            zn_i18n::MsgId::IntFormatForApp,
-            &[
-                ("format", zn_i18n::Arg::Text(format.as_ref())),
-                ("app", zn_i18n::Arg::Text(app)),
-                ("style", zn_i18n::Arg::Text(style)),
-                ("alt", zn_i18n::Arg::Ltr(alt)),
-            ],
-        )
-        .to_string(),
-        None => zn_ui_theme::tf(
-            zn_i18n::MsgId::IntFormatLastTime,
-            &[
-                ("format", zn_i18n::Arg::Text(format.as_ref())),
-                ("style", zn_i18n::Arg::Text(style)),
-                ("alt", zn_i18n::Arg::Ltr(alt)),
-            ],
-        )
-        .to_string(),
     }
 }
 
@@ -5636,6 +5658,8 @@ pub(crate) fn parse_citation_payload(json: &str) -> CitationPayload {
                 .get("suppressAuthor")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            // Only the Citation Manager gets keys: word processors send none.
+            let citation_key = Some(flex_str(entry, "citationKey")).filter(|k| !k.is_empty());
             let author_only = entry
                 .get("authorOnly")
                 .and_then(serde_json::Value::as_bool)
@@ -5647,7 +5671,7 @@ pub(crate) fn parse_citation_payload(json: &str) -> CitationPayload {
                 title,
                 creators,
                 year,
-                citation_key: None,
+                citation_key,
                 locator,
                 label,
                 prefix,
@@ -5676,6 +5700,7 @@ pub(crate) fn parse_citation_payload(json: &str) -> CitationPayload {
     }
 
     CitationPayload {
+        copy: root.get("copy").and_then(serde_json::Value::as_bool).unwrap_or(false),
         is_note,
         unsorted,
         style,
@@ -6207,7 +6232,7 @@ mod tests {
         assert_eq!((w_empty, h_empty), (600.0, 440.0));
         assert_eq!(
             integration_dialog_desired_size(UNIVERSAL_CITE_DIALOG_KIND, true, false),
-            (600.0, 660.0)
+            (600.0, 600.0)
         );
     }
 

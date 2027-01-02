@@ -7,7 +7,7 @@
 //! threads: GPUI web runs the same task later on the page's own thread, so the click still returns
 //! at once.
 
-use super::universal_cite::write_clipboard;
+use super::universal_cite::{picker_item, write_clipboard};
 use super::*;
 use gpui::AppContext as _;
 use std::collections::HashMap;
@@ -924,36 +924,9 @@ impl AppState {
         );
 
         if !matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_))) {
-            self.cite_rt.universal_picker_seq = self.cite_rt.universal_picker_seq.saturating_add(1);
-            let id = format!(
-                "{}{}",
-                crate::UNIVERSAL_CITE_DIALOG_PREFIX,
-                self.cite_rt.universal_picker_seq
-            );
-            let format = self.effective_universal_picker_format();
-            let cols = zn_db::db::keys::derive_columns(&detail.data);
-            let year = cols.year.map(|y| y.to_string()).unwrap_or_default();
-            let payload = json!({
-                "style": self.cite_style,
-                "format": format.id(),
-                "latexCommand": self.universal_picker_latex_command,
-                "items": [{
-                    "key": item_key,
-                    "title": cols.title,
-                    "creators": cols.creators_summary,
-                    "year": year,
-                    "locator": cleaned_page.unwrap_or_default(),
-                    "label": "page",
-                }],
-            });
-            let dlg = zn_engine_ctl::PendingIntegrationDialog {
-                id,
-                secret: String::new(),
-                kind: crate::UNIVERSAL_CITE_DIALOG_KIND.to_owned(),
-                payload,
-            };
-            self.open_dialog = Some(ActiveDialog::IntegrationDialog(dlg));
-            cx.notify();
+            let item = picker_item(item_key, &detail.data, &cleaned_page.unwrap_or_default());
+            // The quote with its citation is on the clipboard already.
+            self.open_cite_picker_with(vec![item], false, cx);
         }
     }
 

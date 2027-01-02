@@ -1125,6 +1125,10 @@ pub enum MenuAction {
     OpenFirstRun,
     OpenSyncStatus,
     OpenUniversalCitePicker,
+    /// Open the Citation Manager with the selected items filled in.
+    OpenCitePickerWithSelection,
+    /// Keep the Citation Manager at the right edge of the screen, or in a window again. Opens it.
+    ToggleCitationManagerDocked,
     OpenDocumentScanner,
 
     // Split tab view & tab closing actions
@@ -1549,6 +1553,82 @@ pub struct HelperModel {
     pub value: String,
 }
 
+/// Tab of the Citation Manager's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CitationTab {
+    #[default]
+    Citations,
+    Annotations,
+    Library,
+}
+
+/// Where the person moved the Citation Manager's window to, and the size they gave it. What they
+/// left alone stays automatic.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CitationWindowPlace {
+    pub position: Option<(f32, f32)>,
+    pub size: Option<(f32, f32)>,
+    /// Stable identifier of the screen `position` is on, when the platform has one.
+    pub display: Option<String>,
+}
+
+/// See [`PersistedPrefs::citation_key_format`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CitationKeyFormat {
+    default: bool,
+    last: bool,
+    apps: Vec<String>,
+}
+
+/// The default format of the Citation Manager, the one used last, and those chosen for an app.
+pub type PickerFormats = (
+    zn_doc_cite::UniversalCiteFormat,
+    Option<zn_doc_cite::UniversalCiteFormat>,
+    std::collections::BTreeMap<String, zn_doc_cite::UniversalCiteFormat>,
+);
+
+impl PersistedPrefs {
+    pub fn set_picker_formats(&mut self, (default, last, mut apps): PickerFormats) {
+        use zn_doc_cite::UniversalCiteFormat::{CitationKey, PlainText};
+        let is_key = |format: &zn_doc_cite::UniversalCiteFormat| *format == CitationKey;
+        self.citation_key_format = CitationKeyFormat {
+            default: is_key(&default),
+            last: last.as_ref().is_some_and(is_key),
+            apps: apps.iter().filter(|(_, f)| is_key(f)).map(|(app, _)| app.clone()).collect(),
+        };
+        self.universal_picker_default_format = if is_key(&default) { PlainText } else { default };
+        self.universal_picker_last_format = last.filter(|f| !is_key(f));
+        apps.retain(|_, f| !is_key(f));
+        self.universal_picker_app_formats = apps;
+    }
+
+    pub fn picker_formats(&self) -> PickerFormats {
+        use zn_doc_cite::UniversalCiteFormat::CitationKey;
+        let key = &self.citation_key_format;
+        let mut apps = self.universal_picker_app_formats.clone();
+        apps.extend(key.apps.iter().map(|app| (app.clone(), CitationKey)));
+        (
+            if key.default { CitationKey } else { self.universal_picker_default_format },
+            if key.last { Some(CitationKey) } else { self.universal_picker_last_format },
+            apps,
+        )
+    }
+}
+
+/// A value this version does not know, such as one a newer Zinc saved, counts as not set. It must
+/// not cost the person all their other settings.
+fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// What `prefs.json` holds. A field the file lacks takes its [`Default`] value, so a file from
 /// another version still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1790,19 +1870,34 @@ pub struct PersistedPrefs {
     /// Watched folders configuration (master toggle + per-folder import/action rules).
     #[serde(default)]
     pub watched_folders: zn_services::WatchedFoldersSettings,
+    /// The citation styles chosen last, newest first. Older preference files have no such field.
+    #[serde(default)]
+    pub recent_cite_styles: Vec<String>,
     /// Universal Floating Citation Picker ("SmartCite Anywhere") preferences.
     #[serde(default = "default_true")]
     pub universal_picker_hotkey_enabled: bool,
     #[serde(default = "default_universal_picker_hotkey")]
     pub universal_picker_hotkey: String,
-    #[serde(default)]
+    /// Read and written with [`Self::picker_formats`] and [`Self::set_picker_formats`].
+    #[serde(default, deserialize_with = "known_or_default")]
     pub universal_picker_default_format: zn_doc_cite::UniversalCiteFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "known_or_default")]
     pub universal_picker_last_format: Option<zn_doc_cite::UniversalCiteFormat>,
     /// Formats the user picked in place of the usual one, by the app they were citing in.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(default, deserialize_with = "known_or_default")]
     pub universal_picker_app_formats:
         std::collections::BTreeMap<String, zn_doc_cite::UniversalCiteFormat>,
+    /// Where the format is "Citation Key". Zinc before 0.11 does not know that format and would
+    /// drop the whole file for its name in the fields above, which keep what it can read.
+    #[serde(default)]
+    pub citation_key_format: CitationKeyFormat,
+    /// The Citation Manager is kept at the side of the screen instead of in a window.
+    #[serde(default)]
+    pub citation_manager_docked: bool,
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub citation_manager_tab: CitationTab,
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub citation_window: CitationWindowPlace,
     #[serde(default = "default_universal_picker_latex_command")]
     pub universal_picker_latex_command: String,
     #[serde(default)]
@@ -1960,11 +2055,16 @@ impl Default for PersistedPrefs {
             item_menu_switches: Default::default(),
             window_frame: None,
             watched_folders: zn_services::WatchedFoldersSettings::default(),
+            recent_cite_styles: Vec::new(),
             universal_picker_hotkey_enabled: true,
             universal_picker_hotkey: default_universal_picker_hotkey(),
             universal_picker_default_format: zn_doc_cite::UniversalCiteFormat::PlainText,
             universal_picker_last_format: None,
             universal_picker_app_formats: Default::default(),
+            citation_key_format: Default::default(),
+            citation_manager_docked: false,
+            citation_manager_tab: Default::default(),
+            citation_window: Default::default(),
             universal_picker_latex_command: default_universal_picker_latex_command(),
             universal_picker_pinned: false,
             universal_picker_edge_tab_enabled: false,

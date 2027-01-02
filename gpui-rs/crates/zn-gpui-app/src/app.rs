@@ -1045,15 +1045,47 @@ pub fn open_integration_dialog_window_with_view(
         let pinned = kind == zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND && st.universal_picker_pinned;
         (flags, pinned)
     };
-    let (_, width, height) = integration_dialog_window_spec(kind, editing_existing, is_note);
+    let (_, mut width, mut height) = integration_dialog_window_spec(kind, editing_existing, is_note);
     let title = integration_dialog_window_title(kind, editing_existing, is_note);
-    let bounds = gpui::WindowBounds::Windowed(gpui::Bounds::centered(
-        None,
-        gpui::size(px(width), px(height)),
-        cx,
-    ));
+    const MIN_SIZE: (f32, f32) = (440., 200.);
+    let mut place = (kind == zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND)
+        .then(|| state.read(cx).citation_window.clone())
+        .unwrap_or_default();
+    if let Some(size) = place.size {
+        (width, height) = size;
+    }
+    // Where the person left the window, if that screen is still there.
+    let saved = place.position.and_then(|(x, y)| {
+        use zn_ui_state::window_frame::{Rect, SavedWindowFrame, WindowFrameState};
+        SavedWindowFrame::new(
+            Rect::new(x, y, width, height),
+            WindowFrameState::Windowed,
+            place.display.take(),
+        )
+    });
+    let (bounds, display_id) = match &saved {
+        Some(saved) => {
+            let (bounds, display, _) = crate::window_frame::initial_window_bounds(
+                Some(saved),
+                zn_ui_state::window_frame::LaunchRequest {
+                    width: Some(width),
+                    height: Some(height),
+                    min_size: MIN_SIZE,
+                    can_position: crate::window_frame::can_position_windows(cx),
+                },
+                cx,
+            );
+            (bounds, display)
+        }
+        None => {
+            let size = gpui::size(px(width), px(height));
+            let bounds = gpui::Bounds::centered(None, size, cx);
+            (gpui::WindowBounds::Windowed(bounds), None)
+        }
+    };
     let make_options = |window_kind: gpui::WindowKind| gpui::WindowOptions {
         window_bounds: Some(bounds),
+        display_id,
         titlebar: Some(gpui::TitlebarOptions {
             title: Some(title.clone()),
             appears_transparent: false,
@@ -1061,7 +1093,7 @@ pub fn open_integration_dialog_window_with_view(
         }),
         app_id: Some("org.zinc.app".to_owned()),
         icon: crate::zinc_window_icon(),
-        window_min_size: Some(gpui::size(px(440.), px(200.))),
+        window_min_size: Some(gpui::size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         window_decorations: Some(gpui::WindowDecorations::Server),
         window_background: gpui::WindowBackgroundAppearance::Blurred,
         kind: window_kind,
@@ -1142,6 +1174,10 @@ fn wire_integration_dialog_window(
         let fh = view.input_focus_handle(cx);
         window.focus(&fh, cx);
         window.activate_window();
+        cx.observe_window_bounds(window, |view, window, cx| {
+            hot_call(|| view.window_bounds_changed(window, cx));
+        })
+        .detach();
         // On macOS, `cx.activate(true)` invokes `NSApp.activateIgnoringOtherApps(true)`, which
         // raises every Zinc window (lifting the main library window behind the floating picker).
         // Only activate the whole app on macOS when running as a standalone `--cite-picker`
@@ -6109,7 +6145,12 @@ impl ZincApp {
                 st.edge_cite_sidebar_width,
             )
         };
-        if is_demo || is_automation_or_test || !edge_enabled || crate::last_sync::is_waiting(cx) {
+        // The demo leaves no tab on the edge of the screen, but shows the sidebar when asked to.
+        if (is_demo && !sidebar_open)
+            || is_automation_or_test
+            || !edge_enabled
+            || crate::last_sync::is_waiting(cx)
+        {
             self.close_edge_cite_windows(cx);
             return;
         }
@@ -6260,9 +6301,9 @@ impl ZincApp {
                                 is_note,
                             );
                             win.set_window_title(title.as_ref());
-                            if kind_changed
-                                || pending.kind == "citation"
-                                || pending.kind == zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND
+                            // The view sizes the Citation Manager's window itself.
+                            if (kind_changed || pending.kind == "citation")
+                                && pending.kind != zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND
                             {
                                 win.resize(gpui::size(px(w), px(h)));
                             }
@@ -6466,10 +6507,16 @@ impl ZincApp {
                     ));
                 }
                 if let Some(ref hk) = self.global_hotkey {
-                    let status_text = hk.status().display_summary();
+                    let status = hk.status();
+                    let works = !matches!(
+                        status,
+                        crate::global_hotkey::GlobalHotkeyStatus::Unavailable { .. }
+                            | crate::global_hotkey::GlobalHotkeyStatus::Limited { .. }
+                    );
+                    let status_text = status.display_summary();
                     if self.state.read(cx).universal_hotkey_status != status_text {
                         self.state
-                            .update(cx, |s, cx| s.set_universal_hotkey_status(status_text, cx));
+                            .update(cx, |s, cx| s.set_universal_hotkey_status(status_text, works, cx));
                     }
                     if hk.take_triggered() {
                         // Open ONLY the floating citation picker without lifting the main library window.
@@ -6484,7 +6531,7 @@ impl ZincApp {
                 let disabled = zn_i18n::t(zn_i18n::MsgId::FirstRunBadgeDisabled).to_string();
                 if self.state.read(cx).universal_hotkey_status != disabled {
                     self.state.update(cx, |s, cx| {
-                        s.set_universal_hotkey_status(disabled, cx)
+                        s.set_universal_hotkey_status(disabled, true, cx)
                     });
                 }
             }

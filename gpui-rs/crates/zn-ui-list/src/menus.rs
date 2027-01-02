@@ -197,7 +197,18 @@ pub fn is_plugin_enabled(st: &AppState, plugin_id: &str) -> bool {
 
 pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
     let settings_sc = shortcut_hint(st, "app.settings");
+    let cite_keys = st.citation_manager_keys();
     let mut out = vec![
+        action_item(
+            tr(MsgId::MenuQuickCitePicker),
+            Some("quote"),
+            cite_keys.as_deref(),
+            false,
+            false,
+            false,
+            MenuAction::OpenUniversalCitePicker,
+        ),
+        PopupMenuItem::Separator,
         action_item(
             tr(MsgId::ListImportFileDesc),
             Some("file-input"),

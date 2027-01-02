@@ -73,19 +73,28 @@ The shortcuts and the right-click commands always use the Quick Copy style and l
 
 The Citation Manager is a small search box that opens over the app you are writing in. It works with Zinc closed. Search, press `Enter` to choose one or more items, then press **Insert** to paste into your document or **Copy** (`Ctrl+Enter`) to put the citation on the clipboard. The box closes itself, and what you copied stays on the clipboard until you copy something else.
 
-If Zinc is running, press `Ctrl+Alt+K` (`Cmd+Shift+Y` on Mac). To open it with Zinc closed on Linux, see [A shortcut that works with Zinc closed](#a-shortcut-that-works-with-zinc-closed).
+If Zinc is running, press `Ctrl+Alt+K` (`Cmd+Shift+Y` on Mac), or click **Citation Manager** at the top of the Zinc window. Another click closes it. The arrow beside the button has more:
 
-![The Citation Manager with one item chosen: the six formats, page, prefix and suffix boxes, and the citation ready to paste](../screenshots/citation-manager-light.png)
+- **Open with the selected papers** puts the papers you selected in the list into the Citation Manager and copies their citation.
+- **Keep at the side of the screen** turns it into a sidebar, see below.
+- **Citation Manager settings** opens **Settings > Cite**.
+
+When you open it from Zinc, **Copy** is the main button, because there is usually no document to insert into. From another app it is **Insert**.
+
+In a narrow window the button shows only its symbol. To open it with Zinc closed on Linux, see [A shortcut that works with Zinc closed](#a-shortcut-that-works-with-zinc-closed).
+
+![The Citation Manager with one item chosen: the format and style menus, page, prefix and suffix boxes, and the citation ready to paste](../screenshots/citation-manager-light.png)
 
 ### Keep it at the side of the screen
 
-Press **Dock** in the Citation Manager, or turn on **Settings > Cite > Right-edge Citation Manager tab**. A small tab then stays at the right edge of the screen, over every app. Click it to slide out the sidebar, where each item has its own **Insert** and **Copy** buttons.
+Press **Dock** in the Citation Manager, or choose **Keep at the side of the screen** beside its button in Zinc. The shortcut and the button then open the sidebar instead of the window. To have only the tab, turn on **Settings > Cite > Right-edge Citation Manager tab**. A small tab then stays at the right edge of the screen, over every app. Click it to slide out the sidebar, where each item has its own **Insert** and **Copy** buttons.
 
 ![The Citation Manager sidebar: format and style menus, a search box, and a list of items with Insert and Copy buttons](../screenshots/citation-manager-sidebar-light.png)
 
 - **It closes by itself** when you click somewhere else, press `Esc`, or insert or copy a citation. The tab stays.
 - **To keep it open**, press the pin button at the top. Zinc remembers this. Press it again to unpin.
 - **To change its width**, drag its left edge or press the button with two arrows.
+- **To have the window again**, choose **Keep at the side of the screen** once more.
 - **To remove the tab**, press the **×** at the top of the sidebar.
 
 ### Formats
@@ -98,12 +107,25 @@ Press **Dock** in the Citation Manager, or turn on **Settings > Cite > Right-edg
 | LaTeX | `\cite{smith2023}` | LaTeX editors |
 | Pandoc | `[@smith2023]` | Obsidian and other Markdown editors |
 | Scannable | `{Smith, 2023 #smith2023}` | Manuscripts you scan later |
+| Citation Key | `smith2023,patel2023` | Typing your own `\cite` command |
 
 Rich Citation and Bibliography put formatted and plain text on the clipboard together. Word processors take the formatted text, and plain-text editors take the plain text. Obsidian turns a pasted rich citation into a Markdown link such as `[(Smith, 2023)](#zn-cite:v1:smith2023)`.
 
-On Windows, macOS and Linux with X11, Zinc starts with the format that suits the app you came from: Pandoc for Markdown editors, LaTeX for LaTeX editors, and Rich Citation for word processors, mail and browsers. The line under the title says which one and why. If you change it, Zinc remembers your choice for that app.
+On Windows, macOS and Linux with X11, Zinc starts with the format that suits the app you came from: Pandoc for Markdown editors, LaTeX for LaTeX editors, and Rich Citation for word processors, mail and browsers. If you change it, Zinc remembers your choice for that app.
 
-On Linux with Wayland, apps cannot see which app you came from, so Zinc starts with the format you used last. Change it with `Tab` or `Alt+1` to `Alt+6` (`Option+1` to `Option+6` on Mac).
+On Linux with Wayland, apps cannot see which app you came from, so Zinc starts with the format you used last. Change it in the **Format** menu, with `Tab`, or with `Alt+1` to `Alt+7` (`Option+1` to `Option+7` on Mac).
+
+### Citation style
+
+Plain Text, Rich Citation and Bibliography follow a citation style. Choose it in the **Style** menu, or press `Alt+S` (`Option+S` on Mac), type a part of its name and press `Enter`. The menu shows the last three styles you used first, then all styles on this computer. **Get more styles…** finds the others online.
+
+The style applies to this citation and all later ones, and to **Copy Reference** in Zinc. Word and LibreOffice documents keep their own style.
+
+LaTeX, Pandoc, Scannable and Citation Key need no style. Citation Key has no page, prefix or suffix either.
+
+### What it remembers
+
+Zinc remembers the format, the style, the chosen tab, the pin, whether it is a window or a sidebar, and the size and place of the window, also after a restart. On Linux with Wayland, apps cannot choose the place of a window, so only its size comes back. The papers you chose and their pages are not kept.
 
 ### Refresh copied citations
 

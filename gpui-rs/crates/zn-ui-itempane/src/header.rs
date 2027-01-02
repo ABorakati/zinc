@@ -661,7 +661,7 @@ pub fn render_header(
                     s.copy_citation(&cite_key, true, cx);
                 });
             }))
-            .child(icon("quote", 13., theme.foreground))
+            .child(icon("copy", 13., theme.foreground))
             .child(
                 div()
                     .text_size(px(12. * theme.scale))

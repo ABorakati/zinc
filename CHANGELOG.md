@@ -17,6 +17,14 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Keys for the commands of plugins (#150, @alberti42):** a plugin can now offer commands with a keyboard shortcut. They are listed in **Settings > Shortcuts** under **Plugins**, where you can change the keys. For plugin authors: `extend.register-shortcut`.
 - **Find an author by last name and initial (#159, @alberti42):** `Smith, J` finds the papers of J. Smith, J. K. Smith and John Smith. Use it in **Advanced Search** with **Creator** **begins with**, or as `by:"Smith, J"` in the search box. Both parts belong to the same author, so a paper by Jane Miller and Peter Smith is not found.
 - **A column with a check box for a status tag (#163, @alberti42):** choose a tag and a title, for example "To be read", and the list shows a check mark for each paper that has the tag. A click on the check box adds or removes the tag, also for several selected papers. The list can be sorted by it, and the List view can show the same check boxes on its cards. Add one with **Add a Column for a Status Tag…** in **Customise Classic View**.
+- **A button for the Citation Manager:** it is now at the top of the Zinc window. The arrow beside it opens the Citation Manager with the papers you selected, or keeps it at the side of the screen. It is also in the **Tools** menu, as **Citation Manager…** instead of **Quick Cite Picker…**.
+- **Citation keys alone:** the Citation Manager has a new format, **Citation Key** (`Alt+7`), which gives `smith2023,patel2023` for your own `\cite` command. You can also make it the **Default output format** in **Settings > Cite**.
+
+### Changed
+
+- **Format and style menus in the Citation Manager:** two menus replace the rows of buttons, in the window and in the sidebar. The style menu has a search, your last three styles and all styles on this computer. `Alt+S` opens it.
+- **The Citation Manager remembers its options:** the style, format, tab, pin, sidebar or window, and the size and place of the window are the same after a restart, also when you use it with Zinc closed.
+- **Copy is the main button when you open the Citation Manager from Zinc:** there is usually no document to insert into. From another app it is still **Insert**.
 
 ### Changed
 
@@ -24,6 +32,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Windows open where you left them on Linux with X11:** some desktops put them somewhere else.
 - **Plugins copy text correctly (#149, @alberti42):** letters such as "ü" came out wrong when a plugin copied text, on a Mac with Zinc started from the Finder or the Dock, and on Windows. Plugins now also use the citation style you chose for copying instead of always APA, and can copy the same text as **Copy Reference**.
 
 ## [0.10.3] - 2027-01-02

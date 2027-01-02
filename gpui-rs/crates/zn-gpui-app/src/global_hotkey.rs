@@ -664,7 +664,7 @@ mod linux {
         })?;
 
         let mut sc_props: HashMap<&str, Value<'_>> = HashMap::new();
-        sc_props.insert("description", Value::from("Open Zinc Quick Cite Picker"));
+        sc_props.insert("description", Value::from("Open the Zinc Citation Manager"));
         sc_props.insert("preferred_trigger", Value::from(spec.xdg_preferred_trigger()));
         let shortcuts = vec![("open-cite-picker", sc_props)];
 

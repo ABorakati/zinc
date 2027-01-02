@@ -1,9 +1,12 @@
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui::{
-    div, point, px, AnyView, App, AppContext, Context, Entity, FontWeight, Hsla,
+    div, point, px, AnyView, App, AppContext, Bounds, Context, Entity, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window,
+    Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement, Styled, Toggled,
+    Window,
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, ChatInfo, Chats, LibraryTabInfo, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
@@ -11,7 +14,7 @@ use zn_ui_state::{
 };
 use zn_i18n::{Arg, MsgId};
 use zn_ui_theme::{
-    LogicalStyled, ThemeMode, ThemeTokens, TopChromePlatform, WhenExt, WindowDragState,
+    DirExt, LogicalStyled, ThemeMode, ThemeTokens, TopChromePlatform, WhenExt, WindowDragState,
     MACOS_TRAFFIC_LIGHTS_INSET_PX, focus_ring_shadows, hot_call, icon, icon_button,
     is_context_menu_key, is_tab_key, is_web_snapshot_content_type, resolve_top_chrome, tf, tr,
     window_control_buttons, window_drag_area, windows_caption_buttons, with_alpha,
@@ -74,6 +77,8 @@ pub struct TopBarView {
     /// Where the desktop does not draw a title bar (GNOME on Wayland), the empty parts of the top
     /// bar stand in for one.
     window_drag: WindowDragState,
+    /// Where the Citation Manager button was drawn; its menu opens below it.
+    cite_button: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl TopBarView {
@@ -92,6 +97,7 @@ impl TopBarView {
         Self {
             state,
             window_drag: WindowDragState::default(),
+            cite_button: Rc::default(),
         }
     }
 
@@ -171,6 +177,7 @@ impl TopBarView {
         let main_linux_buttons = !show_menubar && matches!(chrome, TopChromePlatform::LinuxClient);
         let side_pad = if is_narrow { 6. } else { 12. };
         let split_orientation = tab_split.as_ref().map(|s| s.orientation);
+        let open_tabs = all_tabs.len() + extra_library_tabs.len();
 
         let mut root = div()
             .flex()
@@ -266,6 +273,13 @@ impl TopBarView {
                     cx,
                 ))
                 // Right controls
+                .child(self.render_cite_button(
+                    // With many tabs or in a small window, the name gives way to them.
+                    eff_w >= 1050.0 && (eff_w - 520.0) / 130.0 >= open_tabs as f32,
+                    is_narrow,
+                    &theme,
+                    cx,
+                ))
                 .child(self.render_right_controls(
                     library_visible,
                     right_open,
@@ -729,7 +743,7 @@ impl TopBarView {
                     menu_action(
                         tr(MsgId::MenuQuickCitePicker).as_ref(),
                         Some("quote"),
-                        None,
+                        st.citation_manager_keys().as_deref(),
                         false,
                         false,
                         false,
@@ -1611,6 +1625,123 @@ impl TopBarView {
         strip
     }
 
+    /// The button that opens and closes the Citation Manager, and the arrow with other ways to
+    /// open it.
+    fn render_cite_button(
+        &self,
+        show_name: bool,
+        is_narrow: bool,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (open, keys) = {
+            let st = self.state.read(cx);
+            (st.is_citation_manager_open(), st.citation_manager_keys())
+        };
+        let (fg, icon_fg, bg, border) = if open {
+            (theme.primary_deep, theme.primary_deep, theme.primary_tint, theme.primary_line)
+        } else {
+            (theme.foreground, theme.foreground, theme.background, theme.input)
+        };
+        let arrow_fg = if open { theme.primary_deep } else { theme.muted_foreground };
+        let hover = if open { theme.primary_soft } else { theme.muted };
+        let (ring, arrow_ring) = (focus_ring_shadows(theme), focus_ring_shadows(theme));
+        let tip = match (open, keys) {
+            (true, _) => tr(MsgId::TopBarCiteCloseTip),
+            (false, Some(keys)) => tf(MsgId::TopBarCiteTipKeys, &[("keys", Arg::Ltr(&keys))]),
+            (false, None) => tr(MsgId::TopBarCiteTip),
+        };
+        let bounds = self.cite_button.clone();
+        let button = div()
+            .id("topbar-cite")
+            .debug_selector(|| "topbar-cite".into())
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label(tr(MsgId::ChromeCiteManager))
+            .aria_toggled(if open { Toggled::True } else { Toggled::False })
+            .flex_row_dir(theme.dir)
+            .h_full()
+            .items_center()
+            .gap(px(6.))
+            .px(px(if is_narrow { 5. } else { 8. }))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .focus_visible(move |s| s.shadow(ring))
+            .tooltip(topbar_tooltip(tip))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |st, cx| st.toggle_citation_manager(cx));
+            }))
+            .child(icon("quote", 14., icon_fg))
+            .when(show_name, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "topbar-cite-name".into())
+                        .text_size(px(12.5 * theme.scale))
+                        .text_color(fg)
+                        .whitespace_nowrap()
+                        .child(tr(MsgId::ChromeCiteManager)),
+                )
+            });
+        let arrow = div()
+            .id("topbar-cite-menu")
+            .debug_selector(|| "topbar-cite-menu".into())
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label(tr(MsgId::TopBarCiteMenuAria))
+            .flex()
+            .h_full()
+            .items_center()
+            .px(px(5.))
+            .border_s_1(theme.dir)
+            .border_color(border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .focus_visible(move |s| s.shadow(arrow_ring))
+            .on_click(cx.listener(|this, _, _, cx| this.open_cite_menu(cx)))
+            .child(icon("chevron-down", 12., arrow_fg));
+        div()
+            .flex_none()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(first) = children.first() {
+                    bounds.set(*first);
+                }
+            })
+            .mx(px(if is_narrow { 1. } else { 4. }))
+            .child(
+                div()
+                    .debug_selector(|| "topbar-cite-group".into())
+                    .flex_row_dir(theme.dir)
+                    .h(px(crate::grow(theme.scale, 28.)))
+                    .items_center()
+                    .overflow_hidden()
+                    .rounded(px(theme.radius_md))
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    // The arrow has no room in a very small window; a right click always works.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_cite_menu(cx);
+                        }),
+                    )
+                    .child(button)
+                    .when(!is_narrow, |d| d.child(arrow)),
+            )
+    }
+
+    fn open_cite_menu(&self, cx: &mut Context<Self>) {
+        const WIDTH: f32 = 290.;
+        let bounds = self.cite_button.get();
+        let rtl = cx.global::<ThemeTokens>().dir.is_rtl();
+        let x = if rtl { bounds.right() - px(WIDTH) } else { bounds.left() };
+        self.state.update(cx, |st, cx| {
+            let items = cite_menu_items(st);
+            st.open_popup_menu(point(x, bounds.bottom() + px(4.)), WIDTH, items, cx);
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_right_controls(
         &self,
@@ -1747,6 +1878,8 @@ struct TopBarObserveSnapshot {
     library_read_only: bool,
     library_read_only_reason: Option<String>,
     first_run_open: bool,
+    cite_open: bool,
+    cite_keys: Option<String>,
     theme_sig: u64,
 }
 
@@ -1774,6 +1907,8 @@ impl TopBarObserveSnapshot {
             library_read_only: st.library_read_only,
             library_read_only_reason: st.library_read_only_reason.clone(),
             first_run_open: matches!(st.open_dialog, Some(ActiveDialog::FirstRun)),
+            cite_open: st.is_citation_manager_open(),
+            cite_keys: st.citation_manager_keys(),
             theme_sig: crate::sidebar::hash_theme_sig(st, theme),
         }
     }
@@ -1857,6 +1992,63 @@ fn menu_action(
         disabled,
         action,
     }
+}
+
+/// The menu of the Citation Manager button.
+fn cite_menu_items(st: &AppState) -> Vec<PopupMenuItem> {
+    let keys = st.citation_manager_keys();
+    let selected = st.keys_to_cite().len();
+    let mut items = vec![
+        menu_action(
+            tr(MsgId::TopBarCiteOpen),
+            Some("quote"),
+            keys.as_deref(),
+            false,
+            false,
+            false,
+            MenuAction::OpenUniversalCitePicker,
+        ),
+        menu_action(
+            if selected > 1 {
+                zn_ui_theme::tp(
+                    MsgId::TopBarCiteOpenSelectedMany,
+                    selected as i64,
+                    &[("count", Arg::Int(selected as i64))],
+                )
+            } else {
+                tr(MsgId::TopBarCiteOpenSelected)
+            },
+            Some("file-text"),
+            None,
+            false,
+            false,
+            selected == 0,
+            MenuAction::OpenCitePickerWithSelection,
+        ),
+    ];
+    // A browser tab has no edge of the screen to keep it at.
+    if !cfg!(target_arch = "wasm32") {
+        items.push(menu_action(
+            tr(MsgId::TopBarCiteDock),
+            Some("panel-right"),
+            None,
+            st.citation_manager_docked,
+            false,
+            false,
+            MenuAction::ToggleCitationManagerDocked,
+        ));
+    }
+    items.push(PopupMenuItem::Separator);
+    items.push(menu_action(
+        tr(MsgId::ChromeCiteManagerSettingsTip),
+        Some("settings"),
+        None,
+        false,
+        false,
+        false,
+        MenuAction::OpenSettingsSection("cite".into()),
+    ));
+    items
 }
 
 struct TopBarTooltip(SharedString);
