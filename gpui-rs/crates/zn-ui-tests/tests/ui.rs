@@ -31,6 +31,7 @@ mod duplicate_parent_pane;
 mod duplicates_merge;
 mod end_to_end_workflows;
 mod export_full;
+mod file_patterns_ui;
 mod filter_selection;
 mod first_run_backup;
 mod first_run_wizard_ui;

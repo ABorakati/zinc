@@ -5839,7 +5839,7 @@ impl ZincApp {
     }
 
     /// Save every edit still waiting for its save delay: the item pane, the panels of sections
-    /// moved out of it, and the note tabs.
+    /// moved out of it, the note tabs, and the file name patterns of the settings.
     pub fn flush_pending_edits(&mut self, cx: &mut Context<Self>) {
         for pane in std::iter::once(&self.item_pane).chain(self.section_panes.values()) {
             pane.update(cx, |pane, cx| pane.flush_pending_edits(cx));
@@ -5847,6 +5847,7 @@ impl ZincApp {
         for note in self.note_tab_views.values() {
             note.update(cx, |note, cx| note.flush_pending(cx));
         }
+        self.settings_view.update(cx, |settings, cx| settings.flush_pending_edits(cx));
     }
 
     /// Gives the keys to the list of papers, as a click on it does.

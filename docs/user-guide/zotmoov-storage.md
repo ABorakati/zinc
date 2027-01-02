@@ -18,7 +18,7 @@ The ZotMoov setup (also reachable later with **Apply ZotMoov defaults**) sets:
 | Place new files automatically | On |
 | Move or copy | Move |
 | Files stored as | Linked files |
-| Subfolder pattern | None (all files directly in the folder) |
+| Subfolder for papers | None (all files directly in the folder) |
 | Name files from their item | On, and the attachment title follows the new file name |
 | Tag files | On, tag `zotmoov` |
 | File types | pdf, epub, docx, djvu |
@@ -29,8 +29,11 @@ The ZotMoov setup (also reachable later with **Apply ZotMoov defaults**) sets:
 
 **Attachment storage location** is a choice between **Zinc's folder** (the built-in layout, `storage/<KEY>/` next to the library file) and **Choose folder...**. When you choose your own folder you can also set:
 
-- **Subfolder pattern**: sorts files into subfolders inside the storage folder. Empty means no subfolders. Patterns use ZotMoov's wildcards in braces, for example `{%a}/{%y}` for a folder per first author and then per year. Common wildcards: `%a` author, `%y` year, `%t` title, `%j` publication, `%T` item type, `%c` collection path, `%b` citation key, `%I` author initials, `%p` publisher, `%v` volume, `%e` issue, and `%Y`/`%M`/`%R` for the year/month/day the item was added. `{%b | %a}` uses the first value that is not empty, and `{-%M}` adds text only when the value exists. The settings page lists the full set. A pattern must be relative to the storage folder; absolute paths and unknown wildcards are rejected, and the result can never leave the folder.
-- **Folder for AI notes**: the folder that the [AI notes](mcp.md#ai-notes) of a paper get when you copy or move them to a folder, also one that you pick in a dialog. It uses the same wildcards. Default: `AGENTS {%a} {%y} {%t}`. When two papers give the same name, the second folder ends in `(2)`.
+- **File name**: the name that a file gets when you rename it from the metadata of its paper, and that new files get with **Rename new attachments from the parent item**. Empty means author, year and title, such as `Smith - 2020 - Quiet rooms.pdf`.
+- **Subfolder for papers**: sorts files into subfolders inside the storage folder. Empty means no subfolders. Patterns use ZotMoov's wildcards in braces, for example `{%a}/{%y}` for a folder per first author and then per year. Common wildcards: `%a` author, `%y` year, `%t` title, `%j` publication, `%T` item type, `%c` collection path, `%b` citation key, `%I` author initials, `%p` publisher, `%v` volume, `%e` issue, and `%Y`/`%M`/`%R` for the year/month/day the item was added. `{%b | %a}` uses the first value that is not empty, and `{-%M}` adds text only when the value exists. The settings page lists the full set. A pattern must be relative to the storage folder; absolute paths and unknown wildcards are rejected, and the result can never leave the folder.
+- **Subfolder for AI notes**: the folder that the [AI notes](mcp.md#ai-notes) of a paper get inside the folder to which you copy or move them. It uses the same wildcards. Default: `AGENTS {%a} {%y} {%t}`. When two papers give the same name, the second folder ends in `(2)`.
+
+  Below each of these three patterns, Zinc shows the name that it gives to one paper of your library, also while you type. At first this is the selected paper, or the newest one when none is selected; **Change…** lets you find another one. Zinc saves a pattern when you press Enter, leave the field or quit. A pattern with a mistake is not saved, and Zinc shows what is wrong.
 - A switch for whether new files are **linked files** in that folder (like ZotMoov) or imported files kept in that folder.
 
 A linked attachment points at a file on disk instead of copying it into the library, so you can open the same folder from other programs. The related setting **Linked attachment base directory** stores linked paths relative to a folder, so they survive moving that folder; see the settings reference.

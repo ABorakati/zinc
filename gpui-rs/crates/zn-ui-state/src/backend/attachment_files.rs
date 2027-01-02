@@ -17,22 +17,33 @@ mod native {
     use serde_json::{Map, Value};
     use zn_base::error::CoreResult;
     use zn_base::traits::{SqlBackend, SqlValue};
-    use zn_db::db::items::patch_item;
+    use zn_db::db::items::{RelatedItem, patch_item};
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_db::files::storage::{
         BaseDirInfo, BaseDirMode, FilesConfig, MovePlan, MoveReport, StoragePatch, StorageView,
-        base_dir_info, read_config, set_base_dir, set_storage, storage_view, storage_view_with,
+        base_dir_info, planned_name, read_config, set_base_dir, set_storage, storage_view, storage_view_with,
         zotero_base_pref,
     };
     use zn_db::files::zotmoov::{
-        AttachNewestRequest, OrganizeAction, OrganizeRequest, RenamedFile, attach_newest, plan_organize,
-        run_organize, run_rename,
+        AttachNewestRequest, OrganizeAction, OrganizeRequest, PatternOptions, RenamedFile, attach_newest,
+        expand_pattern, meta_of_item, plan_organize, run_organize, run_rename,
     };
 
     use crate::types::{ActiveDialog, ToastKind};
 
     use super::super::AppState;
+
+    /// What the patterns in the settings give for one paper.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PatternExamples {
+        /// `None`: the paper has nothing to make a name from, and the file keeps its own.
+        pub file_name: Option<String>,
+        /// Empty without a pattern for subfolders.
+        pub subfolder: String,
+        /// The file with the AI notes, in its folders.
+        pub ai_notes: String,
+    }
 
     /// One background job's outcome, flattened to the numbers the toast needs.
     #[derive(Debug, Default)]
@@ -406,35 +417,61 @@ mod native {
             }
         }
 
-        /// A live example of a file name pattern for the selected item.
-        pub fn attachment_name_example(&self, pattern: &str) -> String {
-            let Some(detail) = &self.selected_detail else {
-                return String::new();
+        /// The names that the patterns in `view` give to the files of a paper.
+        pub fn pattern_examples(&self, paper: &str, view: &StorageView) -> Option<PatternExamples> {
+            let naming = StorageView { rename: true, ..view.clone() };
+            let meta = meta_of_item(&*self.db, Some(paper), None).ok()?;
+            let options = PatternOptions {
+                undefined_str: Some(view.undefined_str.clone()),
+                strip_diacritics: view.strip_diacritics,
             };
-            let mut key = detail
-                .data
-                .get("key")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if let Some(parent) = detail
-                .data
-                .get("parentItem")
-                .and_then(serde_json::Value::as_str)
-            {
-                key = parent;
+            let mut ai_notes = expand_pattern(&view.agent_folder, &meta, &options);
+            if ai_notes.is_empty() {
+                ai_notes.push(paper.to_owned());
             }
-            if key.is_empty() {
-                return String::new();
-            }
-            let Ok(meta) = zn_db::files::zotmoov::meta_of_item(&*self.db, Some(key), None) else {
-                return String::new();
-            };
-            let segs = zn_db::files::zotmoov::expand_pattern(
-                pattern,
-                &meta,
-                &zn_db::files::zotmoov::PatternOptions::default(),
+            ai_notes.push("AGENTS.md".to_owned());
+            let file = planned_name(&*self.db, &naming, "file.pdf", Some(paper)).ok()?;
+            Some(PatternExamples {
+                file_name: file.renamed.then_some(file.name),
+                subfolder: expand_pattern(&view.subfolder, &meta, &options).join("/"),
+                ai_notes: ai_notes.join("/"),
+            })
+        }
+
+        /// The selected paper, or the paper of the selected note or file.
+        pub fn selected_paper_key(&self) -> Option<&str> {
+            let data = &self.selected_detail.as_ref()?.data;
+            ["parentItem", "key"]
+                .iter()
+                .find_map(|field| data.get(*field).and_then(Value::as_str))
+        }
+
+        /// A paper of the open library by its key. A note, a file and a paper in the Trash give none.
+        pub fn paper_by_key(&self, key: &str) -> Option<RelatedItem> {
+            self.one_paper("AND key = ?2", &[SqlValue::Integer(self.library_id), SqlValue::Text(key.to_owned())])
+        }
+
+        /// The paper that was added last to the open library.
+        pub fn newest_paper(&self) -> Option<RelatedItem> {
+            self.one_paper("ORDER BY date_added DESC LIMIT 1", &[SqlValue::Integer(self.library_id)])
+        }
+
+        fn one_paper(&self, which: &str, values: &[SqlValue]) -> Option<RelatedItem> {
+            let sql = format!(
+                "SELECT key, item_type, title, creators_summary, year FROM items
+                 WHERE library_id = ?1 AND deleted = 0
+                   AND item_type NOT IN ('attachment', 'note', 'annotation') {which}"
             );
-            zn_db::files::zotmoov::sanitize_file_name(&segs.join(" "), false)
+            let rows = self.db.query_rows(&sql, values).ok()?;
+            let row = rows.first()?;
+            let text = |name: &str| row.get_str(name).unwrap_or_default().to_owned();
+            Some(RelatedItem {
+                key: text("key"),
+                item_type: text("item_type"),
+                title: text("title"),
+                creators_summary: text("creators_summary"),
+                year: row.get_i64("year"),
+            })
         }
 
         /// The current path of the first selected attachment, for "Rename File…".
@@ -1157,7 +1194,7 @@ pub struct AttachmentFilesOutcome {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{attachment_files_job, attachment_files_writable, attachment_storage_view};
+pub use native::{PatternExamples, attachment_files_job, attachment_files_writable, attachment_storage_view};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {

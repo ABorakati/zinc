@@ -1026,6 +1026,8 @@ pub struct SettingsView {
     confirm_restore: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     fulltext_settings: crate::fulltext_section::FulltextSettings,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) file_patterns: crate::file_patterns_section::FilePatterns,
     search_input: Entity<ZnTextInput>,
     accent_input: Entity<ZnTextInput>,
     journal_input: Entity<ZnTextInput>,
@@ -1037,12 +1039,6 @@ pub struct SettingsView {
     proxy_input: Entity<ZnTextInput>,
     csl_search_input: Entity<ZnTextInput>,
     csl_install_input: Entity<ZnTextInput>,
-    #[cfg(not(target_arch = "wasm32"))]
-    folder_pattern_input: Entity<ZnTextInput>,
-    #[cfg(not(target_arch = "wasm32"))]
-    name_pattern_input: Entity<ZnTextInput>,
-    #[cfg(not(target_arch = "wasm32"))]
-    agent_folder_input: Entity<ZnTextInput>,
     shortcuts_filter_input: Entity<ZnTextInput>,
     /// The zotero.org API key field in Settings > Sync (empty once a key is sent).
     pub(crate) zotero_key_input: Entity<ZnTextInput>,
@@ -1189,88 +1185,6 @@ impl SettingsView {
             .with_transparent_bg()
             .with_font_size(12.5)
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        let (folder_pattern_input, name_pattern_input, agent_folder_input, folder_pattern_sub, name_pattern_sub, agent_folder_sub) = {
-            let (initial_folder_pattern, initial_name_pattern, initial_agent_folder) = {
-                let view = state.read(cx).attachment_storage();
-                (view.subfolder, view.file_pattern, view.agent_folder)
-            };
-            let folder_pattern_input = cx.new(|cx| {
-                ZnTextInput::new("{%a}/{%y}", cx)
-                    .with_value(initial_folder_pattern)
-                    .with_bordered()
-                    .with_font_size(12.5)
-            });
-            let name_pattern_input = cx.new(|cx| {
-                ZnTextInput::new("{%a - }{%y}{ - %t}", cx)
-                    .with_value(initial_name_pattern)
-                    .with_bordered()
-                    .with_font_size(12.5)
-            });
-            let agent_folder_input = cx.new(|cx| {
-                ZnTextInput::new(zn_ui_state::DEFAULT_AGENT_FOLDER, cx)
-                    .with_value(initial_agent_folder)
-                    .with_bordered()
-                    .with_font_size(12.5)
-            });
-
-            let folder_pattern_sub = cx.subscribe(
-                &folder_pattern_input,
-                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
-                    TextInputEvent::Submit(text) => {
-                        let value = text.clone();
-                        this.state.update(cx, |s, cx| {
-                            s.save_attachment_storage(
-                                StoragePatch {
-                                    subfolder: Some(value),
-                                    ..Default::default()
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                    _ => cx.notify(),
-                }),
-            );
-            let name_pattern_sub = cx.subscribe(
-                &name_pattern_input,
-                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
-                    TextInputEvent::Submit(text) => {
-                        let value = text.clone();
-                        this.state.update(cx, |s, cx| {
-                            s.save_attachment_storage(
-                                StoragePatch {
-                                    file_pattern: Some(value),
-                                    ..Default::default()
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                    _ => cx.notify(),
-                }),
-            );
-            let agent_folder_sub = cx.subscribe(
-                &agent_folder_input,
-                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
-                    TextInputEvent::Submit(text) => {
-                        let value = text.clone();
-                        this.state.update(cx, |s, cx| {
-                            s.save_attachment_storage(
-                                StoragePatch {
-                                    agent_folder: Some(value),
-                                    ..Default::default()
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                    _ => cx.notify(),
-                }),
-            );
-            (folder_pattern_input, name_pattern_input, agent_folder_input, folder_pattern_sub, name_pattern_sub, agent_folder_sub)
-        };
-
         let state_obs = cx.observe(&state, |this, state, cx| hot_call(|| {
             // Handle update notification button actions even while Settings is hidden.
             let pending_update = if state.read(cx).pending_update_action.is_some() {
@@ -1516,6 +1430,8 @@ impl SettingsView {
         let read_aloud = crate::read_aloud_section::ReadAloudUi::new(state.clone(), cx);
         #[cfg(not(target_arch = "wasm32"))]
         let fulltext_settings = crate::fulltext_section::FulltextSettings::new(state.clone(), cx);
+        #[cfg(not(target_arch = "wasm32"))]
+        let file_patterns = crate::file_patterns_section::FilePatterns::new(state.clone(), cx);
         let locate_view = cx.new(|cx| crate::locate_section::LocateSettingsView::new(state.clone(), cx));
         let item_menu_view =
             cx.new(|cx| crate::item_menu_section::ItemMenuSettingsView::new(state.clone(), cx));
@@ -1556,6 +1472,8 @@ impl SettingsView {
             #[cfg(not(target_arch = "wasm32"))]
             fulltext_settings,
             #[cfg(not(target_arch = "wasm32"))]
+            file_patterns,
+            #[cfg(not(target_arch = "wasm32"))]
             fulltext,
             #[cfg(not(target_arch = "wasm32"))]
             zotero_local,
@@ -1574,12 +1492,6 @@ impl SettingsView {
             webdav_user_input,
             webdav_password_input,
             _password_hint_subs: password_hint_subs,
-            #[cfg(not(target_arch = "wasm32"))]
-            folder_pattern_input,
-            #[cfg(not(target_arch = "wasm32"))]
-            name_pattern_input,
-            #[cfg(not(target_arch = "wasm32"))]
-            agent_folder_input,
             proxy_input,
             csl_list_scroll: ScrollHandle::new(),
             body_scroll: ScrollHandle::new(),
@@ -1615,12 +1527,6 @@ impl SettingsView {
                 csl_search_sub,
                 csl_install_sub,
                 shortcuts_filter_sub,
-                #[cfg(not(target_arch = "wasm32"))]
-                folder_pattern_sub,
-                #[cfg(not(target_arch = "wasm32"))]
-                name_pattern_sub,
-                #[cfg(not(target_arch = "wasm32"))]
-                agent_folder_sub,
             ],
         }
     }
@@ -2651,6 +2557,14 @@ impl SettingsView {
         .detach();
     }
 
+    /// Save the patterns for file names and subfolders that were typed but not saved yet.
+    pub fn flush_pending_edits(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.file_patterns.save_all(cx);
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
+    }
+
     /// Looks for an update shortly after start and then once a day while "Check automatically"
     /// (Settings > Updates) is on. The setting is read every time, so turning it off stops the checks.
     pub fn start_auto_update_checks(&mut self, cx: &mut Context<Self>) {
@@ -3025,6 +2939,9 @@ impl SettingsView {
             .disk_reads
             .get_or_insert_with(|| Rc::new(DiskReads::read(state)));
         let snap = SettingsSnapshot::from_state(state, Rc::clone(disk));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.file_patterns
+            .before_render(&snap.disk.attachment_storage, window, cx);
         if matches!(
             snap.settings_section,
             SectionId::Integrations | SectionId::Ai
