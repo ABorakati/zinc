@@ -45,7 +45,7 @@ In the desktop app these rows are grouped under **Settings > Sync > Zotero on th
 - **Write changes into Zotero** is the second, separate switch described above.
 - **Zotero library status** shows the state ("Zotero closed", "Zotero open", "Zotero not found", "Zotero unreadable"), when Zotero was last read, how many changes wait to be written and how many conflicts there are. **Sync now** reads Zotero at once and writes what is waiting.
 
-Zinc reads Zotero when it starts, about every 30 seconds, and shortly after Zotero's files change. It writes shortly after you make an edit (while writing is on and Zotero is closed) and again when Zotero closes. Changes made in both places are combined (see [Conflicts](#conflicts)). Conflicts are listed under the status row with a **Dismiss** button.
+Zinc reads Zotero when it starts, about every 30 seconds, and shortly after Zotero's files change. It writes shortly after you make an edit (while writing is on and Zotero is closed) and again when Zotero closes. It shows a message only when something goes wrong or after **Sync Now**. Changes made in both places are combined (see [Conflicts](#conflicts)). Conflicts are listed under the status row with a **Dismiss** button.
 
 ## zotero.org
 

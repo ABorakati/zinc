@@ -4341,7 +4341,6 @@ define_messages! {
     ToastChangeSyncSettingErr => { key: "state.toast.change_sync_setting_err", en: "Could not change the sync setting" },
     ToastZoteroLocalStopped => { key: "state.toast.zotero_local_stopped", en: "Syncing with Zotero stopped" },
     ToastZoteroLocalProblem => { key: "state.toast.zotero_local_problem", en: "Syncing with Zotero ran into a problem" },
-    ToastSyncedWithZotero => { key: "state.toast.synced_with_zotero", en: "Synced with Zotero" },
 
     // Batch 7c (dynamic): zn-ui-state formatted & plural toast notifications
     ToastNotFoundList => { key: "state.toast.not_found_list", en: "Not found: {items}", args: ["items"] },

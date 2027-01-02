@@ -4064,7 +4064,6 @@
     "state.toast.change_sync_setting_err": "无法更改同步设置",
     "state.toast.zotero_local_stopped": "与 Zotero 的同步已停止",
     "state.toast.zotero_local_problem": "与 Zotero 同步时遇到问题",
-    "state.toast.synced_with_zotero": "已与 Zotero 同步",
     "state.toast.not_found_list": "未找到：{items}",
     "state.toast.nothing_found_for": "未找到“{label}”的相关记录。",
     "state.toast.zotmoov_move_detail": "新文件将移动至 {dir} 并重命名",

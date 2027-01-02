@@ -1322,7 +1322,8 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings(cx: &mut
         assert_eq!(z.title("PAPER001").as_deref(), Some("Edited in Zinc"));
         assert!(state.read(cx).zotero_local_view().status.write_enabled);
 
-        // after changes: a later edit goes out by itself
+        // after changes: a later edit goes out by itself, and no message says so each time
+        state.update(cx, |app, _| app.toasts.clear());
         edit_title(&db, "PAPER001", "Edited again", Some("2030-01-01T00:00:00Z"));
         let last_status = std::cell::RefCell::new(String::new());
         wait_for_or_report(
@@ -1341,12 +1342,19 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings(cx: &mut
         // Zotero's own change arrives by itself as well and the lists reload
         let mut article = paper_data("Changed inside Zotero", None);
         article["dateModified"] = json!("2099-01-01T00:00:00Z");
+        let brought_in = state.read(cx).zotero_local_view().status.changes_brought_in;
         z.zotero_saves(vec![upsert(EntityType::Item, "PAPER001", article, None)]);
         wait_for("Zotero's change to arrive", || {
             poll(cx);
-            text(&db, "SELECT title FROM items WHERE key = 'PAPER001'").as_deref()
-                == Some("Changed inside Zotero")
+            let status = state.read(cx).zotero_local_view().status;
+            status.changes_brought_in > brought_in && !status.busy
         });
+        assert_eq!(
+            text(&db, "SELECT title FROM items WHERE key = 'PAPER001'").as_deref(),
+            Some("Changed inside Zotero")
+        );
+        let shown: Vec<_> = state.read(cx).toasts.iter().map(|t| t.title.to_string()).collect();
+        assert!(shown.is_empty(), "a sync in the background shows messages: {shown:?}");
 
         // the top bar's Sync now runs the same sync and reports when it is done
         state.update(cx, |app, cx| app.run_menu_action(MenuAction::SyncNow, cx));
@@ -1355,6 +1363,7 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings(cx: &mut
             let app = state.read(cx);
             !app.zotero_local_view().status.busy && matches!(app.sync_status, SyncState::Synced(_))
         });
+        assert_eq!(state.read(cx).toasts.len(), 1, "Sync now gets an answer");
 
         // turning it off stops the sync and is remembered
         state.update(cx, |app, cx| app.set_zotero_local_sync(false, cx));

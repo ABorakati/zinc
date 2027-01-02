@@ -4672,7 +4672,6 @@
     "state.toast.change_sync_setting_err": "تعذر تغيير إعداد المزامنة",
     "state.toast.zotero_local_stopped": "توقفت المزامنة مع Zotero",
     "state.toast.zotero_local_problem": "واجهت المزامنة مع Zotero مشكلة",
-    "state.toast.synced_with_zotero": "تمت المزامنة مع Zotero",
     "state.toast.not_found_list": "لم يُعثر على: {items}",
     "state.toast.nothing_found_for": "لم يُعثر على أي شيء لـ {label}.",
     "state.toast.zotmoov_move_detail": "تنتقل الملفات الجديدة إلى {dir} وتُعاد تسميتها",

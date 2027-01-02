@@ -4295,7 +4295,6 @@
     "state.toast.change_sync_setting_err": "Could not change the sync setting",
     "state.toast.zotero_local_stopped": "Syncing with Zotero stopped",
     "state.toast.zotero_local_problem": "Syncing with Zotero ran into a problem",
-    "state.toast.synced_with_zotero": "Synced with Zotero",
     "state.toast.not_found_list": "Not found: {items}",
     "state.toast.nothing_found_for": "Nothing was found for {label}.",
     "state.toast.zotmoov_move_detail": "New files move to {dir} and are renamed",

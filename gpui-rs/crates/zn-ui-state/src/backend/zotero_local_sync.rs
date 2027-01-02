@@ -1502,7 +1502,7 @@ impl AppState {
             _ => {}
         }
 
-        // The answer to "Sync now", or a background sync that brought in / wrote changes.
+        // The answer to "Sync now". In the background it syncs after every change, without a message.
         if self.zotero_local.awaiting_manual && !status.busy {
             self.zotero_local.awaiting_manual = false;
             if status.last_error.is_none() {
@@ -1528,38 +1528,6 @@ impl AppState {
                 };
                 self.toast(title, note, ToastKind::Success, cx);
             }
-        } else if (brought_in || wrote) && !status.busy && status.last_error.is_none() {
-            let mut parts = Vec::new();
-            if brought_in {
-                parts.push("brought in changes from Zotero".to_owned());
-            }
-            if wrote {
-                parts.push("wrote local changes to Zotero".to_owned());
-            }
-            if status.pending > 0 && status.state == ZoteroLocalState::Running && status.write_enabled
-            {
-                parts.push(format!(
-                    "{} waiting until Zotero closes",
-                    plural(status.pending, "change")
-                ));
-            }
-            let detail = if parts.is_empty() {
-                "Zotero library is up to date.".to_owned()
-            } else {
-                let joined = parts.join("; ");
-                let mut chars = joined.chars();
-                let sentence = chars
-                    .next()
-                    .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
-                    .unwrap_or_default();
-                format!("{sentence}.")
-            };
-            self.toast(
-                zn_i18n::t(zn_i18n::MsgId::ToastSyncedWithZotero).to_string(),
-                Some(detail),
-                ToastKind::Success,
-                cx,
-            );
         }
         cx.notify();
     }
