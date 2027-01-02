@@ -1301,7 +1301,7 @@ pub fn build_grounding_preamble(scope: PreambleScope<'_>, allows_proposals: bool
                     "You may add, edit, tag, organise and export. Zinc shows the user every change and asks them first. So when they ask for a change, call the tool at once: do not ask for permission in your answer as well. When a tool answers that the user has not answered yet, call {WAIT_TOOL} with the id it gave.\n"
                 ));
                 out.push_str(
-                    "Agent files (AGENTS.md, AGENTS-<name>.md) are yours: edit them with your own file-editing tool, not with a shell command.\n",
+                    "Agent files (AGENTS.md, AGENTS-<name>.md) are yours: edit them with your own file-editing tool, not with a shell command. Without such a tool, use manage_agent_file.\n",
                 );
             }
         }
@@ -6542,6 +6542,7 @@ mod tests {
             Ok(vec![
                 serde_json::json!({ "name": "add_items", "title": "Add papers", "inputSchema": {} }),
                 serde_json::json!({ "name": "create_agent_file", "inputSchema": {} }),
+                serde_json::json!({ "name": "manage_agent_file", "inputSchema": {} }),
                 serde_json::json!({ "name": "agent_file_changed", "inputSchema": {} }),
             ])
         }
@@ -6749,7 +6750,7 @@ mod tests {
             let broker: Arc<ChatBroker> = broker;
             broker.handle_mcp_jsonrpc(&active.token, &request, now_epoch_ms()).unwrap()
         };
-        for name in ["create_agent_file", "agent_file_changed"] {
+        for name in ["create_agent_file", "manage_agent_file", "agent_file_changed"] {
             let refused = call_agent_file_tool(open(&ctrl, LibraryAccess::ReadAll), name);
             assert!(refused.contains("read only"), "{refused}");
         }

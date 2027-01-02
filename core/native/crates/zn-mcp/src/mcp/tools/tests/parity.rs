@@ -39,6 +39,7 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "list_collections",
         "list_items",
         "list_libraries",
+        "manage_agent_file",
         "manage_collections",
         "manage_notes",
         "manage_tags",

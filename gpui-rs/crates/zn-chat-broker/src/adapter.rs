@@ -30,7 +30,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_base::util::format_iso_utc;
 use zn_db::db::annotations::{get_annotations, new_annotation_key, upsert_annotations_at};
 use zn_db::db::attachments::{
-    FILE_NAME_COLUMN, content_rank, is_agent_file, is_new_agent_file_in_group, main_file, row_file_name,
+    FILE_NAME_COLUMN, content_rank, is_agent_file, main_file, row_file_name,
     get_attachment_with_base, pick_primary, resolve_stored_path_with_base,
 };
 use zn_db::db::items::get_item_detail_with;
@@ -43,6 +43,7 @@ use zn_search::semantic::simd::{ChunkMeta, VectorArena, quantize_i8_256};
 use zn_search::semantic::store::fuse_rrf;
 use zn_search::semantic::{EMBED_DIM, LEXICAL_HASH_MODEL};
 
+use crate::library_tools::AgentFileQuestion;
 use crate::evidence::{EvidenceRef, annotation_page_number, split_fulltext_pages};
 use crate::host::{
     AnnotationProjection, AnnotationsProjection, AttachmentSummaryProjection, CommitOutcome,
@@ -621,9 +622,9 @@ impl HostReadPort for ZincHostAdapter {
         })
     }
 
-    fn is_new_agent_file_in_group(&self, place: String, file: String) -> Result<bool, HostError> {
+    fn agent_file_question(&self, tool: String, args: Value) -> Result<Option<AgentFileQuestion>, HostError> {
         exec_on(self.reader.as_ref(), move |db| {
-            is_new_agent_file_in_group(db, &place, &file).map_err(core_err_to_host)
+            crate::library_tools::agent_file_question(db, &tool, &args).map_err(core_err_to_host)
         })
     }
 

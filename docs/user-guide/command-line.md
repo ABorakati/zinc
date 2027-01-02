@@ -103,6 +103,7 @@ Proposals are kept for 30 minutes, so you can review the diffs first and apply o
 ```powershell
 zinc manage-notes --op create --parent-key ABCD1234 --markdown "## Summary`n- Key finding"
 zinc manage-collections --op update --key COLL0001 --name "Renamed"
+zinc manage-agent-file --op append --key ABCD1234 --text "The cooling question is open."
 zinc manage-tags --op list --query learn --limit 20
 zinc manage-tags --op rename --from ml --to "machine learning"
 ```

@@ -48,7 +48,7 @@ The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). I
 
 ### Tools
 
-Zinc ships **37 built-in MCP tools** covering library search and organisation, bulk adding, reference updates and preprint upgrades, notes/collections/tags management, bibliography export and import, a backup of the library, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
+Zinc ships **38 built-in MCP tools** covering library search and organisation, bulk adding, reference updates and preprint upgrades, notes/collections/tags management, bibliography export and import, a backup of the library, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
 
 Read-only (library):
 
@@ -88,6 +88,7 @@ Write (library):
 | `add_items` | Add up to 100 papers in one call from `identifiers` (DOI, ISBN, PMID, PMCID, arXiv ID, or `http(s)` paper URL) and/or manual `items` objects (`itemType` and `title` required). Lookups run in parallel without blocking other saves (PubMed and arXiv are batched; local and private addresses are refused; `ZN_OFFLINE=1` makes no requests). Zinc fetches pages itself without your browser session, so pages behind a login return only public metadata; a page listing several papers returns `choose` (up to 50 titles and addresses) without saving anything. Duplicates are skipped (and added to `collectionKey` if given), and new items are saved in one transaction. Set `attachPdf` to try attaching a PDF (a failed download is noted on that entry, never failing the paper). Over HTTP, the open window shows new papers right away. |
 | `create_collection` | Create a collection, optionally under a parent |
 | `create_agent_file` | Create a file for [AI notes](#ai-notes) with a first text, in a collection or on a paper, and return its path. An existing file stays as it is |
+| `manage_agent_file` | Read or change a file with [AI notes](#ai-notes), for assistants that cannot reach your disk (`op`: `get`, `append`, `replace`, `update`). `replace` changes one passage; `update` replaces the whole text and needs the `expectedVersion` from `get`, so that it never overwrites a change it has not seen |
 | `agent_file_changed` | Read a file with AI notes again after a change, so that the search finds its new text |
 | `add_to_collection`, `remove_from_collection` | Change collection membership (items are never deleted by this) |
 | `add_tags`, `remove_tags` | Add or remove tags on an item |
@@ -148,7 +149,7 @@ An assistant can keep what it learned in a file, so that you do not have to expl
 - **Where:** the file lies directly in a collection, or on a paper. It is a normal attachment: you can open, rename, sync and delete it like any other. When you use **Copy Files to Folder…** or **Move Files to Folder…** on a paper, Zinc asks whether to include these files. They keep their name and go into a folder of their own for each paper, such as `AGENTS Smith 2020 Quiet rooms`. You can change its name with **Subfolder for AI notes** in **Settings > Files and folders**. After a move they are linked files: they stay on this computer, and the AI Chat asks you before it changes them. **Convert Linked Files to Stored Files** takes them back into Zinc.
 - **Name:** `AGENTS.md`, or `AGENTS-<name>.md` for further files. Zinc shows the title **AI notes**, or for example **AI notes: methods** for `AGENTS-methods.md`; you can change it, and you can ask the assistant for another one.
 - **In Zinc:** the item pane shows those of a paper in a section of their own, **AI notes**. To see them among the other attachments, turn off **Settings > AI > Show AI notes in their own section**. Those of a collection are in the list of its papers.
-- **How it works:** the assistant gives Zinc the first text, and Zinc creates the file with it. Later, the assistant edits the file directly with its own tools, which are made for this, so it needs access to your disk. Then it tells Zinc, and the search finds the new text.
+- **How it works:** the assistant gives Zinc the first text, and Zinc creates the file with it. Later, an assistant with access to your disk edits the file directly with its own tools. Others, and your own scripts, change it with the tool `manage_agent_file`. The search finds the new text in both cases.
 - **Later conversations:** the assistant sees the files of a collection in `list_collections`, and those of a paper in `get_item`.
 
 In your own library, [AI Chat](ai-chat.md) lets the assistant create and change these files without a question. In a group library, everyone in the group gets the file, so AI Chat asks you each time: once for a new file, and once for each change.

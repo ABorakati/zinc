@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::attachments::{agent_file_name, is_new_agent_file_in_group};
+use zn_db::files::storage::assert_files_writable;
 
 use crate::error::BrokerError;
 use crate::host::HostError;
@@ -449,8 +450,8 @@ pub(crate) fn needs_approval(def: &Value, args: &Value) -> bool {
         "manage_collections" => !preview,
         // They can save a citation style, which is not part of the library.
         "format_bibliography" | "format_document" => false,
-        // The user's own AI notes need no question. The broker asks about a new file in a group.
-        "create_agent_file" | "agent_file_changed" => false,
+        // The user's own AI notes need no question. For the others, see `agent_file_question`.
+        "create_agent_file" | "manage_agent_file" | "agent_file_changed" => false,
         _ => true,
     }
 }
@@ -463,30 +464,76 @@ pub fn change_to_allow(
     def: &Value,
     args: &Value,
 ) -> Option<(Phrase, Vec<(Phrase, Phrase)>)> {
-    let shared = agent_file_to_create(def_name(def).unwrap_or_default(), args)
-        .is_some_and(|(place, file)| is_new_agent_file_in_group(db, &place, &file).unwrap_or(true));
-    if !shared && !needs_approval(def, args) {
+    let tool = def_name(def).unwrap_or_default();
+    let question = agent_file_question(db, tool, args).unwrap_or(Some(AgentFileQuestion::Group));
+    if question.is_none() && !needs_approval(def, args) {
         return None;
     }
     // Without the names, the lines show the keys.
     let names = names_of(db, &keys_in(args)).unwrap_or_default();
     let mut details = details(def, args, &names);
-    if shared {
-        describe_shared_file(&mut details);
+    if question == Some(AgentFileQuestion::Group) {
+        describe_shared_file(tool, &mut details);
     }
     Some((title(def, args), details))
 }
 
-/// The collection or paper, and the file name, that a call of `create_agent_file` names.
-pub(crate) fn agent_file_to_create(tool: &str, args: &Value) -> Option<(String, String)> {
-    let text = |key: &str| args.get(key).and_then(Value::as_str).filter(|v| !v.is_empty());
-    let place = text("collectionKey").or(text("itemKey")).filter(|_| tool == "create_agent_file")?;
-    Some((place.to_owned(), agent_file_name(text("name"))))
+/// Why the user decides about a change to AI notes, although it is their assistant's own file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentFileQuestion {
+    /// Everyone in the group gets it.
+    Group,
+    /// The user moved it out of Zinc, into a folder that others may use too.
+    Outside,
 }
 
-/// Says who gets the file, and leaves out its text, which can be several pages long.
-pub(crate) fn describe_shared_file(details: &mut Vec<(Phrase, Phrase)>) {
-    details.retain(|(label, _)| !matches!(label, Phrase::Argument { name, .. } if name == "text"));
+/// Whether the tool makes or changes AI notes.
+pub(crate) fn changes_agent_file(tool: &str, args: &Value) -> bool {
+    match tool {
+        "create_agent_file" | "agent_file_changed" => true,
+        "manage_agent_file" => args.get("op").and_then(Value::as_str) != Some("get"),
+        _ => false,
+    }
+}
+
+/// Why this call needs the user's answer, if it is one that makes or changes AI notes.
+pub(crate) fn agent_file_question(
+    db: &dyn SqlBackend,
+    tool: &str,
+    args: &Value,
+) -> CoreResult<Option<AgentFileQuestion>> {
+    let text = |key: &str| args.get(key).and_then(Value::as_str).filter(|v| !v.is_empty());
+    match tool {
+        "create_agent_file" => {
+            let Some(place) = text("collectionKey").or(text("itemKey")) else { return Ok(None) };
+            let asks = is_new_agent_file_in_group(db, place, &agent_file_name(text("name")))?;
+            Ok(asks.then_some(AgentFileQuestion::Group))
+        }
+        "manage_agent_file" if changes_agent_file(tool, args) => {
+            let rows = db.query_rows(
+                "SELECT i.library_id, l.type, a.link_mode FROM items i JOIN attachments a ON a.item_key = i.key
+                 JOIN libraries l ON l.id = i.library_id WHERE i.key = ?",
+                &[SqlValue::Text(text("key").unwrap_or_default().to_owned())],
+            )?;
+            // The tool itself refuses a file that is not there or that the user may only read.
+            let file = rows.first().filter(|row| {
+                row.get_i64("library_id").is_some_and(|library| assert_files_writable(db, library).is_ok())
+            });
+            Ok(file.and_then(|row| match (row.get_str("type"), row.get_str("link_mode")) {
+                (Some("group"), _) => Some(AgentFileQuestion::Group),
+                (_, Some("linked_file")) => Some(AgentFileQuestion::Outside),
+                _ => None,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Says who gets the file, and leaves out the text of a new one, which can be several pages long.
+pub(crate) fn describe_shared_file(tool: &str, details: &mut Vec<(Phrase, Phrase)>) {
+    if tool == "create_agent_file" {
+        details.retain(|(label, _)| !matches!(label, Phrase::Argument { name, .. } if name == "text"));
+    }
     details.push((Phrase::Group, Phrase::EveryoneInGroup));
 }
 
@@ -522,6 +569,7 @@ pub(crate) fn can_read(def: &Value) -> bool {
                     | "import_items"
                     | "manage_notes"
                     | "manage_tags"
+                    | "manage_agent_file"
                     | "format_bibliography"
                     | "format_document"
             )
@@ -543,6 +591,8 @@ fn action_title(def: &Value, args: &Value) -> Option<&'static str> {
         ("manage_notes", "create") => "Create a note",
         ("manage_notes", "append") => "Add to a note",
         ("manage_notes", "update") => "Change a note",
+        ("manage_agent_file", "append") => "Add to AI notes",
+        ("manage_agent_file", "replace" | "update") => "Change AI notes",
         ("manage_collections", "update") => "Change a collection",
         ("manage_collections", "delete") => "Delete a collection",
         ("manage_tags", "rename") => "Rename a tag",
@@ -634,6 +684,7 @@ fn add_details(
                     "parentKey" => "Under".to_owned(),
                     "op" => "Action".to_owned(),
                     "markdown" | "html" => "Text".to_owned(),
+                    "find" => "Text to replace".to_owned(),
                     other => words(other.trim_end_matches("Key")),
                 };
                 let name = key.clone();
@@ -803,6 +854,32 @@ mod tests {
         let (_, details) = notes(json!({ "collectionKey": "GROUP001", "text": "Long." })).unwrap();
         let expected = [("Collection", "Shared papers"), ("Group", "EveryoneInGroup")];
         assert_eq!(in_english(&details), expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+
+        db.execute_batch(
+            "INSERT INTO libraries(id, type, group_id, name, editable, files_editable) VALUES(3, 'group', 8, 'Theirs', 1, 0);
+             INSERT INTO items(key, item_type, title, data, date_added, date_modified, library_id)
+             VALUES('AGNTMINE', 'attachment', 'Mine', '{}', '', '', 1), ('AGNTOUTS', 'attachment', 'Moved', '{}', '', '', 1),
+                   ('AGNTOURS', 'attachment', 'Ours', '{}', '', '', 2), ('AGNTREAD', 'attachment', 'Theirs', '{}', '', '', 3);
+             INSERT INTO attachments(item_key, link_mode, path)
+             VALUES('AGNTMINE', 'imported_file', 'AGENTS.md'), ('AGNTOUTS', 'linked_file', '/papers/AGENTS.md'),
+                   ('AGNTOURS', 'imported_file', 'AGENTS.md'), ('AGNTREAD', 'imported_file', 'AGENTS.md');",
+        )
+        .unwrap();
+        let manage = |op: &str, key: &str| {
+            let args = json!({ "op": op, "key": key, "text": "New." });
+            change_to_allow(&db, &def("manage_agent_file", false, true), &args).map(|(title, d)| (english(&title), in_english(&d)))
+        };
+        for key in ["AGNTMINE", "AGNTREAD", "MISSING1"] {
+            assert_eq!(manage("append", key), None, "{key}");
+        }
+        for key in ["AGNTOUTS", "AGNTOURS"] {
+            assert_eq!(manage("get", key), None, "{key}");
+        }
+        let lines = |lines: &[(&str, &str)]| lines.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect::<Vec<_>>();
+        assert_eq!(manage("replace", "AGNTOUTS").unwrap(), ("Change AI notes".to_owned(), lines(&[("For", "Moved"), ("Text", "New.")])));
+        let (title, details) = manage("append", "AGNTOURS").unwrap();
+        assert_eq!(title, "Add to AI notes");
+        assert_eq!(details, lines(&[("For", "Ours"), ("Text", "New."), ("Group", "EveryoneInGroup")]));
         // What a plugin says about its tool does not come from here: no hints, so it asks.
         assert!(change_to_allow(&db, &json!({ "name": "some_plugin__read" }), &json!({})).is_some());
     }

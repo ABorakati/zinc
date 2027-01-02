@@ -18,6 +18,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Find an author by last name and initial (#159, @alberti42):** `Smith, J` finds the papers of J. Smith, J. K. Smith and John Smith. Use it in **Advanced Search** with **Creator** **begins with**, or as `by:"Smith, J"` in the search box. Both parts belong to the same author, so a paper by Jane Miller and Peter Smith is not found.
 - **A column with a check box for a status tag (#163, @alberti42):** choose a tag and a title, for example "To be read", and the list shows a check mark for each paper that has the tag. A click on the check box adds or removes the tag, also for several selected papers. The list can be sorted by it, and the List view can show the same check boxes on its cards. Add one with **Add a Column for a Status Tag…** in **Customise Classic View**.
 
+### Changed
+
+- **AI notes for every assistant:** an assistant that cannot reach your disk can now change its [AI notes](https://aborakati.github.io/zinc/user-guide/mcp/#ai-notes) too, not only create and read them. The new tool `manage_agent_file` is there for AI Chat, for assistants connected through MCP and as the command `zinc manage-agent-file`. AI Chat still asks you before a change in a group library, and for notes that you moved out of Zinc.
+
 ### Fixed
 
 - **Plugins copy text correctly (#149, @alberti42):** letters such as "ü" came out wrong when a plugin copied text, on a Mac with Zinc started from the Finder or the Dock, and on Windows. Plugins now also use the citation style you chose for copying instead of always APA, and can copy the same text as **Copy Reference**.

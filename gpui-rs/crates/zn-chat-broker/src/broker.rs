@@ -24,6 +24,7 @@ use crate::host::{
     ResourceLookup, ScopedReadRequest,
 };
 use crate::library_tools::{
+    AgentFileQuestion,
     self, ChangeQueue, DEFAULT_APPROVAL_WAIT, LibraryTools, WAIT_TOOL, text_result,
 };
 use crate::paper_tools::{self, Looking, PAGES_PER_CALL, PaperSessions, Pictures};
@@ -1266,11 +1267,13 @@ impl ChatBroker {
         };
         let read_only = scope.library_access != LibraryAccess::AskBeforeChanges;
         // Everyone in a group gets the file, so the user decides. Also when Zinc cannot find out.
-        let shared = library_tools::agent_file_to_create(name, args)
-            .is_some_and(|(place, file)| self.read_port.is_new_agent_file_in_group(place, file).unwrap_or(true));
-        if !library_tools::needs_approval(&def, args)
-            && !shared
-            && !(read_only && matches!(name, "create_agent_file" | "agent_file_changed"))
+        let of_agent_file = library_tools::changes_agent_file(name, args);
+        let question = if of_agent_file {
+            self.read_port.agent_file_question(name.to_owned(), args.clone()).unwrap_or(Some(AgentFileQuestion::Group))
+        } else {
+            None
+        };
+        if !library_tools::needs_approval(&def, args) && question.is_none() && !(read_only && of_agent_file)
         {
             let mut result = tools
                 .call(name, args)
@@ -1292,8 +1295,8 @@ impl ChatBroker {
             .names(library_tools::keys_in(args))
             .unwrap_or_default();
         let mut details = library_tools::details(&def, args, &names);
-        if shared {
-            library_tools::describe_shared_file(&mut details);
+        if question == Some(AgentFileQuestion::Group) {
+            library_tools::describe_shared_file(name, &mut details);
         }
         let id = self.changes.add(
             session_id,

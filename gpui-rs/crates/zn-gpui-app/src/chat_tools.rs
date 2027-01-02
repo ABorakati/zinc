@@ -218,7 +218,7 @@ pub(crate) struct KnownTools {
 fn agent_file_line(name: &str, answer: &Value) -> Option<String> {
     let (flag, line) = match name {
         "create_agent_file" => ("created", MsgId::ChatAgentFileCreated),
-        "agent_file_changed" => ("updated", MsgId::ChatAgentFileUpdated),
+        "manage_agent_file" | "agent_file_changed" => ("updated", MsgId::ChatAgentFileUpdated),
         _ => return None,
     };
     let text = answer.pointer("/content/0/text")?.as_str()?;
@@ -327,6 +327,8 @@ mod tests {
             line("agent_file_changed", changed).unwrap(),
             "The assistant updated “Methods”."
         );
+        assert!(line("manage_agent_file", json!({ "title": "Methods", "updated": true })).is_some());
+        assert_eq!(line("manage_agent_file", json!({ "title": "Methods", "text": "Read." })), None);
         assert_eq!(line("add_items", new(true)), None);
     }
 

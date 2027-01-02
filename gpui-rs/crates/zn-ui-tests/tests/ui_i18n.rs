@@ -3475,11 +3475,18 @@ fn capture_first_start_and_notice_shots() {
 /// translation fails here.
 #[test]
 fn the_questions_of_ai_chat_are_translated() {
+    use zn_base::traits::SqlBackend as _;
     use zn_chat_broker::{Phrase, SpeechFrom, change_to_allow};
     use zn_gpui_app::question_words::say;
 
     let _reset = LocaleResetGuard::enter();
     let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:").expect("db");
+    // AI notes need a question only outside of Zinc or in a group.
+    db.execute_batch(
+        "INSERT INTO items(key, item_type, data, date_added, date_modified) VALUES('kept', 'attachment', '{}', '', '');
+         INSERT INTO attachments(item_key, link_mode, path) VALUES('kept', 'linked_file', '/AGENTS.md');",
+    )
+    .expect("AI notes");
     let mut phrases = Vec::new();
     for def in zn_mcp::mcp::tools::builtin_tool_defs() {
         let def = serde_json::to_value(def).expect("a tool");

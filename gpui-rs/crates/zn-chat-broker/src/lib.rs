@@ -62,7 +62,7 @@ pub use host::{
     SearchHitProjection, SearchProjection,
 };
 pub use host::{PlaceRequest, SpeechFrom, SpeechPlace};
-pub use library_tools::{ChangeQueue, LibraryTools, WAIT_TOOL, WaitingChange, change_to_allow};
+pub use library_tools::{AgentFileQuestion, ChangeQueue, LibraryTools, WAIT_TOOL, WaitingChange, change_to_allow};
 pub use paper_tools::{Describer, Looked, PaperReading, PaperSessions, ReadingVoice};
 pub use phrase::Phrase;
 pub use plugin_tools::{PluginCall, PluginTool, PluginTools};

@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use serde_json::Value;
+
+use crate::library_tools::AgentFileQuestion;
 use crate::error::BrokerError;
 use crate::proposal::{ProposalAction, ProposalDigest, ProposalId};
 use crate::scope::{AttachmentKey, ItemKey, LibraryId, ResourceTarget, ResourceVersion};
@@ -676,9 +679,9 @@ pub trait HostReadPort: Send + Sync {
         Err(HostError::Unavailable("Zinc cannot read aloud here.".to_owned()))
     }
 
-    /// Whether the agent file `_file` would be new in this collection or on this paper, and in a group library.
-    fn is_new_agent_file_in_group(&self, _place: String, _file: String) -> Result<bool, HostError> {
-        Ok(false)
+    /// Why a call of `_tool`, which makes or changes AI notes, needs the user's answer.
+    fn agent_file_question(&self, _tool: String, _args: Value) -> Result<Option<AgentFileQuestion>, HostError> {
+        Ok(None)
     }
 
     /// Execute a validated scoped read request and return a positive typed projection.

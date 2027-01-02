@@ -68,7 +68,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: concat!(
                 "Create a Markdown file in a collection or on a paper, where you can keep what you learned for later conversations. ",
                 "Pass its first text. If the file is already there, Zinc does not overwrite it. ",
-                "To change a file, edit it at its path with your own file tools, then call agent_file_changed. ",
+                "To change a file, use manage_agent_file, or edit it at its path with your own file tools and then call agent_file_changed. ",
                 "Do not change a file with \"readOnly\": true."
             )
             .into(),
@@ -84,6 +84,29 @@ pub fn tool_defs() -> Vec<ToolDef> {
             }),
             output_schema: None,
             annotations: write_hints(false, true),
+        },
+        ToolDef {
+            name: "manage_agent_file".into(),
+            title: Some("Manage AI notes".into()),
+            description: concat!(
+                "Read or change an agent file when you cannot reach the user's disk: get (the whole text and its version), ",
+                "append (adds to the end), replace (one passage: find must occur exactly once), or update (the whole text). ",
+                "Zinc's search finds the new text at once. To delete a file, use trash_item."
+            )
+            .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["get", "append", "replace", "update"], "description": "What to do" },
+                    "key": { "type": "string", "minLength": 1, "description": "Key of the agent file, from list_collections or get_item" },
+                    "text": { "type": "string", "maxLength": MAX_TEXT_CHARS, "description": "New text, as Markdown. With op=replace, an empty text removes the passage" },
+                    "find": { "type": "string", "minLength": 1, "description": "Passage to replace, exactly as in the file" },
+                    "expectedVersion": { "type": "string", "description": "Version from op=get. Nothing is written if the file changed since. Required for op=update" }
+                },
+                "required": ["op", "key"]
+            }),
+            output_schema: None,
+            annotations: write_hints(true, false),
         },
         ToolDef {
             name: "agent_file_changed".into(),
@@ -109,7 +132,7 @@ pub fn call(
     opts: &McpOptions<'_>,
 ) -> Option<CoreResult<ToolResult>> {
     match name {
-        "create_agent_file" | "agent_file_changed" => Some(run(db, name, args, opts)),
+        "create_agent_file" | "manage_agent_file" | "agent_file_changed" => Some(run(db, name, args, opts)),
         _ => None,
     }
 }
@@ -191,7 +214,11 @@ pub(crate) fn in_collections(
 
 fn run(db: &dyn SqlBackend, name: &str, args: &Map<String, Value>, opts: &McpOptions<'_>) -> CoreResult<ToolResult> {
     #[cfg(not(target_arch = "wasm32"))]
-    return if name == "create_agent_file" { native::create(db, args, opts) } else { native::changed(db, args) };
+    return match name {
+        "create_agent_file" => native::create(db, args, opts),
+        "manage_agent_file" => native::manage(db, args, opts),
+        _ => native::changed(db, args),
+    };
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (db, name, args, opts);
@@ -203,13 +230,13 @@ fn run(db: &dyn SqlBackend, name: &str, args: &Map<String, Value>, opts: &McpOpt
 mod native {
     use zn_connector::additems::api::{AddFileEnv, AddFileRequest, add_file_with};
     use zn_db::db::items::patch_item;
-    use zn_db::files::storage::NativeFs;
+    use zn_db::files::storage::{NativeFs, sha256_bytes};
     use zn_ops::import::main_db_file;
     use zn_search::extract::service::{ExtractOptions, ExtractSkip, extract_fulltext};
     use zn_search::search::fts::index_item;
 
     use super::*;
-    use crate::mcp::tools::{opt_nonempty_str, req_nonempty_str};
+    use crate::mcp::tools::{opt_enum, opt_nonempty_str, opt_str, req_nonempty_str};
 
     fn file_name(name: Option<&str>) -> CoreResult<String> {
         let Some(name) = name else {
@@ -307,22 +334,128 @@ mod native {
 
     pub(super) fn changed(db: &dyn SqlBackend, args: &Map<String, Value>) -> CoreResult<ToolResult> {
         let key = req_nonempty_str(args, "key")?;
-        let Some(row) = agent_file(db, key)? else {
-            return Err(CoreError::InvalidInput(format!("{key} is not an agent file")));
-        };
+        let row = existing(db, key)?;
         check_writable(db, &row)?;
+        Ok(ToolResult::json_value(&read_again(db, key, &row)?))
+    }
+
+    fn existing(db: &dyn SqlBackend, key: &str) -> CoreResult<SqlRow> {
+        agent_file(db, key)?.ok_or_else(|| CoreError::InvalidInput(format!("{key} is not an agent file")))
+    }
+
+    fn no_file(key: &str) -> CoreError {
+        CoreError::http(404, format!("the file of {key} is not on this computer"))
+    }
+
+    /// Reads a changed file for the search, and describes it.
+    fn read_again(db: &dyn SqlBackend, key: &str, row: &SqlRow) -> CoreResult<Value> {
         let read = extract_fulltext(db, main_db_file(db).as_deref(), key, ExtractOptions { force: true })?;
         if read.skipped == Some(ExtractSkip::NoFile) {
-            return Err(CoreError::http(404, format!("the file of {key} is not on this computer")));
+            return Err(no_file(key));
         }
-        Ok(ToolResult::json_value(&json!({
+        Ok(json!({
             "key": key,
-            "file": row_file_name(&row),
+            "file": row_file_name(row),
             "title": row.get_str("title"),
             "updated": true,
             // False when the user turned the indexing off, or the file does not have the type of a text.
             "searchable": read.skipped.is_none(),
-        })))
+        }))
+    }
+
+    /// Changes whenever the file does, whoever changes it.
+    fn version(bytes: &[u8]) -> String {
+        sha256_bytes(bytes)[..16].to_owned()
+    }
+
+    pub(super) fn manage(
+        db: &dyn SqlBackend,
+        args: &Map<String, Value>,
+        opts: &McpOptions<'_>,
+    ) -> CoreResult<ToolResult> {
+        let op = opt_enum(args, "op", &["get", "append", "replace", "update"])?
+            .ok_or_else(|| CoreError::InvalidInput("op is required".to_owned()))?;
+        let key = req_nonempty_str(args, "key")?;
+        let row = existing(db, key)?;
+        let path = resolve_stored_path_with_base(row.get_str("path"), effective_base_dir(opts).as_deref());
+        // A link stays one: its target changes.
+        let path = path.and_then(|path| Path::new(&path).canonicalize().ok()).ok_or_else(|| no_file(key))?;
+        // The library can give any file this name, so the one on the disk counts.
+        if !path.file_name().and_then(|name| name.to_str()).is_some_and(is_agent_file) {
+            return Err(CoreError::InvalidInput(format!("the file of {key} is not an agent file")));
+        }
+        let failed = |e: std::io::Error| CoreError::Io(format!("{}: {e}", path.display()));
+        let bytes = std::fs::read(&path).map_err(failed)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| CoreError::InvalidInput(format!("{} is not a UTF-8 text", row_file_name(&row))))?;
+        // Assistants write line ends as "\n". Those of the file stay as they are.
+        let windows = text.contains("\r\n");
+        let old = text.replace("\r\n", "\n");
+
+        if op == "get" {
+            // Part of it would be lost with the next op=update.
+            if old.chars().count() > MAX_TEXT_CHARS {
+                return Err(CoreError::InvalidInput(format!(
+                    "the file has more than {MAX_TEXT_CHARS} characters; read it in parts with get_fulltext"
+                )));
+            }
+            let mut file = json!({
+                "key": key,
+                "file": row_file_name(&row),
+                "title": row.get_str("title"),
+                "text": old,
+                "version": version(&bytes),
+            });
+            if check_writable(db, &row).is_err() {
+                file["readOnly"] = json!(true);
+            }
+            return Ok(ToolResult::json_value(&file));
+        }
+
+        check_writable(db, &row)?;
+        let expected = opt_nonempty_str(args, "expectedVersion")?;
+        let changed = || CoreError::http(409, "the file changed since it was read; call manage_agent_file with op=get again");
+        if expected.as_ref().is_some_and(|expected| *expected != version(&bytes)) {
+            return Err(changed());
+        }
+        let new = opt_str(args, "text")?
+            .ok_or_else(|| CoreError::InvalidInput("text is required".to_owned()))?
+            .replace("\r\n", "\n");
+        let next = match op {
+            "append" if old.is_empty() || old.ends_with('\n') => old.clone() + &new,
+            "append" => format!("{old}\n{new}"),
+            "replace" => {
+                let find = req_nonempty_str(args, "find")?.replace("\r\n", "\n");
+                match old.matches(&find).count() {
+                    1 => old.replacen(&find, &new, 1),
+                    0 => return Err(CoreError::InvalidInput("find is not in the file; read it again with op=get".to_owned())),
+                    n => return Err(CoreError::InvalidInput(format!("find occurs {n} times; pass a longer passage"))),
+                }
+            }
+            _ if expected.is_none() && !old.is_empty() => {
+                return Err(CoreError::InvalidInput("op=update needs expectedVersion from op=get".to_owned()));
+            }
+            _ => new,
+        };
+        if next.chars().count() > MAX_TEXT_CHARS {
+            return Err(CoreError::InvalidInput(format!("the file can have up to {MAX_TEXT_CHARS} characters")));
+        }
+        let next = if windows { next.replace('\n', "\r\n") } else { next };
+
+        // The user may have the file open in an editor. It is never half written.
+        let partial = path.with_file_name(format!(".{}.zinc-partial", row_file_name(&row)));
+        let written = std::fs::write(&partial, &next)
+            .and_then(|()| std::fs::set_permissions(&partial, std::fs::metadata(&path)?.permissions()))
+            .and_then(|()| std::fs::read(&path))
+            .map_err(failed)
+            .and_then(|now| if now == bytes { std::fs::rename(&partial, &path).map_err(failed) } else { Err(changed()) });
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+        let mut file = read_again(db, key, &row)?;
+        file["version"] = json!(version(next.as_bytes()));
+        Ok(ToolResult::json_value(&file))
     }
 }
 
@@ -467,6 +600,91 @@ mod tests {
         library.db.execute("UPDATE items SET library_id = 2", &[]).unwrap();
         let item = library.call("get_item", json!({ "key": "PAPERAA2" })).unwrap();
         assert_eq!(item["children"][0]["readOnly"], true);
+    }
+
+    #[test]
+    fn an_assistant_without_access_to_the_disk_can_read_and_change_the_file() {
+        let library = Library::new("manage");
+        let made = library.call("create_agent_file", json!({ "itemKey": "PAPERAA2", "text": "# Notes\nCooling is open." })).unwrap();
+        let (key, path) = (&made["key"], Path::new(made["path"].as_str().unwrap()));
+        let manage = |op: &str, more: Value| {
+            let mut args = json!({ "op": op, "key": key });
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            library.call("manage_agent_file", args)
+        };
+        let on_disk = || std::fs::read_to_string(path).unwrap();
+        let first = manage("get", json!({})).unwrap();
+        assert_eq!((&first["text"], &first["title"]), (&json!("# Notes\nCooling is open."), &json!("AI notes")));
+
+        assert_eq!(manage("append", json!({ "text": "The zymurgy works.\n" })).unwrap()["updated"], true);
+        assert_eq!((on_disk().as_str(), library.found("zymurgy")), ("# Notes\nCooling is open.\nThe zymurgy works.\n", json!(1)));
+        manage("replace", json!({ "find": "is open", "text": "needs a quokka" })).unwrap();
+        assert_eq!((on_disk().as_str(), library.found("quokka")), ("# Notes\nCooling needs a quokka.\nThe zymurgy works.\n", json!(1)));
+
+        // Nothing is written over a text that the assistant has not seen.
+        let before = on_disk();
+        for (op, args) in [
+            ("replace", json!({ "find": "is open", "text": "" })),
+            ("replace", json!({ "find": "o", "text": "" })),
+            ("replace", json!({ "text": "x" })),
+            ("append", json!({})),
+            ("append", json!({ "text": "x", "expectedVersion": first["version"] })),
+            ("append", json!({ "text": "a".repeat(MAX_TEXT_CHARS) })),
+            ("update", json!({ "text": "x" })),
+            ("update", json!({ "text": "x", "expectedVersion": first["version"] })),
+            ("delete", json!({})),
+        ] {
+            assert!(manage(op, args.clone()).is_err(), "{op} {args}");
+            assert_eq!(on_disk(), before, "{op} {args}");
+        }
+        let now = manage("get", json!({})).unwrap();
+        let updated = manage("update", json!({ "text": "All new.", "expectedVersion": now["version"] })).unwrap();
+        assert_eq!((on_disk().as_str(), &updated["version"]), ("All new.", &manage("get", json!({})).unwrap()["version"]));
+
+        // An editor on Windows wrote it.
+        std::fs::write(path, "one\r\ntwo\r\n").unwrap();
+        assert_eq!(manage("get", json!({})).unwrap()["text"], "one\ntwo\n");
+        manage("replace", json!({ "find": "one\ntwo", "text": "1\n2" })).unwrap();
+        assert_eq!(on_disk(), "1\r\n2\r\n");
+        std::fs::write(path, [0xff, 0xfe]).unwrap();
+        assert!(manage("append", json!({ "text": "x" })).unwrap_err().contains("UTF-8"));
+        assert_eq!(std::fs::read(path).unwrap(), [0xff, 0xfe]);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "nothing is left behind");
+    }
+
+    #[test]
+    fn only_agent_files_that_may_change_are_changed() {
+        let library = Library::new("manage-refused");
+        let made = library.call("create_agent_file", json!({ "itemKey": "PAPERAA2", "text": "Mine" })).unwrap();
+        let path = Path::new(made["path"].as_str().unwrap());
+        let append = |key: &str| library.call("manage_agent_file", json!({ "op": "append", "key": key, "text": "x" }));
+        let key = made["key"].as_str().unwrap();
+        // A paper that is moved out of Zinc takes them along as links.
+        let outside = library.dir.join("AGENTS.md");
+        std::fs::rename(path, &outside).unwrap();
+        assert!(append(key).unwrap_err().contains("not on this computer"));
+        library.db.execute(
+            "UPDATE attachments SET link_mode = 'linked_file', path = ? WHERE item_key = ?",
+            &[SqlValue::Text(outside.to_string_lossy().into_owned()), SqlValue::Text(key.to_owned())],
+        ).unwrap();
+        append(key).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "Mine\nx");
+
+        library.db.execute("UPDATE items SET library_id = 2 WHERE key = ?", &[SqlValue::Text(key.to_owned())]).unwrap();
+        assert!(append(key).unwrap_err().contains("read-only"));
+        assert_eq!(library.call("manage_agent_file", json!({ "op": "get", "key": key })).unwrap()["readOnly"], true);
+        assert!(append("PAPERAA2").unwrap_err().contains("not an agent file"));
+
+        library.db.execute("UPDATE items SET library_id = 1 WHERE key = ?", &[SqlValue::Text(key.to_owned())]).unwrap();
+        let secret = library.dir.join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        library.db.execute(
+            "UPDATE attachments SET path = ? WHERE item_key = ?",
+            &[SqlValue::Text(secret.to_string_lossy().into_owned()), SqlValue::Text(key.to_owned())],
+        ).unwrap();
+        assert!(library.call("manage_agent_file", json!({ "op": "get", "key": key })).unwrap_err().contains("not an agent file"));
+        assert!(append(key).unwrap_err().contains("not an agent file"));
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret");
     }
 
     #[test]
