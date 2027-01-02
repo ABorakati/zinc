@@ -507,7 +507,7 @@ fn a_date_that_the_fields_cannot_hold_stays_text(cx: &mut TestAppContext) {
     assert_eq!(r.date().as_deref(), Some("2026"));
 
     r.click("ip-date-date-switch");
-    r.keys("ctrl-a");
+    r.keys("secondary-a");
     r.cx.simulate_input("in press");
     r.keys("enter");
     assert_eq!(r.date().as_deref(), Some("in press"));
