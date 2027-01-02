@@ -270,6 +270,12 @@ fn the_dialog_changes_and_removes_a_column(cx: &mut TestAppContext) {
     assert!(r.bounds("table-tag-2-/later").is_some());
     let again = AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("open again");
     assert_eq!(again.tag_columns[0].tag, "/later", "saved at once");
+    for (undo, tag) in [(true, TAG), (false, "/later")] {
+        r.update(|st, cx| { if undo { st.undo(cx) } else { st.redo(cx) }; });
+        r.cx.run_until_parked();
+        assert_eq!(r.tagged(tag), "C");
+        assert_eq!(r.read(|st| st.tag_columns[0].tag.clone()), tag, "undo: {undo}");
+    }
 
     // Papers of another library still have the old name: the column stays with them.
     let db = r.fixture.open_db().unwrap();

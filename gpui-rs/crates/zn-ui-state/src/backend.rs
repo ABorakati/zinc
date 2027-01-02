@@ -5032,7 +5032,8 @@ impl AppState {
         self.undo_stack.push(label, action);
     }
 
-    /// What an undo or redo changes besides the lists: a renamed file, or the shown saved search that is gone now.
+    /// What an undo or redo changes besides the lists: a renamed file, the shown saved search that is gone now, or the
+    /// column of a renamed tag.
     fn refresh_after_undo(&mut self, action: &crate::undo::UndoAction) {
         match action {
             crate::undo::UndoAction::FileRename { .. } => self.attachment_files_revision += 1,
@@ -5040,6 +5041,13 @@ impl AppState {
                 if self.view == LibraryView::SavedSearch(key.clone()) && self.saved_search_value(key).is_none() =>
             {
                 self.view = LibraryView::MyLibrary;
+            }
+            crate::undo::UndoAction::Tags(change) => {
+                if let (Some(old), Some(new)) = (change.removed.first(), change.added.first()) {
+                    // Only the one that no paper has now gives its column away.
+                    self.column_follows_tag(&old.tag, &new.tag);
+                    self.column_follows_tag(&new.tag, &old.tag);
+                }
             }
             _ => {}
         }
