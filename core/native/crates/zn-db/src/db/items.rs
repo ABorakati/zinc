@@ -349,6 +349,16 @@ pub fn search_terms(q: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The name of the creator in the row `j` of a `json_each`.
+const SEARCHED_NAME: &str = "COALESCE(json_extract(j.value, '$.firstName'), '') || ' ' || COALESCE(json_extract(j.value, '$.lastName'), '') || ' ' || COALESCE(json_extract(j.value, '$.name'), '')";
+
+/// Whether the stored text of all creators can rule an item out before their names are read one by one. Characters other
+/// than letters can be written in several ways in JSON, and a part of these words is in the text of nearly every item.
+fn creators_text_helps(term: &str) -> bool {
+    term.bytes().all(|b| b.is_ascii_alphabetic())
+        && !["creatortype", "firstname", "lastname", "author"].iter().any(|word| word.contains(&term.to_ascii_lowercase()))
+}
+
 /// Whether `term` is in the name of any creator of `i`; `i.creators_summary` names only the first ones. With `quick_all`
 /// the names are read only for the items that contain the term somewhere.
 pub fn creator_name_match(term: &str, quick_all: bool, params: &mut Vec<SqlValue>) -> String {
@@ -356,6 +366,12 @@ pub fn creator_name_match(term: &str, quick_all: bool, params: &mut Vec<SqlValue
     if quick_all && term.chars().nth(2).is_some() {
         candidates = "i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ?) AND ";
         params.push(SqlValue::Text(format!("\"{}\"", term.replace('"', "\"\""))));
+    }
+    let mut text_match = "";
+    if creators_text_helps(term) {
+        // A letter can be written as an escape, too: such a text cannot tell.
+        text_match = r"(c.text LIKE ? OR instr(c.text, '\u') > 0) AND ";
+        params.push(SqlValue::Text(format!("%{term}%")));
     }
     // LIKE ignores the case of ASCII letters only: look for "jan özel" as "Jan Özel" and "JAN ÖZEL", too.
     let mut spellings = vec![term.to_owned()];
@@ -375,14 +391,15 @@ pub fn creator_name_match(term: &str, quick_all: bool, params: &mut Vec<SqlValue
             }
         }
     }
-    let likes = vec![format!("n.name LIKE ? {LIKE_ESCAPE}"); spellings.len()].join(" OR ");
+    let likes = vec![format!("{SEARCHED_NAME} LIKE ? {LIKE_ESCAPE}"); spellings.len()].join(" OR ");
     params.extend(spellings.iter().map(|s| SqlValue::Text(format!("%{}%", like_escape(s)))));
+    // The creators are cut out of the item first: reading a whole item, with its abstract, is what takes the time.
+    // Without the LIMIT, SQLite cuts them out again for every use of `c.text`.
     format!(
         "({candidates}EXISTS (SELECT 1 FROM
-             (SELECT COALESCE(json_extract(j.value, '$.firstName'), '') || ' ' || COALESCE(json_extract(j.value, '$.lastName'), '')
-                     || ' ' || COALESCE(json_extract(j.value, '$.name'), '') AS name
-              FROM json_each(CASE WHEN json_valid(i.data) THEN i.data ELSE '{{}}' END, '$.creators') j) n
-          WHERE {likes}))"
+             (SELECT json_extract(CASE WHEN json_valid(i.data) THEN i.data ELSE '{{}}' END, '$.creators') AS text LIMIT 1) c,
+             json_each(c.text) j
+          WHERE {text_match}({likes})))"
     )
 }
 
@@ -3001,6 +3018,64 @@ mod tests {
 
     fn open_mem() -> RusqliteBackend {
         RusqliteBackend::open_library(":memory:").unwrap()
+    }
+
+    /// [`creator_name_match`] in its plain form, which reads every name of every item.
+    fn plain_creator_name_match(term: &str, params: &mut Vec<SqlValue>) -> String {
+        let mut spellings = Vec::new();
+        creator_name_match(term, false, &mut spellings);
+        spellings.drain(..usize::from(creators_text_helps(term)));
+        let likes = vec![format!("{SEARCHED_NAME} LIKE ? {LIKE_ESCAPE}"); spellings.len()].join(" OR ");
+        params.extend(spellings);
+        format!("EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(i.data) THEN i.data ELSE '{{}}' END, '$.creators') j WHERE {likes})")
+    }
+
+    #[test]
+    fn the_short_way_to_a_creator_finds_what_reading_every_name_finds() {
+        let db = open_mem();
+        let creators = [
+            r#"[{"creatorType":"author","firstName":"Dorothea","lastName":"Lange"}]"#,
+            r#"[{"creatorType":"editor","firstName":"Jan","lastName":"Özel"},{"creatorType":"author","name":"The World Bank"}]"#,
+            // Written with escapes, as other programs do it: "José Theroux" and "Theo".
+            r#"[{"creatorType":"author","firstName":"Jos\u00e9","lastName":"Theroux"}]"#,
+            r#"[{"creatorType":"author","firstName":"\u0054heo","lastName":"O\"Neil\\Smith"}]"#,
+            r#"[{"creatorType":"author","firstName":null,"lastName":"Firstman 3rd"},{"name":42}]"#,
+            r#"[{"creatorType":"author","firstName":"Mary Ann","lastName":"100%_sure"}]"#,
+            "[]",
+            "null",
+        ];
+        for (at, creators) in creators.iter().enumerate() {
+            let data = format!(r#"{{"itemType":"book","title":"The author","abstractNote":"the lange neil","creators":{creators}}}"#);
+            insert_raw(&db, &format!("CREATOR{at}"), &data);
+        }
+        insert_raw(&db, "NOFIELD0", r#"{"itemType":"book","title":"the"}"#);
+        insert_raw(&db, "BROKEN00", "the {");
+
+        let terms = [
+            "the", "THE", "th", "t", "theo", "lange", "LANG", "ange", "jan", "özel", "jan özel", "world", "josé", "jos",
+            "neil", "o\"n", "l\\s", "author", "editor", "name", "first", "firstman", "creator", "null", "42", "3rd", "%", "_",
+            "100%", "mary ann", "u00e9", "zzz", "é",
+        ];
+        // The items with the term in a creator's name, and those without.
+        let found = |term: &str, plain: bool| {
+            let mut params = Vec::new();
+            let sql = if plain { plain_creator_name_match(term, &mut params) } else { creator_name_match(term, true, &mut params) };
+            ["", "NOT "].map(|not| {
+                let rows = db.query_rows(&format!("SELECT i.key AS key FROM items i WHERE {not}{sql} ORDER BY i.key"), &params);
+                rows.unwrap().iter().map(|row| row.get_str("key").unwrap().to_owned()).collect::<Vec<_>>()
+            })
+        };
+        for term in terms {
+            assert_eq!(found(term, false), found(term, true), "{term}");
+        }
+        assert_eq!(found("the", false)[0], ["CREATOR0", "CREATOR1", "CREATOR2", "CREATOR3"]);
+        assert_eq!(found("editor", false)[0], Vec::<String>::new());
+        assert_eq!(found("editor", false)[1].len(), creators.len() + 2);
+    }
+
+    fn insert_raw(db: &dyn SqlBackend, key: &str, data: &str) {
+        let sql = "INSERT INTO items(key, item_type, title, data, date_added, date_modified) VALUES(?, 'book', 'x', ?, '', '')";
+        db.execute(sql, &[SqlValue::Text(key.to_owned()), SqlValue::Text(data.to_owned())]).unwrap();
     }
 
     fn http_status<T>(res: CoreResult<T>) -> Option<u16> {
