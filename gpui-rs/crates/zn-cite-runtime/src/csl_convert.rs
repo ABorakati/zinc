@@ -971,7 +971,7 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
         ),
         ("number-of-pages", &["numPages", "number-of-pages"]),
         ("edition", &["edition"]),
-        ("version", &["versionNumber", "version"]),
+        ("version", &["versionNumber"]),
         ("section", &["section", "committee"]),
         (
             "publisher",

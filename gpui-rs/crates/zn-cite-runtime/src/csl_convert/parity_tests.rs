@@ -468,3 +468,12 @@ fn normalize_item_for_bbt_and_citation_preserve_range_circa_and_negative_years()
         json!({ "date-parts": [[2018, 5]], "circa": true })
     );
 }
+
+/// `version` in the data of an item counts its syncs. Only `versionNumber` is a version to cite.
+#[test]
+fn the_sync_version_of_an_item_is_not_cited() {
+    let book = json!({ "itemType": "book", "title": "T", "version": 7 });
+    assert!(zotero_item_to_csl_json(&book).get("version").is_none());
+    let program = json!({ "itemType": "computerProgram", "title": "T", "version": 7, "versionNumber": "2.1" });
+    assert_eq!(zotero_item_to_csl_json(&program)["version"], "2.1");
+}
