@@ -4,7 +4,7 @@ Open Settings with **Ctrl+,** or the **Settings...** entry in the Tools menu (th
 
 Most changes apply as soon as you make them; there is no Save button except where a row has its own (the citation key formula, the Unpaywall email). Defaults below are what a fresh install uses.
 
-One row exists but is marked as not available yet: **Update feeds automatically** (Files and folders).
+One row exists but is marked as not available yet: **Update feeds automatically** (Files & Storage).
 
 Where settings are stored:
 
@@ -183,7 +183,7 @@ How to use these is explained in [Sync](sync.md). Rows for the local Zotero sour
 | --- | --- | --- |
 | Zotero library | State of the Zotero data folder this library is kept in step with: status, when it was last read, changes waiting to write, conflicts, and a **Sync now** button. | |
 | Write changes into Zotero | Off: Zotero's changes are still read in. On: edits made here are written to Zotero's database, only while Zotero is closed. Turning it on asks you to confirm you have a backup; a backup of `zotero.sqlite` is made before each write session. | Off |
-| Zotero data folder | Shows the folder in use. Change it under Files and folders. | |
+| Zotero data folder | Shows the folder in use. Change it under Files & Storage. | |
 | zotero.org account | Paste a zotero.org API key and click **Connect** (or **Replace key**); **Remove key** forgets it. The key is kept in the system's secret store, never in the library. | No key |
 | Send changes to zotero.org | Off: zotero.org's changes are read in, nothing is sent. On: edits made here are uploaded. | On |
 | Attachment files | Whether the files of attachments follow along. Attachment metadata always syncs. | Off, **Download only**, Download and upload |
@@ -266,7 +266,7 @@ Commands of plugins are listed under **Plugins**. If a plugin asks for keys that
 
 Under **Fixed keys** the page also lists the keys of the item list and the sidebar (arrows, Delete, 1–9, F2 ...), which cannot be changed. The defaults follow Zotero; see [Keyboard shortcuts](library.md#keyboard-shortcuts) for the full list. Your choices are stored in `ui-state.json` with the other window preferences.
 
-## Files and folders
+## Files & Storage
 
 Where the library, Zotero's data and the attachments live. The storage rows are explained in [Attachment storage](zotmoov-storage.md).
 

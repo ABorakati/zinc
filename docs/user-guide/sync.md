@@ -32,7 +32,7 @@ With this sync on, Zinc reads your Zotero library from its data folder. There is
 - **Backups.** Before every write session Zinc makes a backup of `zotero.sqlite` in its own backup folder inside the Zotero data folder, and keeps the last two, plus the first of each of the last five days of writing (each one is as big as your Zotero library). When you turn writing on you are asked to confirm that you have a backup ("I have a backup, turn on"); a backup of the whole Zotero data folder of your own is still sensible.
 - **Checks.** After a write session the database is checked for integrity, and on any error the changes are rolled back and sync pauses with a visible error.
 
-The **Zotero library** row in Settings shows the state of the data folder, when it was last read, how many changes are waiting and how many conflicts there are, and has a **Sync now** button. The **Zotero data folder** row shows which folder is in use; change it under [Files and folders](settings.md#files-and-folders) (**Find Zotero**, **Browse...**, **Validate**).
+The **Zotero library** row in Settings shows the state of the data folder, when it was last read, how many changes are waiting and how many conflicts there are, and has a **Sync now** button. The **Zotero data folder** row shows which folder is in use; change it under [Files and folders](settings.md#files--storage) (**Find Zotero**, **Browse...**, **Validate**).
 
 The same status and a **Sync now** button are in the sync indicator in the top bar, which also lists conflicts.
 

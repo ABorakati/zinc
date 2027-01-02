@@ -32,7 +32,7 @@ On every start the app picks its library in this order:
 4. The default library file (see [Folders](#folders)), if it exists.
 5. None of these: the first-run screen.
 
-To use another library later, go to **Settings > Files and folders > Library location > Change...**. The new library is used the next time the app starts. See the [Settings reference](settings.md#files-and-folders).
+To use another library later, go to **Settings > Files & Storage > Library location > Change...**. The new library is used the next time the app starts. See the [Settings reference](settings.md#files--storage).
 
 ## Folders
 
@@ -45,7 +45,7 @@ Zinc keeps its files in these places. On Linux, `$XDG_CONFIG_HOME` and `$XDG_DAT
 | Zotero's profile (where Zinc finds Zotero's data folder) | `%APPDATA%\Zotero\Zotero\Profiles` | `~/Library/Application Support/Zotero/Profiles` | `~/.zotero/zotero` |
 | Mendeley Desktop data | `%LOCALAPPDATA%\Mendeley Ltd\Mendeley Desktop` | `~/Library/Application Support/Mendeley Desktop` | `~/.local/share/data/Mendeley Ltd./Mendeley Desktop` |
 
-To find the settings folder, choose **Settings > System > Diagnostics > Error log > Open logs folder** and go up one level. **Settings > Files and folders > Library location** shows the exact path to your library.
+To find the settings folder, choose **Settings > System > Diagnostics > Error log > Open logs folder** and go up one level. **Settings > Files & Storage > Library location** shows the exact path to your library.
 
 ## After importing
 

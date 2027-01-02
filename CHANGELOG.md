@@ -6,19 +6,27 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.10.4] - 2027-01-02
+
 ### Added
 
+- **A button for the Citation Manager:** it is now at the top of the Zinc window. The arrow beside it opens the Citation Manager with the papers you selected, or keeps it at the side of the screen. It is also in the **Tools** menu, as **Citation Manager…** instead of **Quick Cite Picker…**.
+
+  ![The Citation Manager with a menu for the format and one for the style](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.10.4-citation-manager.webp)
+
+- **Citation keys alone:** the Citation Manager has a new format, **Citation Key** (`Alt+7`), which gives `smith2023,patel2023` for your own `\cite` command. You can also make it the **Default output format** in **Settings > Cite**.
+- **See what your files will be called (#145, @alberti42):** in **Settings > Files & Storage**, the settings for file names and subfolders now show the name that they give to a paper of your library. **Change…** lets you take another paper. To change a name, choose another one from a list, or put its parts together yourself with **Own format…**: drag them, add and remove them, and choose which authors are named, how long a title may be and what stands between the parts. The file name can also be the citation key. **Subfolder** is now called **Subfolder for papers**.
+
+  ![The list of file names in Settings, each shown for a paper of the library](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.10.4-file-names.webp)
+
+- **Templates from Zotero for file names and folders (#161, @alberti42):** Zinc now saves these names in the syntax of Zotero's file name templates. With **Edit as text** you can paste yours from Zotero or write one, for example with a part only for papers with more than two authors. A template that is too special for the row of parts stays as it is, and so do patterns such as `{%a}`. Renaming a file now also follows **Strip diacritics from names and folders** when you did not change the file name.
 - **Turn off the daily backup (#141, @alberti42):** if you back up your library with a third-party backup solution, switch off **Make a daily backup before syncing** in **Settings > Files & Storage > Library backups**. Each daily backup is as large as your library. Zinc asks you to confirm that you have such a backup, and can delete the daily backups that are there. The list now says which backups are daily ones. Zinc still makes a backup before an update.
 - **Smaller backups, and a command for third-party backups (#142, @alberti42):** `zinc backup-library <file>` writes the library into one file, also while Zinc is open, so a third-party backup can store it. With `--exclude-cache-data` it leaves out the search index and the text extracted from PDFs, which Zinc rebuilds after a restore: 62 MB instead of 1.3 GB for a library with 10,000 PDFs. **Settings > Files & Storage > Library backups** shows this command, and has a switch that leaves the same data out of the daily backups.
 - **A backup as small text files (#158, @alberti42):** `zinc backup-library <folder> --as-text-files --exclude-cache-data` writes the library into many small files, and next time only those that changed. A backup program that stores only changes then has to store much less. `zinc join-backup-files` makes one library file from them, after comparing the checksum of every file.
-- **AI notes when you copy or move files to a folder (#144, @alberti42):** **Copy Files to Folder…** and **Move Files to Folder…** left out the AI notes of a paper without saying so. Now Zinc asks whether to include them. They go into a folder of their own for each paper, and you can change its name with **Folder for AI notes** in **Settings > Files and folders**.
-- **See what your files will be called (#145, @alberti42):** in **Settings > Files & Storage**, the settings for file names and subfolders now show the name that they give to a paper of your library. **Change…** lets you take another paper. To change a name, choose another one from a list, or put its parts together yourself with **Own format…**: drag them, add and remove them, and choose which authors are named, how long a title may be and what stands between the parts. The file name can also be the citation key. **Subfolder** is now called **Subfolder for papers**.
-- **Templates from Zotero for file names and folders (#161, @alberti42):** Zinc now saves these names in the syntax of Zotero's file name templates. With **Edit as text** you can paste yours from Zotero or write one, for example with a part only for papers with more than two authors. A template that is too special for the row of parts stays as it is, and so do patterns such as `{%a}`. Renaming a file now also follows **Strip diacritics from names and folders** when you did not change the file name.
+- **AI notes when you copy or move files to a folder (#144, @alberti42):** **Copy Files to Folder…** and **Move Files to Folder…** left out the AI notes of a paper without saying so. Now Zinc asks whether to include them. They go into a folder of their own for each paper, and you can change its name with **Subfolder for AI notes** in **Settings > Files & Storage**.
 - **Keys for the commands of plugins (#150, @alberti42):** a plugin can now offer commands with a keyboard shortcut. They are listed in **Settings > Shortcuts** under **Plugins**, where you can change the keys. For plugin authors: `extend.register-shortcut`.
 - **Find an author by last name and initial (#159, @alberti42):** `Smith, J` finds the papers of J. Smith, J. K. Smith and John Smith. Use it in **Advanced Search** with **Creator** **begins with**, or as `by:"Smith, J"` in the search box. Both parts belong to the same author, so a paper by Jane Miller and Peter Smith is not found.
 - **A column with a check box for a status tag (#163, @alberti42):** choose a tag and a title, for example "To be read", and the list shows a check mark for each paper that has the tag. A click on the check box adds or removes the tag, also for several selected papers. The list can be sorted by it, and the List view can show the same check boxes on its cards. Add one with **Add a Column for a Status Tag…** in **Customise Classic View**.
-- **A button for the Citation Manager:** it is now at the top of the Zinc window. The arrow beside it opens the Citation Manager with the papers you selected, or keeps it at the side of the screen. It is also in the **Tools** menu, as **Citation Manager…** instead of **Quick Cite Picker…**.
-- **Citation keys alone:** the Citation Manager has a new format, **Citation Key** (`Alt+7`), which gives `smith2023,patel2023` for your own `\cite` command. You can also make it the **Default output format** in **Settings > Cite**.
 
 ### Changed
 
@@ -29,8 +37,15 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Reference lists in APA match Zotero's:** the first word after a colon in a title now has a capital ("Sleep and memory: A five-year study") in APA, Academy of Management and Freshwater Science styles, and in the journal styles based on them. In LibreOffice and Word, the list now has the line spacing of its style, which is double in APA, and the indent that Zotero gives numbered lists. In a document that already has a list, choose the style again to get the new spacing.
+- **Smooth scrolling while you edit:** in a large library, the item pane scrolled slowly while you edited an author, a publication, a publisher or a place. With 12,000 papers, scrolling now takes about a tenth of the time.
+- **The citation window opens faster from Word and LibreOffice:** Zinc noticed the request up to 0.4 seconds late.
 - **Windows open where you left them on Linux with X11:** some desktops put them somewhere else.
 - **Plugins copy text correctly (#149, @alberti42):** letters such as "ü" came out wrong when a plugin copied text, on a Mac with Zinc started from the Finder or the Dock, and on Windows. Plugins now also use the citation style you chose for copying instead of always APA, and can copy the same text as **Copy Reference**.
+
+### Contributors
+
+- **Andrea Alberti (@alberti42):** turning off the daily backup (#141), smaller backups (#142), backups as text files (#158), AI notes in Copy Files and Move Files to Folder (#144), examples for file names (#145), templates for file names and folders (#161), keys for the commands of plugins (#150), search by last name and initial (#159), columns for a status tag (#163), text that plugins copy (#149), and a repair of What's New (#165). Thank you!
 
 ## [0.10.3] - 2027-01-02
 
@@ -1497,7 +1512,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.3...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.4...HEAD
+[0.10.4]: https://github.com/ABorakati/zinc/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/ABorakati/zinc/compare/v0.10.2...v0.10.3
 [0.10.2]: https://github.com/ABorakati/zinc/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ABorakati/zinc/compare/v0.10.0...v0.10.1

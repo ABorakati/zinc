@@ -91,7 +91,7 @@ AI Chat is in the desktop app only and stays off until you turn it on.
 
 **Does it change my Zotero data?** Import only reads the Zotero data folder. Writing changes back into Zotero's database is a separate setting, **Write changes into Zotero** ([Sync](sync.md)).
 
-**Where is my library?** In a single `.sqlite` file. **Settings > Files and folders > Library location** shows the path ([First run](first-run.md)).
+**Where is my library?** In a single `.sqlite` file. **Settings > Files & Storage > Library location** shows the path ([First run](first-run.md)).
 
 **Is anything sent over the network without my asking?** Logs stay on your computer. The app contacts the update feed (the latest GitHub release) unless you turn off **Check automatically**, sync services only when you turn them on, and sites you add items from.
 

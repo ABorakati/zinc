@@ -2,11 +2,11 @@
 
 By default Zinc keeps attachment files in its own storage folder, one subfolder per item, next to the library database. If you would rather keep your PDFs in a folder you choose (a OneDrive folder, a project folder, a shared drive), sorted and named in a readable way, use the attachment storage settings. They follow the approach of the Zotero add-on ZotMoov: files are placed in a folder of your choice, usually as **linked files**, and are named from their item.
 
-All of this lives in **Settings > Files and folders** (see the [settings reference](settings.md#files-and-folders)).
+All of this lives in **Settings > Files & Storage** (see the [settings reference](settings.md#files--storage)).
 
 ## Quick setup
 
-1. Open **Settings > Files and folders** and find **Attachment storage location**.
+1. Open **Settings > Files & Storage** and find **Attachment storage location**.
 2. If you have OneDrive, the page suggests a `Zotero Library` folder inside it. Click **Use <that folder>** to apply the ZotMoov setup there. Otherwise click **Choose folder...** (or **Another folder with these settings...**) and pick a folder.
 3. New attachments now go to that folder.
 4. Optional: click **Move existing attachments to this folder...** to bring the files you already have along. You see a preview first.
@@ -43,6 +43,8 @@ A linked attachment points at a file on disk instead of copying it into the libr
 In **Settings > Files & Storage**, under **File and folder names**, each of the three settings shows the name that it gives to one paper of your library. At first this is the selected paper, or the newest one when none is selected; **Change…** lets you find another one.
 
 Click a name to choose another one from the list:
+
+![The list of file names, each shown for a paper of the library](../screenshots/file-names-light.png)
 
 | File name | What it is |
 | --- | --- |
@@ -166,6 +168,6 @@ Right-click an item and use the **Attachment Files** submenu:
 
 ## Related
 
-- [Settings reference: Files and folders](settings.md#files-and-folders)
+- [Settings reference: Files & Storage](settings.md#files--storage)
 - [Sync](sync.md): files that arrive by sync are never moved automatically.
 - [Find Full Text](find-full-text.md): fetched PDFs follow the same rules.

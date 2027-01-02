@@ -56,6 +56,8 @@ macro_rules! release_picture {
 /// The pictures of the releases in What's New. Remove those of a release that is no longer shown, but
 /// keep the files: the GitHub release page shows them from the repository.
 pub const RELEASE_PICTURES: &[ReleasePictureFile] = &[
+    release_picture!("0.10.4-citation-manager.webp", 1080, 1058),
+    release_picture!("0.10.4-file-names.webp", 792, 612),
     release_picture!("0.10.3-sort-results.webp", 1080, 719),
     release_picture!("0.10.3-new-tab.webp", 1080, 763),
     release_picture!("0.10.2-copy-to.webp", 1020, 745),
@@ -65,10 +67,6 @@ pub const RELEASE_PICTURES: &[ReleasePictureFile] = &[
     release_picture!("0.10.0-ai-chat.webp", 1071, 1098),
     release_picture!("0.10.0-chat-menus.webp", 1071, 1193),
     release_picture!("0.10.0-languages.webp", 1080, 756),
-    release_picture!("0.9.6-ai-chat.webp", 1068, 376),
-    release_picture!("0.9.6-ai-chat-chart.webp", 1068, 612),
-    release_picture!("0.9.6-ai-chat-approve.webp", 1080, 334),
-    release_picture!("0.9.6-two-pages.webp", 728, 500),
 ];
 
 /// A categorized group of changes inside a release (e.g. "Added", "Changed", "Fixed").
