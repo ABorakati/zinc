@@ -29,7 +29,8 @@ use zn_db::db::collections::{
     Collection, CreateCollectionOptions, UpdateCollectionPatch,
 };
 use zn_db::db::items::{
-    assert_item_shape, create_item, patch_item_at, set_items_deleted, CreateItemOptions, ItemDetail,
+    assert_item_shape, create_item, creator_name_match, patch_item_at, search_terms, set_items_deleted,
+    CreateItemOptions, ItemDetail,
 };
 use zn_db::db::keys::{derive_columns, in_tx, is_valid_key, resolve_now_iso};
 use zn_db::db::libraries::{
@@ -798,7 +799,8 @@ fn handle_items_list(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .unwrap_or("titleCreatorYear");
-        apply_search_filter(q_raw, qmode, &mut where_parts, &mut params)?;
+        let quick_all = zn_db::migrations::has_quick_all(db)?;
+        apply_search_filter(q_raw, qmode, quick_all, &mut where_parts, &mut params)?;
     }
 
     let order_by = resolve_item_sort(req)?;
@@ -1893,32 +1895,31 @@ fn apply_tag_filter(raw: &str, where_parts: &mut Vec<String>, params: &mut Vec<S
 fn apply_search_filter(
     q: &str,
     qmode: &str,
+    quick_all: bool,
     where_parts: &mut Vec<String>,
     params: &mut Vec<SqlValue>,
 ) -> CoreResult<()> {
     match qmode {
         "titleCreatorYear" => {
-            for term in q.split_whitespace().take(MAX_QUICK_TERMS) {
+            for term in search_terms(q).take(MAX_QUICK_TERMS) {
                 let like = SqlValue::Text(format!("%{}%", like_escape(term)));
+                for _ in 0..4 {
+                    params.push(like.clone());
+                }
+                let creators = creator_name_match(term, quick_all, params);
                 where_parts.push(format!(
                     "(i.title LIKE ? {LIKE_ESCAPE}
                       OR i.creators_summary LIKE ? {LIKE_ESCAPE}
                       OR CAST(i.year AS TEXT) LIKE ? {LIKE_ESCAPE}
-                      OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {LIKE_ESCAPE}))"
+                      OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {LIKE_ESCAPE})
+                      OR {creators})"
                 ));
-                for _ in 0..4 {
-                    params.push(like.clone());
-                }
             }
             Ok(())
         }
         "everything" | "fields" => {
             let everything = qmode == "everything";
-            for term in q
-                .split(|c: char| c.is_whitespace() || c == '\u{FEFF}')
-                .filter(|s| !s.is_empty())
-                .take(MAX_QUICK_TERMS)
-            {
+            for term in search_terms(q).take(MAX_QUICK_TERMS) {
                 let clean = term.replace('\0', "");
                 if clean.is_empty() {
                     continue;
@@ -4746,7 +4747,12 @@ mod tests {
             &db,
             &obj(json!({
                 "itemType": "journalArticle",
-                "title": "Deep Learning in C++"
+                "title": "Deep Learning in C++",
+                "creators": [
+                    { "creatorType": "author", "firstName": "Ann", "lastName": "Smith" },
+                    { "creatorType": "author", "firstName": "Bob", "lastName": "Jones" },
+                    { "creatorType": "author", "firstName": "Carl", "lastName": "Miller" }
+                ]
             })),
             None,
             CreateItemOptions {
@@ -4777,6 +4783,22 @@ mod tests {
             assert_eq!(pct_plus.status, 200);
             assert_eq!(hdr(&pct_plus, "Total-Results"), Some("1"));
             assert_eq!(json_body(&pct_plus)[0]["key"], json!("PLUS0001"));
+
+            // Every author is found, and words in quotation marks stay together.
+            for (q, found) in [
+                ("miller", "1"),
+                ("%22carl+miller%22+deep", "1"),
+                ("%22ann+miller%22", "0"),
+                ("%22deep+learning%22", "1"),
+                ("learning+deep", "1"),
+                ("%22learning+deep%22", "0"),
+            ] {
+                for qmode in ["titleCreatorYear", "everything"] {
+                    let path = format!("/api/users/0/items?q={q}&qmode={qmode}");
+                    let answer = handle(ctx, &req("GET", &path, &[]), true).unwrap();
+                    assert_eq!(hdr(&answer, "Total-Results"), Some(found), "{path}");
+                }
+            }
 
             // Cross-origin CSRF write rejected with 403.
             let csrf = handle(

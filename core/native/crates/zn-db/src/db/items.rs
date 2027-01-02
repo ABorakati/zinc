@@ -318,26 +318,79 @@ fn quick_json_match(alias: &str, like: &SqlValue, params: &mut Vec<SqlValue>) ->
     )
 }
 
-/// Compile a `fields` or `everything` predicate over top-level items aliased `i`.
+/// The words of a search text. Words in quotation marks are one term; a mark that is not closed goes to the end.
+pub fn search_terms(q: &str) -> impl Iterator<Item = &str> {
+    let space = |c: char| c.is_whitespace() || c == '\u{FEFF}';
+    let mut rest = q.trim_start_matches(space);
+    std::iter::from_fn(move || {
+        while !rest.is_empty() {
+            let (term, after) = match rest.strip_prefix('"') {
+                Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+                None => rest.split_at(rest.find(space).unwrap_or(rest.len())),
+            };
+            rest = after.trim_start_matches(space);
+            let term = term.trim_matches(space);
+            if !term.is_empty() {
+                return Some(term);
+            }
+        }
+        None
+    })
+}
+
+/// Whether `term` is in the name of any creator of `i`; `i.creators_summary` names only the first ones. With `quick_all`
+/// the names are read only for the items that contain the term somewhere.
+pub fn creator_name_match(term: &str, quick_all: bool, params: &mut Vec<SqlValue>) -> String {
+    let mut candidates = "";
+    if quick_all && term.chars().nth(2).is_some() {
+        candidates = "i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ?) AND ";
+        params.push(SqlValue::Text(format!("\"{}\"", term.replace('"', "\"\""))));
+    }
+    // LIKE ignores the case of ASCII letters only: look for "jan özel" as "Jan Özel" and "JAN ÖZEL", too.
+    let mut spellings = vec![term.to_owned()];
+    if !term.is_ascii() {
+        let lower = term.to_lowercase();
+        let mut capitalised = String::new();
+        for c in lower.chars() {
+            if capitalised.chars().next_back().is_none_or(|before| !before.is_alphanumeric()) {
+                capitalised.extend(c.to_uppercase());
+            } else {
+                capitalised.push(c);
+            }
+        }
+        for spelling in [term.to_uppercase(), capitalised, lower] {
+            if !spellings.contains(&spelling) {
+                spellings.push(spelling);
+            }
+        }
+    }
+    let likes = vec![format!("n.name LIKE ? {LIKE_ESCAPE}"); spellings.len()].join(" OR ");
+    params.extend(spellings.iter().map(|s| SqlValue::Text(format!("%{}%", like_escape(s)))));
+    format!(
+        "({candidates}EXISTS (SELECT 1 FROM
+             (SELECT COALESCE(json_extract(j.value, '$.firstName'), '') || ' ' || COALESCE(json_extract(j.value, '$.lastName'), '')
+                     || ' ' || COALESCE(json_extract(j.value, '$.name'), '') AS name
+              FROM json_each(CASE WHEN json_valid(i.data) THEN i.data ELSE '{{}}' END, '$.creators') j) n
+          WHERE {likes}))"
+    )
+}
+
+/// Compile a `fields` or `everything` predicate for `terms` (see [`search_terms`]) over top-level items aliased `i`.
 /// Returns the predicate, its bindings, and whether answering it never reads the item rows
 /// (every term is served by `quick_all`, `bbt_keys`, `item_tags` and `search`).
 ///
 /// Per term, the arms are ORed cheapest first and SQLite stops at the first true one for each
 /// row; each `IN` set is built once. No arm can be NULL, so the term needs no `COALESCE`
 /// (wrapping the OR in one makes SQLite rebuild the `IN` sets and was ten times slower).
-pub fn quick_search_extended(
-    q: &str,
+pub fn quick_search_extended<'a>(
+    terms: impl IntoIterator<Item = &'a str>,
     everything: bool,
     quick_all: bool,
     tag_trigram: bool,
 ) -> (String, Vec<SqlValue>, bool) {
     let mut params = Vec::new();
     let mut parts = Vec::new();
-    for term in q
-        .split(|c: char| c.is_whitespace() || c == '\u{FEFF}')
-        .filter(|s| !s.is_empty())
-        .take(MAX_QUICK_TERMS)
-    {
+    for term in terms.into_iter().take(MAX_QUICK_TERMS) {
         // Strip NUL before quoting FTS5 phrases and use the same term for LIKE.
         let clean = if term.contains('\0') {
             std::borrow::Cow::Owned(term.replace('\0', ""))
@@ -510,7 +563,7 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
             let everything = opts.qmode.as_deref() == Some("everything");
             let quick_all = use_index && has_quick_all(db)?;
             let (sql, qparams, all_indexed) =
-                quick_search_extended(q, everything, quick_all, has_tag_trigram(db)?);
+                quick_search_extended(search_terms(q), everything, quick_all, has_tag_trigram(db)?);
             indexed_quick = all_indexed;
             if sql != "1" {
                 where_parts.push(sql);
@@ -518,25 +571,28 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
             }
         } else {
             let trigram = use_index && has_quick_index(db)?;
-            // True while every term is a trigram lookup, which never reads the item rows.
-            indexed_quick = trigram;
+            let quick_all = use_index && has_quick_all(db)?;
+            // True while every term is a trigram lookup, which reads the item rows only of the papers with the term.
+            indexed_quick = trigram && quick_all;
             // Cap terms so a pathological query cannot build an unbounded WHERE.
-            for term in q.split_whitespace().take(16) {
+            for term in search_terms(q).take(16) {
                 if trigram && term.chars().count() >= 3 {
-                    where_parts.push(
-                        "i.rowid IN (SELECT rowid FROM quick_search WHERE quick_search MATCH ?)".into(),
-                    );
                     params.push(SqlValue::Text(format!("\"{}\"", term.replace('"', "\"\""))));
+                    let creators = creator_name_match(term, quick_all, &mut params);
+                    where_parts.push(format!(
+                        "(i.rowid IN (SELECT rowid FROM quick_search WHERE quick_search MATCH ?) OR {creators})"
+                    ));
                     continue;
                 }
                 indexed_quick = false;
                 let like = format!("%{}%", like_escape(term));
-                where_parts.push(
-                    "(i.title LIKE ? ESCAPE '\\' OR i.creators_summary LIKE ? ESCAPE '\\' OR CAST(i.year AS TEXT) LIKE ? ESCAPE '\\' OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? ESCAPE '\\'))".into(),
-                );
                 for _ in 0..4 {
                     params.push(SqlValue::Text(like.clone()));
                 }
+                let creators = creator_name_match(term, quick_all, &mut params);
+                where_parts.push(format!(
+                    "(i.title LIKE ? ESCAPE '\\' OR i.creators_summary LIKE ? ESCAPE '\\' OR CAST(i.year AS TEXT) LIKE ? ESCAPE '\\' OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? ESCAPE '\\') OR {creators})"
+                ));
             }
         }
     }
@@ -4088,6 +4144,77 @@ mod tests {
         .unwrap_err();
         assert!(matches!(bad_include, CoreError::Http { status: 400, .. }));
         assert!(bad_include.to_string().contains("invalid include"));
+    }
+
+    #[test]
+    fn the_title_creator_year_search_finds_every_author() {
+        let db = build_fixture();
+        let names = [("Ann", "Smith"), ("Bob", "Jones"), ("Carl", "Miller"), ("Jan", "Özel"), ("Ece", "Özgür"), ("Xin", "Li"), ("Jean-Éric", "MÜLLER")];
+        let creators: Vec<Value> = names
+            .iter()
+            .map(|(first, last)| json!({ "creatorType": "author", "firstName": first, "lastName": last }))
+            .chain([json!({ "creatorType": "author", "name": "ATLAS Group" })])
+            .collect();
+        let paper = json!({ "itemType": "journalArticle", "title": "Many hands", "creators": creators });
+        create_with_key(&db, paper, "MANY0001");
+        let cited = json!({ "itemType": "journalArticle", "title": "Another", "abstractNote": "The Miller indices" });
+        create_with_key(&db, cited, "CITED001");
+
+        create_with_key(&db, json!({ "itemType": "book", "title": "Damaged" }), "DAMAGED1");
+        db.execute("UPDATE items SET data = '{' WHERE key = 'DAMAGED1'", &[]).unwrap();
+
+        let spelled = ["özel", "ÖZEL", "\"jan özel\"", "özgür", "jean-éric", "müller"];
+        for q in ["miller", "li ann hands", "ds ann", "carl atlas", "ller"].into_iter().chain(spelled) {
+            assert_eq!(quick_keys(&db, q, "titleCreatorYear"), ["MANY0001"], "{q}");
+        }
+        assert!(quick_keys(&db, "miller radiology", "titleCreatorYear").is_empty());
+
+        // A library without the index of all fields: the search reads every paper.
+        let miller = ListOptions { q: Some("miller".into()), qmode: Some("titleCreatorYear".into()), ..Default::default() };
+        assert!(build_filter(&db, &miller).unwrap().expensive);
+        db.execute_batch(
+            "DROP TRIGGER quick_all_items_ai; DROP TRIGGER quick_all_items_ad; DROP TRIGGER quick_all_items_au;
+             DROP TABLE quick_all;",
+        )
+        .unwrap();
+        assert!(!build_filter(&db, &miller).unwrap().expensive);
+        assert_eq!(quick_keys(&db, "miller", "titleCreatorYear"), ["MANY0001"]);
+
+        db.execute("UPDATE items SET deleted = 1 WHERE key = 'MANY0001'", &[]).unwrap();
+        let trash = ListOptions {
+            q: Some("miller".into()),
+            qmode: Some("titleCreatorYear".into()),
+            trash: true,
+            ..Default::default()
+        };
+        assert_eq!(list_items(&db, &trash).unwrap().total, 1, "in the Trash, without the index");
+    }
+
+    #[test]
+    fn words_in_quotation_marks_stay_together() {
+        let terms = |q: &'static str| search_terms(q).collect::<Vec<_>>();
+        assert_eq!(terms("one  \"two three\" four\u{FEFF}five"), ["one", "two three", "four", "five"]);
+        assert_eq!(terms("\"two three\"four 5\""), ["two three", "four", "5\""]);
+        assert_eq!(terms("one \" two thr"), ["one", "two thr"], "not closed yet");
+        assert!(terms(" \"\" \"  \" \"").is_empty());
+
+        let db = build_fixture();
+        let authors = [("JOHN0001", ["John Smith", "Ann Jones"]), ("OTHER001", ["John Oliver", "Jane Smith"])];
+        for (key, names) in authors {
+            let creators = names.map(|name| {
+                let (first, last) = name.split_once(' ').unwrap();
+                json!({ "creatorType": "author", "firstName": first, "lastName": last })
+            });
+            let paper = json!({ "itemType": "journalArticle", "title": "Cold atoms in light", "creators": creators });
+            create_with_key(&db, paper, key);
+        }
+        for mode in ["titleCreatorYear", "fields", "everything"] {
+            assert_eq!(quick_keys(&db, "john smith", mode), ["JOHN0001", "OTHER001"], "{mode}");
+            for q in ["\"john smith\"", "\"john sm", "atoms \"john smith\" jones", "\"jones\" \"atoms in\""] {
+                assert_eq!(quick_keys(&db, q, mode), ["JOHN0001"], "{mode} {q}");
+            }
+            assert!(quick_keys(&db, "\"atoms cold\"", mode).is_empty(), "{mode}");
+        }
     }
 
     #[test]

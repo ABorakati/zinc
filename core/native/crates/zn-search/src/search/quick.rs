@@ -18,6 +18,7 @@ use crate::searches::types::{
 };
 use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::items::{creator_name_match, search_terms};
 
 const ESC: &str = "ESCAPE '\\'";
 const MAX_QUICK_TERMS: usize = 16;
@@ -64,7 +65,7 @@ pub fn quick_search_clause(
 ) -> CoreResult<QuickSearchClause> {
     if mode != QuickSearchMode::TitleCreatorYear {
         let (sql, params, _) = zn_db::db::items::quick_search_extended(
-            q,
+            search_terms(q),
             mode == QuickSearchMode::Everything,
             quick_all,
             tag_trigram,
@@ -75,7 +76,7 @@ pub fn quick_search_clause(
     let mut params = Vec::new();
     let mut parts = Vec::new();
 
-    for term in split_js_ws(q).take(MAX_QUICK_TERMS) {
+    for term in search_terms(q).take(MAX_QUICK_TERMS) {
         let like = SqlValue::Text(format!("%{}%", like_esc(term)));
         parts.push(format!(
             "(i.title LIKE ? {ESC} OR i.creators_summary LIKE ? {ESC} OR CAST(i.year AS TEXT) LIKE ? {ESC})"
@@ -125,11 +126,12 @@ pub fn quick_search_sql(
     }
 
     let trigram = has_quick_index(db)?;
+    let quick_all = zn_db::migrations::has_quick_all(db)?;
     let mut parts = Vec::new();
     let mut params = Vec::new();
 
-    for term in split_js_ws(q).take(MAX_QUICK_TERMS) {
-        parts.push(plain_term_title_creator_year_sql(term, trigram, &mut params));
+    for term in search_terms(q).take(MAX_QUICK_TERMS) {
+        parts.push(plain_term_title_creator_year_sql(term, trigram, quick_all, &mut params));
     }
 
     Ok(QuickSearchClause {
@@ -145,6 +147,7 @@ pub fn quick_search_sql(
 fn plain_term_title_creator_year_sql(
     term: &str,
     trigram: bool,
+    quick_all: bool,
     params: &mut Vec<SqlValue>,
 ) -> String {
     let clean = strip_nul(term);
@@ -154,14 +157,18 @@ fn plain_term_title_creator_year_sql(
     let single = |t: &str, params: &mut Vec<SqlValue>| -> String {
         if trigram && t.chars().count() >= 3 {
             params.push(SqlValue::Text(fts5_escape_trigram(t)));
-            return "i.rowid IN (SELECT rowid FROM quick_search WHERE quick_search MATCH ?)".to_owned();
+            let creators = creator_name_match(t, quick_all, params);
+            return format!(
+                "(i.rowid IN (SELECT rowid FROM quick_search WHERE quick_search MATCH ?) OR {creators})"
+            );
         }
         let like = format!("%{}%", like_esc(t));
         for _ in 0..4 {
             params.push(SqlValue::Text(like.clone()));
         }
+        let creators = creator_name_match(t, quick_all, params);
         format!(
-            "(i.title LIKE ? {ESC} OR i.creators_summary LIKE ? {ESC} OR CAST(i.year AS TEXT) LIKE ? {ESC} OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {ESC}))"
+            "(i.title LIKE ? {ESC} OR i.creators_summary LIKE ? {ESC} OR CAST(i.year AS TEXT) LIKE ? {ESC} OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {ESC}) OR {creators})"
         )
     };
     let folded = fold_search_text(clean.as_ref());
@@ -1071,10 +1078,10 @@ fn compile_quick_expr(
     match expr {
         QuickExpr::Term { text, .. } => {
             if mode == QuickSearchMode::TitleCreatorYear {
-                Ok(plain_term_title_creator_year_sql(text, trigram, params))
+                Ok(plain_term_title_creator_year_sql(text, trigram, quick_all, params))
             } else {
                 let (mut sql, qparams, _) = zn_db::db::items::quick_search_extended(
-                    text,
+                    [text.trim()],
                     mode == QuickSearchMode::Everything,
                     quick_all,
                     tag_trigram,
@@ -1084,7 +1091,7 @@ fn compile_quick_expr(
                     && !folded.as_ref().eq_ignore_ascii_case(text.as_str())
                 {
                     let (fsql, fparams, _) = zn_db::db::items::quick_search_extended(
-                        folded.as_ref(),
+                        [folded.trim()],
                         mode == QuickSearchMode::Everything,
                         quick_all,
                         tag_trigram,
@@ -1242,7 +1249,7 @@ mod tests {
     }
 
     fn via_like(db: &dyn SqlBackend, q: &str) -> Vec<String> {
-        let terms: Vec<&str> = split_js_ws(q).collect();
+        let terms: Vec<&str> = search_terms(q).collect();
         let mut wheres = Vec::new();
         let mut params = Vec::new();
         for t in &terms {
@@ -1280,6 +1287,29 @@ mod tests {
             .into_iter()
             .map(|r| r.get_str("key").unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn shorthands_and_quotes_find_every_author() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        seed_item(&db, "MANY0001", "Many hands", 2020, "Smith");
+        seed_item(&db, "OTHER001", "Other hands", 2020, "Smith");
+        let creators = [("Ann", "Smith"), ("Bob", "Jones"), ("Carl", "Miller")]
+            .map(|(first, last)| serde_json::json!({ "creatorType": "author", "firstName": first, "lastName": last }));
+        let data = serde_json::json!({ "title": "Many hands", "creators": creators }).to_string();
+        db.execute("UPDATE items SET data = ? WHERE key = 'MANY0001'", &[SqlValue::Text(data)]).unwrap();
+        let about = "UPDATE items SET data = json_set(data, '$.abstractNote', 'The Miller indices') WHERE key = 'OTHER001'";
+        db.execute(about, &[]).unwrap();
+
+        let find = |q: &str| via_quick(&db, q, QuickSearchMode::TitleCreatorYear);
+        for q in ["miller", "miller after:2019", "\"carl miller\"", "\"carl miller\" after:2019", "miller or nothing"] {
+            assert_eq!(find(q), ["MANY0001"], "{q}");
+        }
+        assert_eq!(find("hands -miller"), ["OTHER001"]);
+        for mode in [QuickSearchMode::TitleCreatorYear, QuickSearchMode::Fields, QuickSearchMode::Everything] {
+            assert!(via_quick(&db, "\"ann miller\" after:2019", mode).is_empty(), "not two authors: {mode:?}");
+            assert_eq!(via_quick(&db, "\"carl miller\" after:2019", mode), ["MANY0001"], "{mode:?}");
+        }
     }
 
     #[test]
@@ -1368,7 +1398,7 @@ mod tests {
             vec!["TRIG0001"]
         );
 
-        db.execute("UPDATE items SET creators_summary = 'Nguyen et al.' WHERE key = 'TRIG0001'", &[])
+        db.execute("UPDATE items SET creators_summary = 'Nguyen et al.', data = replace(data, 'Smith', 'Nguyen') WHERE key = 'TRIG0001'", &[])
             .unwrap();
         assert_eq!(
             via_quick(&db, "nguyen", QuickSearchMode::TitleCreatorYear),
