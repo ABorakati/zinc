@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
+use zn_base::annotation::stored_tag;
 use zn_base::date::str_to_multipart;
 use zn_base::error::CoreError;
 use crate::import::resolve_files::zotero_raw_path_filename;
@@ -890,6 +891,8 @@ pub struct AnnotationInput {
     pub position: String,
     pub tags: Vec<(String, i64)>,
     pub date_modified: String,
+    /// The PDF file itself has this annotation.
+    pub is_external: bool,
 }
 
 pub fn build_annotation_data(a: &AnnotationInput) -> Option<Map<String, Value>> {
@@ -914,12 +917,11 @@ pub fn build_annotation_data(a: &AnnotationInput) -> Option<Map<String, Value>> 
     let tags: Vec<Value> = a
         .tags
         .iter()
-        .map(|(tag, _)| {
-            let mut m = Map::new();
-            m.insert("name".to_owned(), Value::String(tag.clone()));
-            Value::Object(m)
-        })
+        .map(|(tag, kind)| stored_tag(tag, *kind == 1))
         .collect();
+    if a.is_external {
+        map.insert("isExternal".to_owned(), Value::Bool(true));
+    }
     map.insert("tags".to_owned(), Value::Array(tags));
     if let Some(pl) = &a.page_label {
         map.insert("pageLabel".to_owned(), Value::String(pl.clone()));

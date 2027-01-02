@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use zn_db::db::keys::{derive_columns, in_tx};
+use zn_base::annotation::{is_pdf_mark, store_tags};
 use zn_base::error::CoreResult;
 use zn_db::files::storage::{
     FilesConfig, relative_under, stored_form_for_new_link,
@@ -877,8 +878,17 @@ fn upsert_annotation(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) ->
         .unwrap_or_else(|| c.now.to_owned());
     let dm_or_mod = if dm.is_empty() { &modified } else { dm };
 
+    let decision = if is_pdf_mark(data) {
+        // The file says what it is, whatever waits here, and zotero.org does not get it.
+        set_quiet(c.db, "suppress", true)?;
+        FOR_LOCAL_ZOTERO.clear(c.db, pull::EntityType::Annotation, key)?;
+        FOR_ZOTERO_ORG.clear(c.db, pull::EntityType::Annotation, key)?;
+        Decision::Apply
+    } else {
+        decide(c, EntityType::Annotation, key, data, ms(Some(dm_or_mod)))?
+    };
     let (mut ann, modified) =
-        match decide(c, EntityType::Annotation, key, data, ms(Some(dm_or_mod)))? {
+        match decision {
             Decision::Apply => (data.clone(), modified.clone()),
             Decision::ApplyMerged(m) => {
                 let modified = m.get("dateModified").and_then(Value::as_str).unwrap_or(&modified);
@@ -892,6 +902,7 @@ fn upsert_annotation(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) ->
             }
         };
 
+    store_tags(&mut ann);
     ann.remove("parentItem");
     ann.remove("version");
     ann.remove("synced");

@@ -22,6 +22,9 @@ use zn_base::traits::{Clock, FsBackend, SqlBackend, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
 use zn_base::util::platform_dirs::join_path;
 
+/// In `sync_state`: the annotations that belong to a PDF file are marked here as in Zotero. Up to 0.10.3
+/// Zinc did not store that.
+const PDF_MARKS_READ: &str = "zotero_external_read";
 /// `sync_state` key: `type:key` of baselines that the Zotero database in use may never have had. A
 /// read that does not find them says nothing about a deletion.
 const UNSEEN_KEY: &str = "zotero_local_unseen";
@@ -295,7 +298,10 @@ impl SyncService {
                END",
             &[SqlValue::Text(unseen.unwrap_or_else(|| "[]".to_owned()))],
         )?;
-        let mut known = KnownKeys::default();
+        let mut known = KnownKeys {
+            read_pdf_marks: self.get_state(db, PDF_MARKS_READ)?.is_none(),
+            ..KnownKeys::default()
+        };
         for row in &rows {
             let (Some(kind), Some(key)) = (row.get_str("type"), row.get_str("key")) else {
                 continue;
@@ -434,6 +440,9 @@ impl SyncService {
                 self.set_state(db, "pull_incomplete", Some(&msg))?;
             } else {
                 self.set_state(db, "last_pull_at", Some(&ch.at))?;
+                if known.read_pdf_marks {
+                    self.set_state(db, PDF_MARKS_READ, Some("1"))?;
+                }
                 if read_all {
                     self.set_state(db, READ_ALL, None)?;
                 } else if look_again {

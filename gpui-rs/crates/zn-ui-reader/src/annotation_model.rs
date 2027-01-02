@@ -6,6 +6,7 @@
 
 use hayro::kurbo::{Affine, Point};
 use serde_json::{Map, Value, json};
+use zn_base::annotation::{retag, tag_names};
 
 use crate::pdf_engine::{NormalizedRect, ReaderAnnotation};
 
@@ -162,18 +163,10 @@ pub(crate) fn from_storage(value: &Value, pages: &[PageSpace]) -> Option<ReaderA
         })
         .filter(|path| !path.is_empty())
         .collect();
-    let tags = value
-        .get("tags")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|tag| {
-            tag.as_str()
-                .or_else(|| tag.get("name").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-        })
+    let tags = tag_names(value)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
         .collect();
     Some(ReaderAnnotation {
         id,
@@ -228,22 +221,8 @@ pub(crate) fn to_storage(
     data.insert("text".into(), json!(annotation.text));
     data.insert("comment".into(), json!(annotation.comment));
     data.insert("authorName".into(), json!(annotation.author_name));
-    let tags = annotation
-        .tags
-        .iter()
-        .map(|name| {
-            old.and_then(|row| row.get("tags"))
-                .and_then(Value::as_array)
-                .and_then(|items| {
-                    items
-                        .iter()
-                        .find(|tag| tag.get("name").and_then(Value::as_str) == Some(name.as_str()))
-                })
-                .cloned()
-                .unwrap_or_else(|| json!({"name": name}))
-        })
-        .collect::<Vec<_>>();
-    data.insert("tags".into(), Value::Array(tags));
+    let tags = retag(data.get("tags"), annotation.tags.iter().map(String::as_str));
+    data.insert("tags".into(), tags);
     let sort_index = || {
         json!(format!(
             "{:05}|000000|{:05}",

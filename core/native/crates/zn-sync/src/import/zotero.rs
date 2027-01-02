@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use zn_base::annotation::stored_tag;
 use zn_base::error::{CoreError, CoreResult};
 use zn_search::search::fts::rebuild_search_index;
 #[cfg(not(target_arch = "wasm32"))]
@@ -972,8 +973,12 @@ pub fn import_zotero_backends(
         total: None,
         message: None,
     });
+    let has_external = !src
+        .query_rows("SELECT 1 FROM pragma_table_info('itemAnnotations') WHERE name = 'isExternal'", &[])?
+        .is_empty();
+    let external = if has_external { "isExternal" } else { "0 AS isExternal" };
     for r in src.query_rows(
-        "SELECT itemID, parentItemID, type, authorName, text, comment, color, pageLabel, sortIndex, position FROM itemAnnotations",
+        &format!("SELECT itemID, parentItemID, type, authorName, text, comment, color, pageLabel, sortIndex, position, {external} FROM itemAnnotations"),
         &[],
     )? {
         let iid = r.get_i64("itemID").unwrap_or(0);
@@ -1014,12 +1019,11 @@ pub fn import_zotero_backends(
             .map(Vec::as_slice)
             .unwrap_or(&[])
             .iter()
-            .map(|(t, _)| {
-                let mut m = Map::new();
-                m.insert("name".to_owned(), Value::String(t.clone()));
-                Value::Object(m)
-            })
+            .map(|(t, kind)| stored_tag(t, *kind == 1))
             .collect();
+        if r.get_i64("isExternal") == Some(1) {
+            ann.insert("isExternal".to_owned(), Value::Bool(true));
+        }
         ann.insert("tags".to_owned(), Value::Array(ann_tags));
         if let Some(pl) = r.get_str("pageLabel") {
             ann.insert("pageLabel".to_owned(), Value::String(pl.to_owned()));

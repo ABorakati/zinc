@@ -311,3 +311,26 @@ fn parity_replace_validates_source_first_and_leaves_no_stray_file() {
         .collect();
     assert!(stray_after_replace.is_empty(), "stray files: {stray_after_replace:?}");
 }
+
+#[test]
+fn an_annotation_keeps_its_automatic_tags_and_whose_it_is() {
+    let tmp = TempDir::new("zn-zimp-external");
+    let (zdir, base, target) = build_zotero_fixture(&tmp.0);
+    let zotero = RusqliteBackend::open_file(&join_path(&zdir, &["zotero.sqlite"])).unwrap();
+    zotero
+        .execute_batch(
+            "ALTER TABLE itemAnnotations ADD COLUMN isExternal INT;
+             UPDATE itemAnnotations SET isExternal = 1;
+             INSERT INTO itemTags VALUES (5,2,1);",
+        )
+        .unwrap();
+    drop(zotero);
+    import_zotero(&parity_options(&zdir, &base, &target, false), None).unwrap();
+    let db = RusqliteBackend::open_file(&target).unwrap();
+    let rows = db.query_rows("SELECT data FROM annotations", &[]).unwrap();
+    let data: Value = serde_json::from_str(rows[0].get_str("data").unwrap()).unwrap();
+    assert_eq!(data["isExternal"], true);
+    let mut tags = data["tags"].as_array().unwrap().clone();
+    tags.sort_by_key(|tag| tag["name"].to_string());
+    assert_eq!(tags, [serde_json::json!({ "name": "auto", "type": 1 }), serde_json::json!({ "name": "hl" })]);
+}

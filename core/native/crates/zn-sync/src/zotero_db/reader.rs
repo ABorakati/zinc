@@ -26,6 +26,9 @@ pub struct KnownKeys {
     pub item: HashSet<String>,
     pub collection: HashSet<String>,
     pub annotation: HashSet<String>,
+    /// The caller does not know yet which annotations belong to a PDF file: these are read whatever
+    /// their date.
+    pub read_pdf_marks: bool,
 }
 
 fn max_sql<'a>(a: &'a str, b: &'a str) -> &'a str {
@@ -111,10 +114,18 @@ pub fn read_changes_since(
             &[SqlValue::Integer(lib)],
         )?,
     };
-    let ids: Vec<i64> = item_rows
+    let mut ids: Vec<i64> = item_rows
         .iter()
         .filter_map(|r| r.get_i64("itemID"))
         .collect();
+    if let (Some(s), true) = (&since_sql, known.is_some_and(|k| k.read_pdf_marks)) {
+        let rows = db.query_rows(
+            "SELECT itemID FROM items JOIN itemAnnotations USING (itemID)
+             WHERE isExternal = 1 AND libraryID = ? AND clientDateModified <= ?",
+            &[SqlValue::Integer(lib), SqlValue::Text(s.clone())],
+        )?;
+        ids.extend(rows.iter().filter_map(|r| r.get_i64("itemID")));
+    }
     let loaded = load_items(db, &lk, &ids)?;
 
     // What Zotero has nothing to tell zotero.org about.

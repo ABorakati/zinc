@@ -2152,6 +2152,7 @@
     "reader.plugin_popup.owner_id": "插件：{id}",
     "reader.plugin_popup.owner_named": "插件：{name}（{id}）",
     "reader.annot.kind_page": "{kind} · 第 {page} 页",
+    "reader.annot.part_of_pdf": "此批注是 PDF 的一部分，无法在此更改。",
     "reader.toast.save_annots_err": "无法保存批注",
     "reader.cite.go_to": "跳转到",
     "reader.cite.show_page": "显示第 {page} 页",

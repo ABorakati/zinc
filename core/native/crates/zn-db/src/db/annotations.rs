@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::db::attachments::require_attachment;
 use crate::db::keys::{generate_key, in_tx, resolve_now_iso, KEY_CHARS};
 use crate::db::libraries::assert_item_writable;
+use zn_base::annotation::{PDF_MARK_LOCKED, is_pdf_mark, store_tags, with_stored_tags};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
 
@@ -17,7 +18,10 @@ pub fn get_annotations(db: &dyn SqlBackend, attachment_key: &str) -> CoreResult<
     let mut anns = Vec::with_capacity(rows.len());
     for r in rows {
         if let Some(raw) = r.get_str("data") {
-            let val: Value = serde_json::from_str(raw)?;
+            let mut val: Value = serde_json::from_str(raw)?;
+            if let Some(annotation) = val.as_object_mut() {
+                store_tags(annotation);
+            }
             anns.push(val);
         }
     }
@@ -95,7 +99,43 @@ fn scoped_annotation_key(attachment_key: &str, file_id: &str) -> String {
         .collect()
 }
 
+/// Fails for an annotation of the PDF file itself: nobody changes or deletes those.
+pub fn assert_annotation_writable(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
+    let rows = db.query_rows("SELECT data FROM annotations WHERE key = ?", &[SqlValue::Text(key.to_owned())])?;
+    let data = rows.first().and_then(|row| row.get_str("data"));
+    if let Some(Ok(Value::Object(annotation))) = data.map(serde_json::from_str)
+        && is_pdf_mark(&annotation)
+    {
+        return Err(CoreError::http(403, PDF_MARK_LOCKED));
+    }
+    Ok(())
+}
+
 pub fn upsert_annotations_at(
+    db: &dyn SqlBackend,
+    attachment_key: &str,
+    anns: &[Value],
+    now_iso: Option<&str>,
+) -> CoreResult<()> {
+    for id in anns.iter().filter_map(|a| a.get("id")?.as_str()) {
+        assert_annotation_writable(db, id)?;
+    }
+    write_annotations(db, attachment_key, anns, now_iso)
+}
+
+/// Pages of the PDF were removed or moved, and its annotations with them. Those that belong to the file
+/// move along.
+pub fn move_annotations(
+    db: &dyn SqlBackend,
+    attachment_key: &str,
+    moved: &[Value],
+    removed: &[String],
+) -> CoreResult<()> {
+    write_annotations(db, attachment_key, moved, None)?;
+    erase_annotations(db, attachment_key, removed)
+}
+
+fn write_annotations(
     db: &dyn SqlBackend,
     attachment_key: &str,
     anns: &[Value],
@@ -122,7 +162,7 @@ pub fn upsert_annotations_at(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&now);
-            let encoded = serde_json::to_string(a)?;
+            let encoded = serde_json::to_string(&with_stored_tags(a))?;
             let changes = db.execute(
                 "INSERT INTO annotations(key, attachment_key, data, date_modified) VALUES(?, ?, ?, ?)
                  ON CONFLICT(key) DO UPDATE SET data = excluded.data, date_modified = excluded.date_modified
@@ -166,6 +206,17 @@ pub fn upsert_annotations_value(
 }
 
 pub fn delete_annotations(
+    db: &dyn SqlBackend,
+    attachment_key: &str,
+    ids: &[String],
+) -> CoreResult<()> {
+    for id in ids {
+        assert_annotation_writable(db, id)?;
+    }
+    erase_annotations(db, attachment_key, ids)
+}
+
+fn erase_annotations(
     db: &dyn SqlBackend,
     attachment_key: &str,
     ids: &[String],
@@ -321,5 +372,42 @@ mod tests {
             Some(403)
         );
         assert_eq!(get_annotations(&db, "THEIRS01").unwrap()[0]["comment"], "group");
+    }
+
+    #[test]
+    fn tags_are_stored_in_one_form_and_read_in_it_from_old_rows() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        make_attachment(&db, "ATT00001", 1);
+        let mut mark = ann("MARK0001", "");
+        mark["tags"] = json!(["plain", { "tag": "auto", "type": 1 }, { "tag": "web", "type": 0 }, { "name": "here", "color": "#ff0000" }]);
+        let stored = json!([{ "name": "plain" }, { "name": "auto", "type": 1 }, { "name": "web" }, { "name": "here", "color": "#ff0000" }]);
+        upsert_annotations(&db, "ATT00001", std::slice::from_ref(&mark)).unwrap();
+        let row = db.query_rows("SELECT data FROM annotations", &[]).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(row[0].get_str("data").unwrap()).unwrap()["tags"], stored);
+
+        db.execute("UPDATE annotations SET data = ?", &[SqlValue::Text(mark.to_string())]).unwrap();
+        assert_eq!(get_annotations(&db, "ATT00001").unwrap()[0]["tags"], stored);
+    }
+
+    #[test]
+    fn annotations_of_the_pdf_change_only_with_its_pages() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        make_attachment(&db, "ATT00001", 1);
+        let mut mark = ann("PDFMARK1", "theirs");
+        mark["isExternal"] = json!(true);
+        upsert_annotations(&db, "ATT00001", &[mark.clone(), ann("MARK0001", "mine")]).unwrap();
+
+        let edits = [ann("MARK0001", "changed"), ann("PDFMARK1", "changed")];
+        assert_eq!(http_status(upsert_annotations(&db, "ATT00001", &edits)), Some(403));
+        let ids = ["MARK0001".to_owned(), "PDFMARK1".to_owned()];
+        assert_eq!(http_status(delete_annotations(&db, "ATT00001", &ids)), Some(403));
+        let comments: Vec<Value> = get_annotations(&db, "ATT00001").unwrap().iter().map(|a| a["comment"].clone()).collect();
+        assert_eq!(comments.len(), 2, "nothing of a refused change is done");
+        assert!(comments.contains(&json!("mine")) && comments.contains(&json!("theirs")));
+
+        mark["position"]["pageIndex"] = json!(4);
+        move_annotations(&db, "ATT00001", &[mark], &["MARK0001".to_owned()]).unwrap();
+        let left = get_annotations(&db, "ATT00001").unwrap();
+        assert_eq!((left.len(), &left[0]["position"]["pageIndex"]), (1, &json!(4)));
     }
 }

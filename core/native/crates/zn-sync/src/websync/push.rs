@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use zn_db::db::keys::{in_tx, resolve_now_iso};
+use zn_base::annotation::{is_pdf_mark, tags_for_web};
 use zn_base::error::CoreResult;
 use zn_db::files::storage::{
     FilesConfig, join_rel, path_basename, relative_under_platform, resolve_stored_path,
@@ -619,6 +620,10 @@ pub fn build_push(
                 let date_modified = row.get_str("date_modified").unwrap_or(&now).to_owned();
                 let mut data: Map<String, Value> =
                     serde_json::from_str(row.get_str("data").unwrap_or("{}"))?;
+                if is_pdf_mark(&data) {
+                    plan.dropped.push(g);
+                    continue;
+                }
                 data.insert("key".to_owned(), Value::String(key.clone()));
                 data.insert("parentItem".to_owned(), Value::String(attachment_key));
                 let baseline = sync_base_dm(db, EntityType::Annotation, &key)?;
@@ -848,6 +853,10 @@ fn payload_for(w: &ZoteroWrite, versions: &HashMap<String, i64>) -> Payload {
             .unwrap_or("");
         let mut body = annotation_to_remote(src, &w.key, parent);
         body.insert("version".to_owned(), Value::Number(known.into()));
+        if known > 0 {
+            // The library does not keep these, so it cannot say that there are none.
+            body.remove("relations");
+        }
         return Payload {
             entity_type: EntityType::Annotation,
             key: w.key.clone(),
@@ -1110,7 +1119,10 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                     let sets = there.map(|mut there| {
                         for field in SETS {
                             let ours = payload.body.get(field);
-                            let value = set_to_send(field, base.get(field), ours, there.get(field));
+                            let mut value = set_to_send(field, base.get(field), ours, there.get(field));
+                            if w.entity_type == EntityType::Annotation && field == "tags" {
+                                value = tags_for_web(Some(&value));
+                            }
                             there.insert(field.to_owned(), value);
                         }
                         there

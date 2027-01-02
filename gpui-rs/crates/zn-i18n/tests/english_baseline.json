@@ -2169,6 +2169,7 @@
     "plugin.risk.none": "No risk",
     "reader.annot.export_png": "Export PNG",
     "reader.annot.kind_page": "{kind} · p. {page}",
+    "reader.annot.part_of_pdf": "This annotation is part of the PDF and can't be changed here.",
     "reader.annot_type.area": "Area",
     "reader.annot_type.area_crop": "Area Crop",
     "reader.annot_type.drawing": "Drawing",

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use gpui::{App, Entity};
 use serde_json::{Value, json};
+use zn_base::annotation::is_pdf_mark;
 use zn_ui_state::AppState;
 
 use crate::annotation_model::{self, PageSpace};
@@ -39,6 +40,8 @@ struct StoreState {
     hidden_changed: bool,
     pending_upserts: HashMap<String, (Value, ReaderAnnotation)>,
     pending_deletes: HashSet<String>,
+    /// Pages were removed or renumbered since the last save, and the annotations move with them.
+    pages_moved: bool,
 }
 
 /// One write to the library: what to save and delete, and the hidden ids when they changed.
@@ -46,6 +49,7 @@ struct SavePlan {
     upserts: Vec<Value>,
     deletes: Vec<String>,
     hidden: Option<Vec<String>>,
+    pages_moved: bool,
 }
 
 /// Keep reading order after annotations were added to the list.
@@ -297,6 +301,7 @@ impl StoreState {
             hidden: self
                 .hidden_changed
                 .then(|| self.hidden.iter().cloned().collect()),
+            pages_moved: self.pages_moved,
         })
     }
 
@@ -318,6 +323,7 @@ impl StoreState {
         if plan.hidden.is_some() {
             self.hidden_changed = false;
         }
+        self.pages_moved = false;
     }
 
     /// Carry the annotations over to a rewritten file. Stored positions are in each page's own
@@ -346,6 +352,7 @@ impl StoreState {
             })
             .collect();
         self.pages = pages;
+        self.pages_moved = true;
         self.embedded.retain(|_, row| {
             let Some(page) = annotation_model::row_page(row).and_then(new_page) else {
                 return false;
@@ -378,6 +385,11 @@ impl StoreState {
         }
     }
 
+    /// Whether Zotero lists `id` as an annotation of the PDF file itself.
+    fn is_pdf_mark(&self, id: &str) -> bool {
+        self.stored.get(id).and_then(Value::as_object).is_some_and(is_pdf_mark)
+    }
+
     /// What saving into the PDF file has to do: the annotations that differ from what the file
     /// holds, and the ids of the file's annotations to remove.
     fn pdf_changes(
@@ -386,6 +398,7 @@ impl StoreState {
     ) -> (Vec<ReaderAnnotation>, Vec<String>) {
         let changed: Vec<ReaderAnnotation> = annotations
             .iter()
+            .filter(|annotation| !self.is_pdf_mark(&annotation.id))
             .filter(|annotation| {
                 self.embedded
                     .get(&annotation.id)
@@ -456,6 +469,11 @@ impl AnnotationStore {
         self.lock().row_for(annotation)
     }
 
+    /// See [`StoreState::is_pdf_mark`].
+    pub(crate) fn is_pdf_mark(&self, id: &str) -> bool {
+        self.lock().is_pdf_mark(id)
+    }
+
     /// See [`StoreState::repage`]. Save afterwards.
     #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn repage(
@@ -501,7 +519,7 @@ impl AnnotationStore {
 
         let result = app_state.update(cx, |state, cx| {
             let result = state
-                .autosave_reader_annotations(attachment_key, &plan.upserts, &plan.deletes, cx)
+                .autosave_reader_annotations(attachment_key, &plan.upserts, &plan.deletes, plan.pages_moved, cx)
                 .and_then(|()| match &plan.hidden {
                     Some(ids) => state.set_hidden_reader_annotations(attachment_key, ids),
                     None => Ok(()),
@@ -742,5 +760,24 @@ mod tests {
             .reconcile(&shown)
             .expect("the removed highlight needs a write");
         assert_eq!(plan.deletes, vec!["KEEP0001".to_owned()]);
+    }
+
+    #[test]
+    fn a_mark_of_the_pdf_moves_with_its_pages_and_is_not_written_into_the_file_again() {
+        let mut mark = zotero_row("PDFMARK1");
+        mark["isExternal"] = json!(true);
+        mark["position"]["pageIndex"] = json!(1);
+        let (store, mut shown) = open(&[mark], &[]);
+        assert!(store.pdf_changes(&shown).0.is_empty());
+
+        store.repage(&[None, Some(0)], Vec::new(), &mut shown);
+        store.note(&shown);
+        let plan = store.lock().plan().expect("the mark moved");
+        assert!(plan.pages_moved);
+        assert_eq!(plan.upserts[0]["position"]["pageIndex"], 0);
+        assert_eq!(plan.upserts[0]["isExternal"], true);
+        store.lock().commit(&plan);
+        shown[0].comment = "mine".to_owned();
+        assert!(!store.lock().reconcile(&shown).expect("an edit").pages_moved);
     }
 }

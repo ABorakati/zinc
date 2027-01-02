@@ -948,6 +948,7 @@ fn parity_erase_removes_children_logs_deletes_and_storage_folder() {
             .collect(),
         collection: [ca, cb].into_iter().map(str::to_owned).collect(),
         annotation: [ann].into_iter().map(str::to_owned).collect(),
+        ..Default::default()
     };
     // Like the TS test, ask "since" a point before the erase: the delete log is only read with a `since`.
     let since = Some("2000-01-01T00:00:00Z");
@@ -1612,4 +1613,162 @@ fn parity_end_to_end_sync_push_after_zinc_itemtype_change_blogpost_to_webpage() 
         .unwrap();
     assert_eq!(rows[0].get_str("item_type"), Some("webpage"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Annotations between a real Zotero database (made here) and a Zinc library, through the sync service.
+
+/// A Zotero library with a PDF and one annotation on it, and a Zinc library that reads it.
+struct Pair {
+    dir: PathBuf,
+    db: zn_db::db::rusqlite_backend::RusqliteBackend,
+    svc: crate::sync::api::SyncService,
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Pair {
+    fn new(tags: Value) -> Self {
+        let dir = create_minimal_zotero_dir();
+        let pdf = dir.join("paper.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+        let mut file = wi("ATT00001", json!({
+            "itemType": "attachment", "linkMode": "imported_file", "title": "paper.pdf", "contentType": "application/pdf"
+        }));
+        file.file = Some(ZoteroWriteFile {
+            path: pdf.to_string_lossy().into_owned(),
+            filename: "paper.pdf".into(),
+            content_type: "application/pdf".into(),
+        });
+        let mark = wa("ANN00001", json!({
+            "parentItem": "ATT00001", "type": "highlight", "color": "#ffd400", "text": "quoted", "comment": "first",
+            "sortIndex": "00000|000010|00020", "position": { "pageIndex": 0, "rects": [[1, 2, 3, 4]] }, "tags": tags
+        }));
+        assert!(apply_ok(&ZoteroDbWriter::new(opts(&dir)), vec![file, mark]).iter().all(|r| r.ok));
+        // What Zotero has was there for a while.
+        raw(&dir)
+            .execute_batch("UPDATE items SET synced = 1, dateModified = '2026-01-01 00:00:00', clientDateModified = '2026-01-01 00:00:00'")
+            .unwrap();
+        let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:").unwrap();
+        let svc = crate::sync::api::SyncService::new(
+            &db,
+            crate::sync::api::SyncOptions::new(dir.to_string_lossy().into_owned()),
+            Box::new(ZoteroDbReader::new(opts(&dir))),
+            Box::new(ZoteroDbWriter::new(opts(&dir))),
+            Some(Box::new(|| false)),
+            None,
+            None,
+        );
+        Self { dir, db, svc }
+    }
+
+    fn external(tags: Value) -> Self {
+        let pair = Self::new(tags);
+        raw(&pair.dir).execute_batch("UPDATE itemAnnotations SET isExternal = 1").unwrap();
+        pair
+    }
+
+    fn read(&self) {
+        self.svc.pull(&self.db).unwrap();
+        assert_eq!(self.svc.status(&self.db).unwrap().last_error, None);
+    }
+
+    /// Reads, then writes, as the app does.
+    fn sync(&self) {
+        self.svc.set_enabled(&self.db, true).unwrap();
+        self.svc.sync_now(&self.db).unwrap();
+        assert_eq!(self.svc.status(&self.db).unwrap().last_error, None);
+    }
+
+    fn here(&self) -> Value {
+        let rows = self.db.query_rows("SELECT data FROM annotations WHERE key = 'ANN00001'", &[]).unwrap();
+        serde_json::from_str(rows[0].get_str("data").unwrap()).unwrap()
+    }
+
+    fn edit(&self, field: &str, value: &str) {
+        self.db
+            .execute(
+                "UPDATE annotations SET data = json_set(data, '$.' || ?, json(?)), date_modified = '2026-06-01T00:00:00Z'",
+                &[SqlValue::Text(field.to_owned()), SqlValue::Text(value.to_owned())],
+            )
+            .unwrap();
+    }
+
+    fn waiting(&self, queue: &str) -> i64 {
+        let rows = self.db.query_rows(&format!("SELECT count(*) AS n FROM {queue} WHERE type = 'annotation'"), &[]);
+        rows.unwrap()[0].get_i64("n").unwrap()
+    }
+
+    fn tags_in_zotero(&self) -> Vec<(String, i64)> {
+        let conn = raw(&self.dir);
+        let mut found = conn
+            .prepare("SELECT t.name, i.type FROM itemTags i JOIN tags t USING (tagID) ORDER BY t.name")
+            .unwrap();
+        found.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn mark_in_zotero(&self) -> (String, i64) {
+        raw(&self.dir)
+            .query_row("SELECT comment, isExternal FROM itemAnnotations", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+}
+
+#[test]
+fn an_automatic_tag_of_an_annotation_stays_automatic_in_zotero() {
+    let pair = Pair::new(json!([{ "name": "auto", "type": 1 }, { "name": "mine" }]));
+    pair.read();
+    assert_eq!(pair.here()["tags"], json!([{ "name": "auto", "type": 1 }, { "name": "mine" }]));
+    pair.edit("comment", "\"second\"");
+    pair.sync();
+    assert_eq!(pair.mark_in_zotero(), ("second".into(), 0));
+    assert_eq!(pair.tags_in_zotero(), [("auto".into(), 1), ("mine".into(), 0)]);
+}
+
+/// Zinc 0.10.3 did not store that a tag is automatic.
+#[test]
+fn an_old_row_without_the_kind_of_its_tags_does_not_change_them_in_zotero() {
+    let pair = Pair::new(json!([{ "name": "auto", "type": 1 }, { "name": "mine" }]));
+    pair.read();
+    pair.db.execute_batch("INSERT INTO sync_flags(name) VALUES('suppress'), ('suppress_zotero')").unwrap();
+    pair.edit("tags", r#"[{"name":"auto"},{"name":"mine"}]"#);
+    pair.db.execute_batch("DELETE FROM sync_flags").unwrap();
+    pair.edit("comment", "\"second\"");
+    pair.sync();
+    assert_eq!(pair.mark_in_zotero(), ("second".into(), 0));
+    assert_eq!(pair.tags_in_zotero(), [("auto".into(), 1), ("mine".into(), 0)]);
+}
+
+#[test]
+fn an_annotation_of_the_pdf_stays_one_in_zotero() {
+    let pair = Pair::external(json!([]));
+    pair.read();
+    assert_eq!(pair.here()["isExternal"], true);
+    assert_eq!(pair.waiting("sync_outbox"), 0, "it is not for zotero.org");
+
+    // Only removed pages move it.
+    pair.edit("position", r#"{"pageIndex":3,"rects":[[1,2,3,4]]}"#);
+    pair.sync();
+    assert_eq!(pair.mark_in_zotero(), ("first".into(), 1));
+    let position: String = raw(&pair.dir).query_row("SELECT position FROM itemAnnotations", [], |r| r.get(0)).unwrap();
+    assert!(position.contains("\"pageIndex\":3"), "{position}");
+}
+
+/// Zinc 0.10.3 stored these without the mark, and let people edit them.
+#[test]
+fn an_annotation_of_the_pdf_stored_by_an_older_version_is_put_right() {
+    let pair = Pair::external(json!([]));
+    pair.read();
+    pair.db.execute_batch("UPDATE annotations SET data = json_remove(data, '$.isExternal');
+        DELETE FROM sync_state WHERE name = 'zotero_external_read'").unwrap();
+    pair.edit("comment", "\"changed in Zinc\"");
+
+    pair.sync();
+
+    assert_eq!(pair.mark_in_zotero(), ("first".into(), 1), "the original is as it was");
+    assert_eq!((&pair.here()["isExternal"], &pair.here()["comment"]), (&json!(true), &json!("first")));
+    assert_eq!((pair.waiting("zotero_outbox"), pair.waiting("sync_outbox")), (0, 0));
 }

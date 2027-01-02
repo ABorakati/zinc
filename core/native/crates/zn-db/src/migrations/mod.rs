@@ -1,6 +1,7 @@
 //! Versioned SQLite migrations (exact parity with `core/src/migrations/*`).
 //! Works over any `SqlBackend` (`RusqliteBackend` on desktop/connector-host and `WasmSqlBackend` on wasm32).
 
+mod annotation_tags;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod disk;
 pub mod search_text;
@@ -1014,6 +1015,10 @@ fn ensure_indexes(db: &dyn SqlBackend) {
         eprintln!("The search indexes of the restored library could not be made: {error}");
     }
     let _ = db.execute_batch(&pristine_sql("sync_pristine", "sync_sent", "sync_outbox", "websync_versions", "suppress"));
+    // If this fails, the next start tries again.
+    if let Err(error) = annotation_tags::mend(db) {
+        eprintln!("The tags of annotations could not be checked: {error}");
+    }
 }
 
 /// The version of an object that zotero.org has, as JSON. `sync_pristine` stores it before the

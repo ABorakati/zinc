@@ -18,6 +18,7 @@ use hayro::hayro_syntax::page::Rotation;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use zn_base::annotation::{is_pdf_mark, retag, tag_name};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::annotations::{
@@ -1449,9 +1450,10 @@ fn build_position_from_args(obj: &Map<String, Value>) -> CoreResult<Value> {
     Ok(Value::Object(pos))
 }
 
+/// The annotations to write into the PDF: all but those that it has of its own.
 fn sqlite_anns_to_pdf_anns(values: &[Value]) -> CoreResult<Vec<PdfAnnotation>> {
     let mut out = Vec::with_capacity(values.len());
-    for v in values {
+    for v in values.iter().filter(|v| !v.as_object().is_some_and(is_pdf_mark)) {
         let ann: PdfAnnotation = serde_json::from_value(v.clone()).map_err(|e| {
             CoreError::InvalidInput(format!("invalid annotation record for PDF writeback: {e}"))
         })?;
@@ -1544,7 +1546,8 @@ fn dispatch_pdf_annotate(
                 if !tags.is_array() {
                     return Err(CoreError::InvalidInput("tags must be an array".into()));
                 }
-                record.insert("tags".into(), tags.clone());
+                let names = tags.as_array().into_iter().flatten().filter_map(tag_name);
+                record.insert("tags".into(), retag(None, names));
             } else {
                 record.insert("tags".into(), json!([]));
             }
@@ -1599,7 +1602,9 @@ fn dispatch_pdf_annotate(
                 if !tags.is_array() {
                     return Err(CoreError::InvalidInput("tags must be an array".into()));
                 }
-                record.insert("tags".into(), tags.clone());
+                let names = tags.as_array().into_iter().flatten().filter_map(tag_name);
+                let tags = retag(record.get("tags"), names);
+                record.insert("tags".into(), tags);
             }
             if obj.get("position").is_some() || obj.get("page").is_some() {
                 let pos = build_position_from_args(obj)?;
@@ -2688,6 +2693,43 @@ mod tests {
                     .any(|a| a.id == "HLTEST01")
             );
 
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn pdf_annotate_keeps_automatic_tags_and_leaves_the_marks_of_the_pdf_alone() {
+            let dir = temp_dir("annotate_tags");
+            let (db, pdf_path) = setup_db_with_pdf(&dir, "tags.pdf");
+            let mark = |id: &str, external: bool| {
+                json!({
+                    "id": id, "type": "highlight", "color": "#ffd400", "comment": "", "sortIndex": "00000|000001|00001",
+                    "position": { "pageIndex": 0, "rects": [[72.0, 700.0, 220.0, 714.0]] }, "isExternal": external,
+                    "tags": [{ "tag": "auto", "type": 1 }, { "tag": "old" }]
+                })
+            };
+            upsert_annotations(&db, "PDFATT01", &[mark("MARK0001", false), mark("PDFMARK1", true)]).unwrap();
+            let call = |args: Value| call_builtin_tool(&db, "pdf_annotate", &args, &McpOptions::default());
+
+            let done = call(json!({ "op": "update", "key": "PDFATT01", "id": "MARK0001", "tags": ["auto", "new"] }));
+            assert_ne!(done.is_error, Some(true), "{}", done.content[0].text);
+            let find = |id: &str| {
+                get_annotations(&db, "PDFATT01").unwrap().into_iter().find(|a| a["id"] == id).unwrap()
+            };
+            assert_eq!(find("MARK0001")["tags"], json!([{ "name": "auto", "type": 1 }, { "name": "new" }]));
+            let bytes = std::fs::read(&pdf_path).unwrap();
+            let written = read_pdf_annotations_with_password(&bytes, None).unwrap().annotations;
+            assert_eq!(written.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["MARK0001"], "the PDF has the other one");
+
+            let before = find("PDFMARK1");
+            for args in [
+                json!({ "op": "update", "key": "PDFATT01", "id": "PDFMARK1", "comment": "changed" }),
+                json!({ "op": "delete", "key": "PDFATT01", "id": "PDFMARK1" }),
+            ] {
+                let refused = call(args);
+                assert_eq!(refused.is_error, Some(true));
+                assert!(refused.content[0].text.contains("part of the PDF"), "{}", refused.content[0].text);
+            }
+            assert_eq!(find("PDFMARK1"), before);
             let _ = std::fs::remove_dir_all(&dir);
         }
 

@@ -2912,8 +2912,22 @@ mod tests {
                         );
                         continue;
                     }
+                    // As zotero.org does it: a tag has nothing but these two.
+                    let tags = o.get("tags").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object);
+                    if let Some(bad) = tags.flat_map(Map::keys).find(|name| *name != "tag" && *name != "type") {
+                        let message = format!("Invalid tag property '{bad}'");
+                        failed.insert(i.to_string(), json!({"key": key, "code": 400, "message": message}));
+                        continue;
+                    }
                     wrote = true;
-                    let mut saved = o;
+                    // A field that is left out stays as it is.
+                    let there = if let Some(gid) = gid_opt {
+                        st.groups.get(&gid).unwrap().objects.get(&id).cloned()
+                    } else {
+                        st.objects.get(&id).cloned()
+                    };
+                    let mut saved = there.map_or_else(Map::new, |x| x.1);
+                    saved.extend(o);
                     saved.insert("version".into(), json!(nv));
                     if let Some(gid) = gid_opt {
                         st.groups.get_mut(&gid).unwrap().objects.insert(id, (nv, saved.clone()));

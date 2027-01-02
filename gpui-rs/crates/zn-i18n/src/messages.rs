@@ -2449,6 +2449,7 @@ define_messages! {
 
     // PDF reader overlays, right panel, sidebar, OCR recognition bar, reading view, and toasts
     ReaderAnnotKindPage => { key: "reader.annot.kind_page", en: "{kind} · p. {page}", args: ["kind", "page"] },
+    ReaderAnnotPartOfPdf => { key: "reader.annot.part_of_pdf", en: "This annotation is part of the PDF and can't be changed here." },
     ReaderToastSaveAnnotsErr => { key: "reader.toast.save_annots_err", en: "Could not save annotations" },
     ReaderCiteGoTo => { key: "reader.cite.go_to", en: "Go to" },
     ReaderCiteShowPage => { key: "reader.cite.show_page", en: "Show page {page}", args: ["page"] },

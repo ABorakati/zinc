@@ -2448,6 +2448,7 @@
     "reader.plugin_popup.owner_id": "إضافة: {id}",
     "reader.plugin_popup.owner_named": "إضافة: {name} ({id})",
     "reader.annot.kind_page": "{kind} · ص. {page}",
+    "reader.annot.part_of_pdf": "هذا التعليق التوضيحي جزء من ملف PDF ولا يمكن تغييره هنا.",
     "reader.toast.save_annots_err": "تعذر حفظ التعليقات التوضيحية",
     "reader.cite.go_to": "انتقال إلى",
     "reader.cite.show_page": "عرض الصفحة {page}",

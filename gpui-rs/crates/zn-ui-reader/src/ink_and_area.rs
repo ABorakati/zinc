@@ -129,13 +129,14 @@ fn stroke_hit_by_eraser(stroke: &[(f32, f32)], nx: f32, ny: f32, radius_norm: f3
 /// Uses an exact point-to-segment distance check across every stroke of every `"ink"` annotation
 /// on `page_index`. Removes any hit stroke, updates the annotation's bounding rect if strokes
 /// remain, and drops the annotation completely if no strokes remain. Returns `true` if anything
-/// was erased.
+/// was erased. An annotation that `may_erase` rules out stays as it is.
 pub fn erase_ink_near(
     annotations: &mut Vec<ReaderAnnotation>,
     page_index: usize,
     nx: f32,
     ny: f32,
     radius_norm: f32,
+    may_erase: impl Fn(&ReaderAnnotation) -> bool,
 ) -> bool {
     if !nx.is_finite() || !ny.is_finite() || !radius_norm.is_finite() {
         return false;
@@ -144,7 +145,7 @@ pub fn erase_ink_near(
     let mut erased_any = false;
 
     annotations.retain_mut(|ann| {
-        if ann.page_index != page_index || !ann.annotation_type.eq_ignore_ascii_case("ink") {
+        if ann.page_index != page_index || !ann.annotation_type.eq_ignore_ascii_case("ink") || !may_erase(ann) {
             return true;
         }
 
@@ -716,7 +717,7 @@ mod tests {
         ];
 
         // Erase near the middle of `near_stroke` (far from both endpoints) -> hits segment.
-        assert!(erase_ink_near(&mut annotations, 0, 0.30, 0.51, 0.02));
+        assert!(erase_ink_near(&mut annotations, 0, 0.30, 0.51, 0.02, |_| true));
         assert_eq!(annotations.len(), 2);
         assert_eq!(annotations[0].ink_paths, vec![far_stroke]);
         assert!((annotations[0].rects[0].x - 0.80).abs() < 1e-5);
@@ -724,10 +725,10 @@ mod tests {
         assert_eq!(annotations[1].ink_paths.len(), 1);
 
         // Missing every stroke on page 0 returns false.
-        assert!(!erase_ink_near(&mut annotations, 0, 0.15, 0.15, 0.02));
+        assert!(!erase_ink_near(&mut annotations, 0, 0.15, 0.15, 0.02, |_| true));
 
         // Erasing the last remaining stroke on `INK_MULTI` drops the annotation entirely.
-        assert!(erase_ink_near(&mut annotations, 0, 0.85, 0.85, 0.02));
+        assert!(erase_ink_near(&mut annotations, 0, 0.85, 0.85, 0.02, |_| true));
         assert_eq!(annotations.len(), 1);
         assert_eq!(annotations[0].id, "INK_PAGE1");
     }

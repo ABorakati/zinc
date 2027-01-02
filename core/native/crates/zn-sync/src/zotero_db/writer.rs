@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
+use zn_base::annotation::{is_pdf_mark, tag_name};
 use zn_base::error::{CoreError, CoreResult};
 use crate::sync::protocol::{
     BASELINE_CHANGED, EntityType, WriteOp, ZoteroJson, ZoteroWrite, ZoteroWriteResult,
@@ -1739,7 +1740,22 @@ impl<'a> Session<'a> {
             .unwrap_or_else(|| DEFAULT_ANNOTATION_COLOR.to_owned());
         let page_label = val_to_opt_string(data.get("pageLabel")).filter(|s| !s.is_empty());
 
-        let tags_in = self.norm_tags(data.get("tags"));
+        let mut tags_in = self.norm_tags(data.get("tags"));
+        let here = cur.as_ref().and_then(|c| c.annotation.as_ref()).map(|a| &a.input);
+        // An automatic tag can be stored here without its type, which older versions did not keep.
+        let untyped = |name: &str| {
+            let tags = data.get("tags").and_then(Value::as_array).into_iter().flatten();
+            tags.filter(|tag| tag_name(tag).is_some_and(|n| n.trim() == name)).all(|tag| tag.get("type").is_none())
+        };
+        for (name, kind) in &mut tags_in {
+            if let Some((_, had)) = here.and_then(|a| a.tags.iter().find(|(had, _)| had == name))
+                && untyped(name)
+            {
+                *kind = *had;
+            }
+        }
+        // As in Zotero, this never changes once the annotation exists.
+        let is_external = here.map_or_else(|| is_pdf_mark(data), |a| a.is_external);
         let incoming_dm = iso_to_sql(val_to_opt_string(data.get("dateModified")).as_deref());
 
         if let Some(c) = &cur
@@ -1826,7 +1842,7 @@ impl<'a> Session<'a> {
                 .unwrap_or(SqlValue::Null)
         };
         self.run(
-            "REPLACE INTO itemAnnotations (itemID, parentItemID, type, authorName, text, textNormalized, comment, commentNormalized, color, pageLabel, sortIndex, position, isExternal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            "REPLACE INTO itemAnnotations (itemID, parentItemID, type, authorName, text, textNormalized, comment, commentNormalized, color, pageLabel, sortIndex, position, isExternal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
                 SqlValue::Integer(item_id),
                 SqlValue::Integer(parent_item_id),
@@ -1840,6 +1856,7 @@ impl<'a> Session<'a> {
                 opt_sql(page_label.as_ref()),
                 SqlValue::Text(sort_index),
                 SqlValue::Text(position),
+                SqlValue::Integer(i64::from(is_external)),
             ],
         )?;
 
@@ -3103,7 +3120,8 @@ mod tests {
                 .map(str::to_owned)
                 .collect(),
             annotation: ["ANN00001"].into_iter().map(str::to_owned).collect(),
-        };
+        ..Default::default()
+    };
         writer
             .apply(&[ZoteroWrite {
                 entity_type: EntityType::Item,

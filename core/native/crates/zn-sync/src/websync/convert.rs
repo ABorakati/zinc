@@ -3,6 +3,7 @@
 //! Exact Rust port of `core/src/websync/convert.ts`.
 
 use serde_json::{Map, Value};
+use zn_base::annotation::{store_tags, tags_for_web};
 
 /// Web API annotation item -> the reader JSON zotero-next stores (plus `parentItem`, which `apply_changes` expects).
 pub fn annotation_from_remote(data: &Map<String, Value>) -> Map<String, Value> {
@@ -40,6 +41,7 @@ pub fn annotation_from_remote(data: &Map<String, Value>) -> Map<String, Value> {
         _ => Value::Array(Vec::new()),
     };
     out.insert("tags".to_owned(), tags);
+    store_tags(&mut out);
 
     if let Some(Value::String(s)) = data.get("dateAdded") {
         out.insert("dateAdded".to_owned(), Value::String(s.clone()));
@@ -81,11 +83,7 @@ pub fn annotation_to_remote(local: &Map<String, Value>, key: &str, parent: &str)
     };
     out.insert("annotationPosition".to_owned(), Value::String(pos_str));
 
-    let tags = match local.get("tags") {
-        Some(Value::Array(arr)) => Value::Array(arr.clone()),
-        _ => Value::Array(Vec::new()),
-    };
-    out.insert("tags".to_owned(), tags);
+    out.insert("tags".to_owned(), tags_for_web(local.get("tags")));
     out.insert("relations".to_owned(), Value::Object(Map::new()));
 
     if let Some(Value::String(s)) = local.get("text") {

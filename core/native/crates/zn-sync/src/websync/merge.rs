@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use serde_json::{Map, Value};
+use zn_base::annotation::tag_name;
 use zn_base::schema::convert_item_type;
 
 use crate::websync::client::parse_iso_ms;
@@ -375,7 +376,7 @@ fn members<'a>(
         }
         ("tags", Some(Value::Array(list))) => Box::new(list.iter().filter_map(|v| {
             let kind = v.get("type").and_then(Value::as_i64).unwrap_or(0);
-            Some(((v.get("tag")?.as_str()?, "", kind), v))
+            Some(((tag_name(v)?, "", kind), v))
         })),
         ("relations", Some(Value::Object(map))) => Box::new(map.iter().flat_map(|(pred, v)| {
             let values = v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice);

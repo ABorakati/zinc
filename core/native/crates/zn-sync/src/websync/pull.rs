@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use zn_db::db::keys::{derive_columns, in_tx, resolve_now_iso};
+use zn_base::annotation::{is_pdf_mark, store_tags};
 use zn_base::error::{CoreError, CoreResult};
 use zn_db::db::attachments::RELATIVE_PREFIX;
 use zn_db::migrations::{ANNOTATION_VERSION_SQL, COLLECTION_VERSION_SQL, ITEM_VERSION_SQL};
@@ -1368,6 +1369,11 @@ fn upsert_annotation(
         c.deferred.insert((EntityType::Annotation, key.to_owned()));
         return Ok(());
     }
+    if local_version(c.db, EntityType::Annotation, key)?.is_some_and(|ours| is_pdf_mark(&ours)) {
+        // Zotero on this computer says what is in the PDF.
+        c.report.skipped += 1;
+        return Ok(());
+    }
     if !c
         .db
         .query_rows(
@@ -1400,6 +1406,7 @@ fn upsert_annotation(
             return Ok(());
         }
     };
+    store_tags(&mut ann);
     ann.remove("parentItem");
     ann.insert("id".to_owned(), Value::String(key.to_owned()));
     ann.insert("dateModified".to_owned(), Value::String(modified.clone()));

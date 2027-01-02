@@ -1474,7 +1474,7 @@ pub struct ReaderView {
     pending_saved_order: Vec<usize>,
     pending_saved_scroll_y: f32,
     pub(crate) annotations: Vec<ReaderAnnotation>,
-    annotation_store: AnnotationStore,
+    pub(crate) annotation_store: AnnotationStore,
     /// Why these annotations may not be changed, `None` when they may.
     pub(crate) annotations_lock: Option<String>,
     /// The last [`AppState::annotations_revision`] taken over, to notice an undo or redo.
@@ -5351,7 +5351,7 @@ impl ReaderView {
                 cx.notify();
             }
             AnnotationPopupAction::StartEditComment(id) => {
-                if self.refuse_locked_annotations(cx) {
+                if self.refuse_locked_annotation(&id, cx) {
                     return;
                 }
                 let existing = self
@@ -5499,7 +5499,7 @@ impl ReaderView {
         self.selected_annotation_id = id.clone();
         if let Some(id) = id
             && is_area
-            && self.annotations_lock.is_none()
+            && !self.is_annotation_locked(&id)
         {
             self.handle_annotation_popup_action(AnnotationPopupAction::StartEditComment(id), cx);
         }
@@ -6083,7 +6083,7 @@ impl ReaderView {
     ) {
         self.push_nav_history();
         self.go_to_page(page_index, cx);
-        if self.annotations_lock.is_some()
+        if self.is_annotation_locked(&ann_id)
             || self.editing_annotation_id.as_deref() == Some(ann_id.as_str())
         {
             return;
@@ -6182,7 +6182,7 @@ impl ReaderView {
     }
 
     fn delete_annotation(&mut self, ann_id: String, cx: &mut Context<Self>) {
-        if self.refuse_locked_annotations(cx) {
+        if self.refuse_locked_annotation(&ann_id, cx) {
             return;
         }
         let before = self
@@ -6218,7 +6218,7 @@ impl ReaderView {
         cx: &mut App,
         edit: impl FnOnce(&mut ReaderAnnotation),
     ) {
-        if self.refuse_locked_annotations(cx) {
+        if self.refuse_locked_annotation(id, cx) {
             return;
         }
         let Some(index) = self.annotations.iter().position(|a| a.id == id) else {
@@ -6238,6 +6238,25 @@ impl ReaderView {
         };
         self.state.update(cx, |state, cx| {
             state.toast(reason, None, ToastKind::Info, cx);
+        });
+        true
+    }
+
+    /// Whether this annotation may not be changed: none here may, or it belongs to the PDF file.
+    pub(crate) fn is_annotation_locked(&self, id: &str) -> bool {
+        self.annotations_lock.is_some() || self.annotation_store.is_pdf_mark(id)
+    }
+
+    /// Say why and return `true` when this annotation may not be changed.
+    fn refuse_locked_annotation(&mut self, id: &str, cx: &mut App) -> bool {
+        if self.refuse_locked_annotations(cx) {
+            return true;
+        }
+        if !self.annotation_store.is_pdf_mark(id) {
+            return false;
+        }
+        self.state.update(cx, |state, cx| {
+            state.toast(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAnnotPartOfPdf), None, ToastKind::Info, cx);
         });
         true
     }
@@ -6293,12 +6312,15 @@ impl ReaderView {
             .annotations
             .iter()
             .filter(|a| a.page_index == page_index && a.annotation_type.eq_ignore_ascii_case("ink"))
+            .filter(|a| !self.annotation_store.is_pdf_mark(&a.id))
             .cloned()
             .collect();
         if before_ink.is_empty() || self.annotations_lock.is_some() {
             return false;
         }
-        if !erase_ink_near(&mut self.annotations, page_index, ux, uy, radius_norm) {
+        let store = &self.annotation_store;
+        let may_erase = |a: &ReaderAnnotation| !store.is_pdf_mark(&a.id);
+        if !erase_ink_near(&mut self.annotations, page_index, ux, uy, radius_norm, may_erase) {
             return false;
         }
         let changes: Vec<(Option<serde_json::Value>, Option<serde_json::Value>)> = before_ink
@@ -6461,6 +6483,12 @@ impl ReaderView {
             annotation.comment = comment.to_owned();
         });
         cx.notify();
+    }
+
+    /// Test hook: a click in the annotation card.
+    #[doc(hidden)]
+    pub fn annotation_action_for_test(&mut self, action: AnnotationPopupAction, cx: &mut Context<Self>) {
+        self.handle_annotation_popup_action(action, cx);
     }
 
     pub fn delete_annotation_for_test(&mut self, id: &str, cx: &mut Context<Self>) {

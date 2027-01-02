@@ -20,6 +20,7 @@ zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 # Pages of file types that installed extensions open (DjVu, ...): `plugin_pages`.
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
+zn-base.workspace = true
 zn-db.workspace = true
 zn-connector.workspace = true
 zn-pdf-annot.workspace = true

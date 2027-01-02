@@ -6,6 +6,7 @@
 
 use super::rules::{self, Act, Found, Old};
 use super::*;
+use zn_base::annotation::is_pdf_mark;
 use zn_base::schema::{canonical_field, has_field};
 
 /// What to do with copies that exist already.
@@ -220,7 +221,7 @@ impl Copier<'_> {
             let same = |old: &&Value| old["id"] == key.as_str() || place(old) == place(&annotation);
             match known.iter().find(same) {
                 None => new.push(annotation),
-                Some(old) if *update == Update::Overwrite => {
+                Some(old) if *update == Update::Overwrite && !old.as_object().is_some_and(is_pdf_mark) => {
                     annotation["id"] = old["id"].clone();
                     if let Some(annotation) = annotation.as_object_mut() {
                         annotation.remove("version");

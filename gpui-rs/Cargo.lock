@@ -12150,6 +12150,7 @@ dependencies = [
  "ureq",
  "vello",
  "wgpu 30.0.2",
+ "zn-base",
  "zn-connector",
  "zn-db",
  "zn-gpu-lock",

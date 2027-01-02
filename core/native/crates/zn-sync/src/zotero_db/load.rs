@@ -271,7 +271,7 @@ fn load_chunk(
     })
     .collect();
     let anns: HashMap<i64, SqlRow> = q(
-        "SELECT itemID, parentItemID, type, authorName, text, comment, color, pageLabel, sortIndex, position FROM itemAnnotations WHERE itemID IN ({IDS})",
+        "SELECT itemID, parentItemID, type, authorName, text, comment, color, pageLabel, sortIndex, position, isExternal FROM itemAnnotations WHERE itemID IN ({IDS})",
     )?
     .into_iter()
     .filter_map(|r| r.get_i64("itemID").map(|id| (id, r)))
@@ -365,6 +365,7 @@ fn load_chunk(
                     position: an_row.get_str("position").unwrap_or("").to_owned(),
                     tags: tag_list,
                     date_modified: to_iso(Some(&date_modified)),
+                    is_external: an_row.get_i64("isExternal") == Some(1),
                 },
                 parent_id: an_row.get_i64("parentItemID").unwrap_or(0),
                 parent_key: p_key.clone(),

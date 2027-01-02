@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
+use zn_base::annotation::{retag, store_tags, tag_name, tag_names};
 use zn_base::schema::{field_for, get_schema};
 use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
 use zn_base::util::netguard::{
@@ -32,7 +33,7 @@ use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime
 use zn_cite_runtime::{CiteRuntime, CiteSessionKey, resolve_style_xml, search_styles};
 use zn_doc_cite::html_to_rtf;
 use zn_connector::references::sources::parse_iso_ms;
-use zn_db::db::annotations::upsert_annotations;
+use zn_db::db::annotations::{assert_annotation_writable, upsert_annotations};
 use zn_db::db::attachments::{
     content_rank, get_attachment_with_base, pick_primary, require_attachment,
 };
@@ -2543,11 +2544,7 @@ fn annotation_record(
         .or_else(|| millis(row.get_str("date_modified")))
         .unwrap_or(0);
     let external = field(&data, "isExternal").as_bool() == Some(true);
-    let tags: Vec<Value> = field(&data, "tags")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.as_str().or_else(|| t.get("name")?.as_str()))
+    let tags: Vec<Value> = tag_names(&data)
         .map(|name| json!({ "name": name, "color": null }))
         .collect();
     Ok(json!({
@@ -2655,12 +2652,8 @@ fn annotation_kind(value: &Value) -> HostResult<&str> {
 }
 
 fn tag_list(value: &Value) -> HostResult {
-    Ok(Value::Array(
-        strings(value, "tags")?
-            .into_iter()
-            .map(|name| json!({ "name": name }))
-            .collect(),
-    ))
+    let names = strings(value, "tags")?;
+    Ok(retag(None, names.iter().map(String::as_str)))
 }
 
 fn create_annotations(db: &dyn SqlBackend, args: &[Value]) -> HostResult {
@@ -2764,6 +2757,7 @@ fn update_annotations(db: &dyn SqlBackend, args: &[Value]) -> HostResult {
             };
             let attachment = row.get_str("attachment_key").unwrap_or("").to_owned();
             assert_item_writable(db, &attachment)?;
+            assert_annotation_writable(db, key)?;
             let mut data: Map<String, Value> =
                 serde_json::from_str(row.get_str("data").unwrap_or("{}"))?;
             if set.contains_key("type")
@@ -2777,7 +2771,13 @@ fn update_annotations(db: &dyn SqlBackend, args: &[Value]) -> HostResult {
                     "only highlight and underline can be switched",
                 ));
             }
+            let tags = set.get("tags").and_then(Value::as_array).map(|tags| {
+                // A tag that stays is still automatic if it was.
+                retag(data.get("tags"), tags.iter().filter_map(tag_name))
+            });
             data.extend(set.clone());
+            data.extend(tags.map(|tags| ("tags".to_owned(), tags)));
+            store_tags(&mut data);
             data.insert("dateModified".to_owned(), json!(now));
             db.execute(
                 "UPDATE annotations SET data = ?, date_modified = ? WHERE key = ?",
@@ -2813,6 +2813,7 @@ fn remove_annotations(db: &dyn SqlBackend, args: &[Value]) -> HostResult {
                 continue;
             };
             assert_item_writable(db, attachment)?;
+            assert_annotation_writable(db, key)?;
             db.execute("DELETE FROM annotations WHERE key = ?", &[sql(key)])?;
             attachments.insert(attachment.to_owned());
         }
@@ -5615,6 +5616,37 @@ mod tests {
             .unwrap();
         assert_eq!(found[0]["comment"], "changed");
         assert_eq!(found[1], Value::Null);
+        // Tags that an older version stored as zotero.org writes them, and a mark of the PDF itself.
+        let db = RusqliteBackend::open_existing(&host.dir.join("library.sqlite").to_string_lossy()).unwrap();
+        db.execute(
+                r#"UPDATE annotations SET data = json_set(data, '$.tags', json('[{"tag":"auto","type":1},{"tag":"old"}]'))"#,
+                &[],
+            )
+            .unwrap();
+        let own = json!({
+            "key": "ANNO0002", "kind": "highlight", "isExternal": true, "tags": [],
+            "position": { "pageIndex": 0, "rects": [[1.0, 2.0, 3.0, 4.0]], "nextPageRects": [], "paths": [] },
+        });
+        host.call("annotations", "create-annotations", json!([attachment, [own]])).unwrap();
+        let commented = host
+            .call("annotations", "update-annotations", json!([1, [{ "key": "ANNO0001", "comment": "again" }]]))
+            .unwrap();
+        assert_eq!(
+            commented[0]["tags"],
+            json!([{ "name": "auto", "color": null }, { "name": "old", "color": null }])
+        );
+        host.call("annotations", "update-annotations", json!([1, [{ "key": "ANNO0001", "tags": ["auto", "new"] }]]))
+            .unwrap();
+        let rows = db.query_rows("SELECT data FROM annotations WHERE key = 'ANNO0001'", &[]).unwrap();
+        let stored: Value = serde_json::from_str(rows[0].get_str("data").unwrap()).unwrap();
+        assert_eq!(stored["tags"], json!([{ "name": "auto", "type": 1 }, { "name": "new" }]));
+        for (call, args) in [
+            ("update-annotations", json!([1, [{ "key": "ANNO0002", "comment": "mine" }]])),
+            ("remove-annotations", json!([1, ["ANNO0002"]])),
+        ] {
+            assert_eq!(host.call("annotations", call, args).unwrap_err()["tag"], "read-only");
+        }
+        db.execute("DELETE FROM annotations WHERE key = 'ANNO0002'", &[]).unwrap();
         let refused = host
             .call(
                 "library",

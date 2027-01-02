@@ -5,7 +5,7 @@ use zn_base::error::CoreResult;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::annotations::{
-    delete_annotations, embedded_annotation_key, get_annotations, new_annotation_key,
+    delete_annotations, embedded_annotation_key, get_annotations, move_annotations, new_annotation_key,
     upsert_annotations,
 };
 use zn_db::db::items::{create_item, CreateItemOptions};
@@ -253,22 +253,34 @@ impl AppState {
         upserts: &[Value],
         deletes: &[String],
     ) -> Result<(), String> {
+        self.save_and_index_annotations(attachment_key, upserts, deletes, false)
+    }
+
+    fn save_and_index_annotations(
+        &mut self,
+        attachment_key: &str,
+        upserts: &[Value],
+        deletes: &[String],
+        pages_moved: bool,
+    ) -> Result<(), String> {
         if upserts.is_empty() && deletes.is_empty() {
             return Ok(());
         }
-        self.write_reader_annotations(attachment_key, upserts, deletes)?;
+        self.write_reader_annotations(attachment_key, upserts, deletes, pages_moved)?;
         self.reindex_item(attachment_key);
         self.services.acknowledge_db_self_write();
         Ok(())
     }
 
     /// The reader's save: the rows are written at once, search follows when the edits pause.
+    /// `pages_moved`: pages were removed or renumbered, which moves the PDF's own annotations too.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     pub fn autosave_reader_annotations(
         &mut self,
         attachment_key: &str,
         upserts: &[Value],
         deletes: &[String],
+        pages_moved: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         // An in-memory library has no second connection to index with.
@@ -287,12 +299,12 @@ impl AppState {
                     ],
                 )
                 .map_err(|error| error.to_string())?;
-            self.write_reader_annotations(attachment_key, upserts, deletes)?;
+            self.write_reader_annotations(attachment_key, upserts, deletes, pages_moved)?;
             self.services.acknowledge_db_self_write();
             self.index_annotations_later(attachment_key, cx);
             return Ok(());
         }
-        self.save_reader_annotations(attachment_key, upserts, deletes)
+        self.save_and_index_annotations(attachment_key, upserts, deletes, pages_moved)
     }
 
     /// Index the attachment now if edits are still waiting, as when its reader closes.
@@ -308,9 +320,14 @@ impl AppState {
         attachment_key: &str,
         upserts: &[Value],
         deletes: &[String],
+        pages_moved: bool,
     ) -> Result<(), String> {
         if self.reader_annotations_lock(attachment_key).is_some() {
             return Err(self.read_only_save_error());
+        }
+        if pages_moved {
+            return move_annotations(&*self.db, attachment_key, upserts, deletes)
+                .map_err(|error| error.to_string());
         }
         if !upserts.is_empty() {
             upsert_annotations(&*self.db, attachment_key, upserts)

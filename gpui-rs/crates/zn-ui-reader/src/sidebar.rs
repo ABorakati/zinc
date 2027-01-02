@@ -1358,6 +1358,8 @@ fn render_annotations_body(
                     for &(idx, ann) in filtered.iter().skip(range.start).take(range.len()) {
                         let target_page = ann.page_index;
                         let ann_id = ann.id.clone();
+                        let part_of_pdf = view.annotation_store.is_pdf_mark(&ann.id);
+                        let locked = locked || part_of_pdf;
                         let bar_color = parse_hex_color(&ann.color).unwrap_or(theme.amber);
                         let type_icon = match ann.annotation_type.as_str() {
                             "note" => "sticky-note",
@@ -1676,6 +1678,14 @@ fn render_annotations_body(
                         }));
 
                         content = content.child(tags_row);
+                        if part_of_pdf {
+                            content = content.child(
+                                div()
+                                    .text_size(px(10. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAnnotPartOfPdf)),
+                            );
+                        }
 
                         if is_tagging && !locked {
                             let mut picker = div()

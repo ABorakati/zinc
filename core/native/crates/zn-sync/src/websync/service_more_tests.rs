@@ -939,3 +939,183 @@ fn a_local_file_the_server_lacks_is_uploaded_once() {
     r.sync_now(&spy);
     assert_eq!(file_posts(&spy), first, "the file was uploaded again");
 }
+
+// ---------------------------------------------------------------------------------------------
+// annotations
+// ---------------------------------------------------------------------------------------------
+
+impl Rig {
+    /// A library that has received a PDF and highlights from zotero.org.
+    fn with_highlights(name: &str, highlights: &[(&str, Value)]) -> Self {
+        let r = Self::new(name);
+        r.connect();
+        r.put("item", "PDFATT01", json!({ "itemType": "attachment", "linkMode": "imported_url", "contentType": "application/pdf" }));
+        for (key, tags) in highlights {
+            r.put("item", key, json!({
+                "itemType": "annotation", "parentItem": "PDFATT01", "annotationType": "highlight",
+                "annotationText": "quoted", "annotationComment": "", "annotationColor": "#ffd400",
+                "annotationPageLabel": "1", "annotationSortIndex": "00000|000412|00172", "annotationAuthorName": "",
+                "annotationPosition": "{\"pageIndex\":0,\"rects\":[[72,604.123,301.457,616.891]]}", "tags": tags
+            }));
+        }
+        r.pull(&r.http);
+        r.svc.set_options(&r.db, Some(true), None).unwrap();
+        assert_eq!(r.status().last_error, None);
+        r
+    }
+
+    fn annotation(&self, key: &str) -> Value {
+        let rows = self.db.query_rows("SELECT data FROM annotations WHERE key = ?", &[SqlValue::Text(key.to_owned())]);
+        serde_json::from_str(rows.unwrap()[0].get_str("data").unwrap()).unwrap()
+    }
+
+    fn set_annotation(&self, key: &str, path: &str, value: Value) {
+        self.db
+            .execute(
+                "UPDATE annotations SET data = json_set(data, ?, json(?)) WHERE key = ?",
+                &[SqlValue::Text(path.to_owned()), SqlValue::Text(value.to_string()), SqlValue::Text(key.to_owned())],
+            )
+            .unwrap();
+    }
+
+    fn server_tags(&self, key: &str) -> Value {
+        self.server_object("item", key).unwrap().1["tags"].clone()
+    }
+}
+
+#[test]
+fn the_tags_of_an_annotation_have_one_form_here_and_another_on_zotero_org() {
+    let r = Rig::with_highlights("ann-forms", &[("MARK0001", json!([{ "tag": "auto", "type": 1 }, { "tag": "mine" }]))]);
+    assert_eq!(r.annotation("MARK0001")["tags"], json!([{ "name": "auto", "type": 1 }, { "name": "mine" }]));
+
+    r.set_annotation("MARK0001", "$.tags", json!([{ "name": "auto", "type": 1 }, { "name": "new" }]));
+    r.push(&r.http);
+    assert_eq!(r.status().last_error, None);
+    assert_eq!(r.server_tags("MARK0001"), json!([{ "tag": "auto", "type": 1 }, { "tag": "new" }]));
+}
+
+/// Only the edited one of many that an older version stored is sent.
+#[test]
+fn tags_in_the_old_form_are_no_change() {
+    let keys: Vec<String> = (0..60).map(|i| format!("MARK00{i:02}")).collect();
+    let tags = json!([{ "tag": "auto", "type": 1 }, { "tag": "mine" }]);
+    let all: Vec<(&str, Value)> = keys.iter().map(|key| (key.as_str(), tags.clone())).collect();
+    let r = Rig::with_highlights("ann-old", &all);
+    r.db.execute_batch("INSERT INTO sync_flags(name) VALUES('suppress')").unwrap();
+    for key in &keys {
+        r.set_annotation(key, "$.tags", tags.clone());
+    }
+    r.db.execute_batch("DELETE FROM sync_flags").unwrap();
+
+    let spy = Spy::new(&r.http);
+    r.sync_now(&spy);
+    assert!(spy.writes().is_empty());
+
+    // An edit of every one that leaves the tags alone but writes them in the new form.
+    for key in &keys {
+        r.set_annotation(key, "$.tags", json!([{ "name": "mine" }, { "name": "auto", "type": 1 }]));
+    }
+    r.sync_now(&spy);
+    assert_eq!(r.status().last_error, None);
+    assert!(spy.writes().is_empty(), "the same tags in another form");
+    assert!(r.outbox_of(USER_LIBRARY).is_empty());
+}
+
+#[test]
+fn a_tag_given_elsewhere_joins_one_given_here() {
+    let r = Rig::with_highlights("ann-both", &[("MARK0001", json!([{ "tag": "first" }]))]);
+    r.set_annotation("MARK0001", "$.tags", json!([{ "name": "first" }, { "name": "here" }]));
+    let mut there = r.server_object("item", "MARK0001").unwrap().1;
+    there.insert("tags".into(), json!([{ "tag": "first" }, { "tag": "there", "type": 1 }]));
+    r.put("item", "MARK0001", Value::Object(there));
+    r.sync_now(&r.http);
+    assert_eq!(r.status().last_error, None);
+    let names = |tags: &Value, field: &str| -> HashSet<String> {
+        tags.as_array().unwrap().iter().map(|tag| tag[field].as_str().unwrap().to_owned()).collect()
+    };
+    let all: HashSet<String> = ["first", "here", "there"].map(str::to_owned).into();
+    assert_eq!(names(&r.server_tags("MARK0001"), "tag"), all);
+    assert_eq!(names(&r.annotation("MARK0001")["tags"], "name"), all);
+}
+
+#[test]
+fn annotations_of_the_pdf_are_not_for_zotero_org() {
+    let r = Rig::with_highlights("ann-external", &[]);
+    let mark = json!({
+        "id": "MARK0001", "type": "highlight", "color": "#ffd400", "sortIndex": "00000|000001|00001",
+        "position": { "pageIndex": 0, "rects": [[1, 2, 3, 4]] }, "tags": [], "isExternal": true
+    });
+    zn_db::db::annotations::upsert_annotations(&r.db, "PDFATT01", &[mark]).unwrap();
+    r.sync_now(&r.http);
+    assert_eq!(r.status().last_error, None);
+    assert!(r.server_object("item", "MARK0001").is_none());
+    assert!(r.outbox_of(USER_LIBRARY).is_empty(), "and nothing waits");
+    assert_eq!(r.annotation("MARK0001")["isExternal"], true);
+}
+
+impl Rig {
+    /// Stores the tags of an annotation as an older version did, without telling anyone.
+    fn old_tags(&self, key: &str, tags: Value) {
+        self.db.execute_batch("INSERT INTO sync_flags(name) VALUES('suppress')").unwrap();
+        self.set_annotation(key, "$.tags", tags);
+        self.db.execute_batch("DELETE FROM sync_flags").unwrap();
+    }
+
+    /// The first start after an update from an older version.
+    fn update_zinc(&self) {
+        self.db.execute_batch("DELETE FROM meta WHERE name = 'annotation_tags_mended'").unwrap();
+        self.start_zinc();
+    }
+
+    fn start_zinc(&self) {
+        zn_db::migrations::migrate(&self.db, ":memory:", Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn tags_that_an_older_version_dropped_come_back_while_the_edit_is_not_sent() {
+    let tags = json!([{ "tag": "auto", "type": 1 }, { "tag": "mine" }]);
+    let r = Rig::with_highlights("ann-dropped", &[("MARK0001", tags.clone())]);
+    r.old_tags("MARK0001", tags.clone());
+    // What the old reader wrote for a new comment and a new tag.
+    r.set_annotation("MARK0001", "$.comment", json!("note"));
+    r.set_annotation("MARK0001", "$.tags", json!([{ "name": "new" }]));
+
+    r.update_zinc();
+    r.sync_now(&r.http);
+
+    assert_eq!(r.status().last_error, None);
+    let all = json!([{ "tag": "auto", "type": 1 }, { "tag": "mine" }, { "tag": "new" }]);
+    let mut there = r.server_tags("MARK0001");
+    there.as_array_mut().unwrap().sort_by_key(|tag| tag["tag"].to_string());
+    assert_eq!(there, all);
+
+    // Once mended, a tag that is taken away stays away.
+    r.set_annotation("MARK0001", "$.tags", json!([{ "name": "mine" }]));
+    r.start_zinc();
+    r.sync_now(&r.http);
+    assert_eq!(r.server_tags("MARK0001"), json!([{ "tag": "mine" }]));
+}
+
+#[test]
+fn a_tag_that_an_older_version_never_sent_is_sent_and_others_are_not() {
+    let keys = ["MARK0001", "MARK0002", "MARK0003"];
+    let r = Rig::with_highlights("ann-unsent", &keys.map(|key| (key, json!([]))));
+    r.old_tags("MARK0001", json!([{ "name": "given here" }]));
+    // From Zotero on this computer, which sends its tags itself.
+    r.old_tags("MARK0002", json!([{ "name": "from Zotero" }]));
+    r.db.execute_batch(
+        "INSERT INTO sync_flags(name) VALUES('suppress');
+         UPDATE annotations SET data = json_remove(data, '$.version') WHERE key = 'MARK0002';
+         DELETE FROM sync_flags;",
+    )
+    .unwrap();
+
+    r.update_zinc();
+    assert_eq!(r.outbox_of(USER_LIBRARY), ["annotation:MARK0001:upsert"]);
+    r.sync_now(&r.http);
+
+    assert_eq!(r.status().last_error, None);
+    assert_eq!(r.server_tags("MARK0001"), json!([{ "tag": "given here" }]));
+    assert!(r.outbox_of(USER_LIBRARY).is_empty());
+}
