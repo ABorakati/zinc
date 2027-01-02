@@ -3930,8 +3930,10 @@
       "one": "{total} item · {selected} selected",
       "other": "{total} items · {selected} selected"
     },
+    "status.local_zotero": "Local Zotero",
     "status.offline": "Offline",
     "status.sync_error": "Sync error",
+    "status.sync_named": "{name}: {state}",
     "status.syncing": "Syncing…",
     "status.syncing_percent": "Syncing… {percent}%",
     "status.indexing_percent": "Indexing… {percent}%",

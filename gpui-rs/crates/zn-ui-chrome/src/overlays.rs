@@ -5091,7 +5091,7 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (sync_state, username, file_storage, sync_conflicts, active_policy, progress, finished_at) = {
+        let (sync_state, username, file_storage, sync_conflicts, active_policy, progress, finished_at, local) = {
             let st = self.state.read(cx);
             (
                 st.sync_status.clone(),
@@ -5101,6 +5101,7 @@ impl OverlayHostView {
                 st.zotero_sync_account().settings.conflicts,
                 st.web_sync.progress().map(|p| p.label.clone()),
                 last_synced_at(st),
+                local_sync_label(st, notifications_now_ms()),
             )
         };
 
@@ -5462,6 +5463,25 @@ impl OverlayHostView {
                                     .child(last_sync_display),
                             ),
                     )
+                    .children(local.map(|local| {
+                        div()
+                            .debug_selector(|| "sync-status-local".into())
+                            .flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(tr(MsgId::SettingsGrpZoteroLocal)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(local),
+                            )
+                    }))
                     .child(
                         div()
                             .flex()
@@ -7918,17 +7938,35 @@ fn file_storage_label(settings: &zn_ui_state::ZoteroSyncSettings) -> String {
     }
 }
 
-/// When the library last synced, as the UTC time it recorded: with zotero.org when it did in this
-/// session, otherwise with Zotero on this computer.
+/// When the library last synced, as the UTC time it recorded: with zotero.org when an account is
+/// connected, otherwise with Zotero on this computer.
 fn last_synced_at(st: &AppState) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    if !st.zotero_sync_account().key_set {
         let local = st.zotero_local_view();
-        if local.on && st.web_sync.last_finished_at().is_none() {
+        if local.on {
             return local.status.last_read_at;
         }
     }
     st.web_sync.last_finished_at().map(str::to_owned)
+}
+
+/// How the sync with Zotero on this computer stands, when it has a line of its own: beside an
+/// account on zotero.org.
+fn local_sync_label(st: &AppState, now_ms: i64) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if st.zotero_sync_account().key_set {
+        let local = st.zotero_local_view();
+        if local.on {
+            return Some(if local.status.last_error.is_some() && !local.status.busy {
+                tr(MsgId::StatusSyncError).to_string()
+            } else {
+                last_synced_label(local.status.busy, local.status.last_read_at.as_deref(), now_ms)
+            });
+        }
+    }
+    let _ = (st, now_ms);
+    None
 }
 
 /// The "Last synced" value. A running sync has no time yet; a failed one keeps the time of the

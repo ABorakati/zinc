@@ -22,7 +22,7 @@ use gpui::Context;
 use zn_base::traits::HttpBackend;
 use zn_services::{FullSyncSummary, ZoteroSyncConfig};
 
-use crate::types::{SyncPartner, SyncState, ToastKind};
+use crate::types::{SyncActivity, SyncActivityState, SyncPartner, SyncState, ToastKind};
 
 use super::AppState;
 use super::sync_account::{SyncFileStorage, SyncFilesMode};
@@ -246,6 +246,8 @@ pub struct WebSyncTracker {
     sync_db_path: Option<String>,
     last_summary: Option<FullSyncSummary>,
     last_error: Option<WebSyncError>,
+    /// Why the last sync did not finish or left something out. The next one clears it.
+    pub(super) problem: Option<String>,
     /// UTC time (ISO 8601) the last successful sync finished.
     last_finished_at: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
@@ -512,15 +514,27 @@ impl AppState {
         self.web_sync.first_items_message()
     }
 
-    /// The last sync with zotero.org could not reach it, which is no fault of the library.
-    pub fn zotero_org_is_offline(&self) -> bool {
+    /// The syncs that work right now or have a problem: with zotero.org, and with Zotero on this
+    /// computer.
+    pub fn sync_activities(&self) -> impl Iterator<Item = SyncActivity> + use<> {
+        let web = &self.web_sync;
+        let org = if web.running {
+            let percent = web.progress.as_ref().and_then(|p| p.percent);
+            let step = web.progress.as_ref().map(|p| p.label.clone());
+            Some((SyncActivityState::Running { percent }, step))
+        } else {
+            web.problem.as_ref().map(|problem| {
+                let offline = web.last_error.as_ref().is_some_and(|e| e.kind == WebSyncErrorKind::Offline);
+                let state = if offline { SyncActivityState::Offline } else { SyncActivityState::Failed };
+                (state, Some(problem.clone()))
+            })
+        };
+        let org = org.map(|(state, detail)| SyncActivity { partner: SyncPartner::ZoteroOrg, state, detail });
         #[cfg(not(target_arch = "wasm32"))]
-        if self.zotero_local_is_on() && !self.syncs_with_zotero_org() {
-            return false;
-        }
-        self.web_sync
-            .last_error()
-            .is_some_and(|error| error.kind == WebSyncErrorKind::Offline)
+        let local = self.zotero_local_activity();
+        #[cfg(target_arch = "wasm32")]
+        let local = None;
+        org.into_iter().chain(local)
     }
 
     /// Ask the running sync to stop at its next request. Changes already applied stay.
@@ -1054,6 +1068,7 @@ mod native {
                 .query_rows("SELECT 1 FROM items LIMIT 1", &[])
                 .is_ok_and(|rows| rows.is_empty());
             self.web_sync.last_error = None;
+            self.web_sync.problem = None;
             self.web_sync.cancel = Some(cancel);
             self.web_sync.status_before =
                 Some(std::mem::replace(&mut self.sync_status, SyncState::Syncing));
@@ -1227,7 +1242,9 @@ mod native {
                         self.show_zotero_local_problem();
                     }
                     if automatic && same_library && incomplete {
-                        self.sync_status = SyncState::Error(format!("{title}. {details}"));
+                        let problem = format!("{title}. {details}");
+                        self.web_sync.problem = Some(problem.clone());
+                        self.sync_status = SyncState::Error(problem);
                     }
                     // New conflicts wait for the person's decision, so they are always announced.
                     if automatic && !has_conflicts {
@@ -1264,10 +1281,12 @@ mod native {
                     if error.kind == WebSyncErrorKind::Offline {
                         error.detail = Some("Zinc will try again by itself.".to_owned());
                     }
+                    self.web_sync.problem = Some(error.to_string());
                     self.sync_status = SyncState::Error(error.to_string());
                     self.web_sync.last_error = Some(error);
                 }
                 Err(error) => {
+                    self.web_sync.problem = Some(error.to_string());
                     self.sync_status = SyncState::Error(error.to_string());
                     self.toast(
                         zn_i18n::t(zn_i18n::MsgId::ToastSyncZoteroErr).to_string(),

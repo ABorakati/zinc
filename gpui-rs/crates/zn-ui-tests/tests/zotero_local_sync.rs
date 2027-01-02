@@ -213,12 +213,12 @@ fn seed_lookups(db: &RusqliteBackend) {
 }
 
 /// A throwaway Zotero data folder: `zotero.sqlite` (generated here) and `storage/`.
-struct ZoteroDir {
+pub(crate) struct ZoteroDir {
     dir: PathBuf,
 }
 
 impl ZoteroDir {
-    fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "zn-zotero-local-{label}-{}-{n}",
@@ -233,7 +233,7 @@ impl ZoteroDir {
         me
     }
 
-    fn path(&self) -> String {
+    pub(crate) fn path(&self) -> String {
         self.dir.to_string_lossy().into_owned()
     }
 

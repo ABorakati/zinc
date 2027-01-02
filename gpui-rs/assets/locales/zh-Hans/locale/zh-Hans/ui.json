@@ -229,6 +229,8 @@
     "status.syncing": "正在同步…",
     "status.syncing_percent": "正在同步… {percent}%",
     "status.indexing_percent": "正在索引… {percent}%",
+    "status.sync_named": "{name}：{state}",
+    "status.local_zotero": "本机 Zotero",
     "status.offline": "离线",
     "status.sync_error": "同步出错",
     "status.citations_stopped": "引文未更新",

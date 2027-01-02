@@ -1243,6 +1243,23 @@ pub enum SyncPartner {
     LocalZotero,
 }
 
+/// What one of the syncs is doing, for the status bar. One that has nothing to do has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncActivity {
+    pub partner: SyncPartner,
+    pub state: SyncActivityState,
+    /// The current step, or what went wrong.
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncActivityState {
+    Running { percent: Option<u8> },
+    /// zotero.org could not be reached, which is no fault of the library.
+    Offline,
+    Failed,
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveDialog {
     NewCollection {

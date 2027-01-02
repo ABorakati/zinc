@@ -437,6 +437,8 @@ define_messages! {
     StatusSyncing => { key: "status.syncing", en: "Syncing…" },
     StatusSyncingPercent => { key: "status.syncing_percent", en: "Syncing… {percent}%", args: ["percent"] },
     StatusIndexingPercent => { key: "status.indexing_percent", en: "Indexing… {percent}%", args: ["percent"] },
+    StatusSyncNamed => { key: "status.sync_named", en: "{name}: {state}", args: ["name", "state"] },
+    StatusLocalZotero => { key: "status.local_zotero", en: "Local Zotero" },
     StatusOffline => { key: "status.offline", en: "Offline" },
     StatusSyncError => { key: "status.sync_error", en: "Sync error" },
     StatusCitationsStopped => { key: "status.citations_stopped", en: "Citations not updated" },

@@ -29,7 +29,7 @@ use zn_ui_settings::SettingsView;
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, DragSectionPayload, GlobalKey,
     ItemSection, MenuAction, SectionDestination, ShortcutRegistry, SplitTabOrientation,
-    SplitTabPane, StandaloneBibStatus, SyncState, TabSplitState, ToastKind,
+    SplitTabPane, StandaloneBibStatus, SyncActivity, SyncActivityState, SyncFileStorage, SyncPartner, TabSplitState, ToastKind,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::TraceSpan;
@@ -3816,7 +3816,6 @@ impl ZincApp {
         total_items: i64,
         selected_count: usize,
         services_connected: bool,
-        sync_status: &SyncState,
         viewport_w: f32,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -3834,7 +3833,9 @@ impl ZincApp {
             1280.0
         };
         let show_layout_label = eff_w >= 640.0;
-        let show_sync_label = eff_w >= 500.0;
+        let syncs: Vec<SyncActivity> = self.state.read(cx).sync_activities().collect();
+        // Two syncs at a time need more room.
+        let show_sync_label = eff_w >= if syncs.len() > 1 { 760.0 } else { 560.0 };
         let show_conn_label = eff_w >= 560.0;
         let tight = eff_w < 500.0;
 
@@ -3923,29 +3924,41 @@ impl ZincApp {
                     ))
             });
 
-        let sync_progress = self.state.read(cx).web_sync.progress().cloned();
-        let offline = self.state.read(cx).zotero_org_is_offline();
-        let sync_pill = match sync_status {
-            SyncState::Syncing => {
-                let label = match sync_progress.as_ref().and_then(|p| p.percent) {
-                    Some(percent) => tf(
+        // One for each sync, and only while it works or has a problem.
+        let sync_pills: Vec<_> = syncs.into_iter().map(|sync| {
+            let (state_label, sync_color) = match sync.state {
+                SyncActivityState::Running { percent: Some(percent) } => (
+                    tf(
                         MsgId::StatusSyncingPercent,
                         &[("percent", Arg::Int(i64::from(percent)))],
                     ),
-                    None => tr(MsgId::StatusSyncing),
-                };
-                Some((label, theme.primary_deep))
-            }
-            SyncState::Error(_) if offline => {
-                Some((tr(MsgId::StatusOffline), theme.muted_foreground))
-            }
-            SyncState::Error(_) => Some((tr(MsgId::StatusSyncError), theme.destructive)),
-            SyncState::Idle | SyncState::Synced(_) => None,
-        }
-        .map(|(sync_label, sync_color)| {
+                    theme.primary_deep,
+                ),
+                SyncActivityState::Running { percent: None } => {
+                    (tr(MsgId::StatusSyncing), theme.primary_deep)
+                }
+                SyncActivityState::Offline => (tr(MsgId::StatusOffline), theme.muted_foreground),
+                SyncActivityState::Failed => (tr(MsgId::StatusSyncError), theme.destructive),
+            };
+            let (id, symbol, name) = match sync.partner {
+                SyncPartner::LocalZotero => {
+                    ("status-sync-local-pill", "database", tr(MsgId::StatusLocalZotero))
+                }
+                SyncPartner::ZoteroOrg => {
+                    let settings = self.state.read(cx).zotero_sync_account().settings;
+                    let webdav = settings.file_storage == SyncFileStorage::WebDav
+                        && !settings.webdav_url.is_empty();
+                    let name = if webdav { "zotero.org / WebDAV" } else { "zotero.org" };
+                    ("status-sync-pill", "cloud", name.into())
+                }
+            };
+            let sync_label = tf(
+                MsgId::StatusSyncNamed,
+                &[("name", Arg::Text(&name)), ("state", Arg::Text(&state_label))],
+            );
             let mut pill = div()
-                .id("status-sync-pill")
-                .debug_selector(|| "status-sync-pill".into())
+                .id(id)
+                .debug_selector(move || id.into())
                 .flex_row_dir(theme.dir)
                 .h(px(18.))
                 .items_center()
@@ -3960,12 +3973,16 @@ impl ZincApp {
                         cx.notify();
                     });
                 }))
-                .child(icon("refresh-cw", 11., sync_color));
-            if let Some(progress) = sync_progress {
-                let line = SharedString::from(progress.label);
-                pill =
-                    pill.tooltip(move |_window, cx| cx.new(|_| StatusTooltip(line.clone())).into());
-            }
+                .child(icon(symbol, 11., sync_color));
+            // Without room for the text, pointing at the symbol says which sync it is.
+            let line = match sync.detail {
+                Some(detail) => tf(
+                    MsgId::StatusSyncNamed,
+                    &[("name", Arg::Text(&name)), ("state", Arg::Text(&detail))],
+                ),
+                None => sync_label.clone(),
+            };
+            pill = pill.tooltip(move |_window, cx| cx.new(|_| StatusTooltip(line.clone())).into());
             if show_sync_label {
                 let drawn = sync_label.clone();
                 pill = pill.child(
@@ -3978,7 +3995,7 @@ impl ZincApp {
                 );
             }
             pill
-        });
+        }).collect();
 
         // The message of the search index can be closed while it goes on.
         let index_pill = self.state.read(cx).fulltext_index_percent().map(|percent| {
@@ -4180,7 +4197,7 @@ impl ZincApp {
                     .gap(px(if tight { 4. } else { 6. }))
                     .children(update_pill)
                     .child(conn_pill)
-                    .when_some(sync_pill, |d, pill| d.child(pill))
+                    .children(sync_pills)
                     .children(index_pill)
                     .children(watch_pill)
                     // Notification bell: unread count, opens the tray of past toasts
@@ -5029,7 +5046,6 @@ impl ZincApp {
             total_items,
             selected_count,
             services_connected,
-            sync_status,
             standalone_bib,
         ) = {
             let st = self.state.read(cx);
@@ -5055,7 +5071,6 @@ impl ZincApp {
                 st.total_items,
                 st.selected_keys.len(),
                 st.service_status.connector_running || st.service_status.mcp_enabled,
-                st.sync_status.clone(),
                 st.standalone_bib_status(),
             )
         };
@@ -5518,7 +5533,6 @@ impl ZincApp {
             total_items,
             selected_count,
             services_connected,
-            &sync_status,
             viewport_w,
             &theme,
             cx,

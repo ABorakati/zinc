@@ -127,7 +127,7 @@ You start the first sync of a library yourself, with **Sync now**. After that, w
 
 For the changes on zotero.org, Zinc keeps a connection open to `stream.zotero.org`, as Zotero does. If your network blocks it, or reaches the internet only through a proxy, the other syncs go on as usual.
 
-Automatic syncs show no messages, except when a conflict needs your decision. While one runs, the status bar shows **Syncing…**. If Zinc cannot reach zotero.org, the status bar shows **Offline** and Zinc tries again after 1 minute, then after 2, 4 and so on, up to 30 minutes. **Sync now** tries at once. If a sync fails for another reason, the status bar shows **Sync error**; click it for the details.
+Automatic syncs show no messages, except when a conflict needs your decision. While one runs, the status bar shows **zotero.org: Syncing…**, or **zotero.org / WebDAV: Syncing…** when your files are on a WebDAV server. The sync with Zotero on this computer has its own place, **Local Zotero: Syncing…**. Both disappear when they are done. If Zinc cannot reach zotero.org, the status bar shows **Offline** and Zinc tries again after 1 minute, then after 2, 4 and so on, up to 30 minutes. **Sync now** tries at once. If a sync fails for another reason, the status bar shows **Sync error**; click it for the details.
 
 If you open another library, it syncs automatically only after you have synced it once with **Sync now**.
 

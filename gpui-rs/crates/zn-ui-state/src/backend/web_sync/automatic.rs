@@ -285,6 +285,7 @@ impl AppState {
             }
         };
         if let Some(error) = problem {
+            self.web_sync.problem = Some(error.to_string());
             self.sync_status = SyncState::Error(error.to_string());
             self.web_sync.last_error = Some(error);
         }

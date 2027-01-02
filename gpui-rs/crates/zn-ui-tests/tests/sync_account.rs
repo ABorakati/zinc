@@ -821,7 +821,7 @@ fn first_sync_shows_its_progress_and_the_items_before_the_files(cx: &mut TestApp
     let message = cx.read(|cx| state.read(cx).web_sync.first_items_message()).unwrap();
     let drawn: &'static str = format!("empty-list: {message}").leak();
     assert!(cx.debug_bounds(drawn).is_some(), "the list does not show {message:?}");
-    assert!(cx.debug_bounds("status-sync: Syncing… 0%").is_some());
+    assert!(cx.debug_bounds("status-sync: zotero.org: Syncing… 0%").is_some());
 
     zotero.stage.store(1, Ordering::SeqCst);
     wait_for_sync(cx, &state, "showing the items before the files", |st| {
@@ -867,14 +867,14 @@ fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppCon
     assert!(state.update(cx, |st, cx| st.start_web_sync(config, cx)));
     // Before the number of items is known there is no percentage.
     cx.run_until_parked();
-    assert!(cx.debug_bounds("status-sync: Syncing…").is_some());
+    assert!(cx.debug_bounds("status-sync: zotero.org: Syncing…").is_some());
     zotero.open.store(true, Ordering::SeqCst);
     wait_for_sync(cx, &state, "the item count", |st| {
         st.web_sync.progress().is_some_and(|p| p.percent == Some(0))
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("status-sync: Syncing… 0%").is_some());
-    assert!(cx.debug_bounds("status-sync: Syncing…").is_none());
+    assert!(cx.debug_bounds("status-sync: zotero.org: Syncing… 0%").is_some());
+    assert!(cx.debug_bounds("status-sync: zotero.org: Syncing…").is_none());
 
     let pill = cx.debug_bounds("status-sync-pill").expect("the sync in the status bar");
     cx.simulate_click(pill.center(), gpui::Modifiers::default());
@@ -886,10 +886,78 @@ fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppCon
     cx.simulate_resize(size(px(480.), px(900.)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("status-sync-pill").is_some());
-    assert!(cx.debug_bounds("status-sync: Syncing… 0%").is_none());
+    assert!(cx.debug_bounds("status-sync: zotero.org: Syncing… 0%").is_none());
 
     zotero.zotero.stage.store(2, Ordering::SeqCst);
     wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+}
+
+/// Both syncs at a time: each has its own place in the status bar, and it is gone afterwards.
+#[gpui::test]
+fn the_status_bar_names_each_sync_while_it_works(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-status-both").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let folder = crate::zotero_local_sync::ZoteroDir::new("status-both");
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open the throwaway library");
+    let zotero = Arc::new(HeldList {
+        zotero: GatedZotero { stage: AtomicUsize::new(2) },
+        open: AtomicBool::new(false),
+    });
+    app.web_sync.http_hook = Some(zotero.clone());
+    app.suppress_startup_connector_prompt();
+    app.set_zotero_running_probe(|| false);
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app));
+    let shown = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| ZincApp::new(shown, cx));
+    cx.simulate_resize(size(px(1400.), px(900.)));
+
+    state.update(cx, |st, cx| {
+        st.zotero_local_use_folder(Some(folder.path()), cx);
+        st.set_zotero_local_sync(true, cx);
+    });
+    let local_rests = |cx: &mut gpui::VisualTestContext, what: &str| {
+        for _ in 0..1_000 {
+            state.update(cx, |st, cx| st.poll_zotero_local_sync(cx));
+            let status = cx.read(|cx| state.read(cx).zotero_local_view().status);
+            if status.last_read_at.is_some() && !status.busy {
+                assert_eq!(status.last_error, None);
+                cx.run_until_parked();
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what} did not end");
+    };
+    local_rests(cx, "the first read");
+    assert!(cx.debug_bounds("status-sync-local-pill").is_none(), "nothing to do");
+    assert!(cx.debug_bounds("status-sync-pill").is_none());
+
+    // zotero.org has the turn, so the other one waits for it and both are at work.
+    let config = ZoteroSyncConfig { api_key: "test-key".to_owned(), ..Default::default() };
+    assert!(state.update(cx, |st, cx| st.start_web_sync(config, cx)));
+    wait_for_sync(cx, &state, "the turn of zotero.org", |st| {
+        st.web_sync.progress().is_some_and(|p| p.phase != zn_ui_state::WebSyncPhase::Starting)
+    });
+    assert!(cx.debug_bounds("status-sync-local-pill").is_none());
+    assert!(state.update(cx, |st, cx| st.zotero_local_sync_now(cx)));
+    for _ in 0..500 {
+        state.update(cx, |st, cx| st.poll_zotero_local_sync(cx));
+        if cx.read(|cx| state.read(cx).zotero_local_view().status.busy) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("status-sync: zotero.org: Syncing…").is_some());
+    assert!(cx.debug_bounds("status-sync: Local Zotero: Syncing…").is_some());
+
+    zotero.open.store(true, Ordering::SeqCst);
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+    local_rests(cx, "the second read");
+    assert!(cx.debug_bounds("status-sync-pill").is_none());
+    assert!(cx.debug_bounds("status-sync-local-pill").is_none());
 }
 
 /// Stands in for zotero.org with an account that has nothing new, and accepts every change.
@@ -1151,8 +1219,8 @@ fn no_connection_is_shown_quietly_and_tried_less_and_less(cx: &mut TestAppContex
     pass(cx, &state, 310);
     assert_eq!(zotero.syncs(), 2);
     cx.run_until_parked();
-    assert!(cx.debug_bounds("status-sync: Offline").is_some());
-    assert!(cx.debug_bounds("status-sync: Sync error").is_none());
+    assert!(cx.debug_bounds("status-sync: zotero.org: Offline").is_some());
+    assert!(cx.debug_bounds("status-sync: zotero.org: Sync error").is_none());
 
     // The next tries come after 1, 2 and 4 minutes, and a change does not bring them forward.
     retitle(cx, &state, "Written on a train");

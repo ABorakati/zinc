@@ -844,6 +844,7 @@ impl AppState {
                 self.zotero_sync.account.error = None;
                 self.zotero_sync.save();
                 self.service_status.zotero_username = None;
+                self.web_sync.problem = None;
                 #[cfg(not(target_arch = "wasm32"))]
                 let local_on = self.zotero_local_is_on();
                 #[cfg(target_arch = "wasm32")]
@@ -1176,6 +1177,7 @@ impl AppState {
         self.zotero_sync.pending_key = None;
         self.zotero_sync.save();
         self.web_sync.restart_schedule();
+        self.web_sync.problem = None;
         let _ = set_sync_mode(&*self.db, SyncModeName::ZoteroOrg);
         self.service_status.zotero_username = (!self.zotero_sync.account.username.trim().is_empty())
             .then(|| self.zotero_sync.account.username.clone());

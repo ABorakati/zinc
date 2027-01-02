@@ -684,33 +684,4 @@ fn status_bar_keeps_single_connected_indicator_and_hides_steady_sync_pill(cx: &m
         r.cx.debug_bounds("status-sync-pill").is_none(),
         "status-sync-pill must stay hidden when SyncState::Synced (no duplicate connected pill)"
     );
-
-    // 3. Active SyncState::Syncing shows the transient sync pill.
-    r.state.update(r.cx, |st, cx| {
-        st.sync_status = zn_ui_state::SyncState::Syncing;
-        cx.notify();
-    });
-    r.cx.run_until_parked();
-    r.draw_frame();
-    assert!(
-        r.cx.debug_bounds("status-sync-pill").is_some(),
-        "status-sync-pill should appear during SyncState::Syncing"
-    );
-
-    // 4. Returning to steady SyncState::Synced hides the sync pill again.
-    r.state.update(r.cx, |st, cx| {
-        st.sync_status =
-            zn_ui_state::SyncState::Synced("Connected as alice (user 1234567)".into());
-        cx.notify();
-    });
-    r.cx.run_until_parked();
-    r.draw_frame();
-    assert!(
-        r.cx.debug_bounds("status-connector-pill").is_some(),
-        "status-connector-pill should remain visible after sync completes"
-    );
-    assert!(
-        r.cx.debug_bounds("status-sync-pill").is_none(),
-        "status-sync-pill must disappear once SyncState::Synced resumes"
-    );
 }

@@ -46,7 +46,7 @@ use zn_sync::websync::state::{SyncModeName, get_state, set_state, set_sync_mode,
 use zn_sync::zotero_db::load::create_zotero_backends;
 use zn_sync::zotero_db::names::{ZoteroDbOptions, find_zotero_data_dir, is_zotero_process_running};
 
-use crate::types::{SyncPartner, SyncState, ToastKind};
+use crate::types::{SyncActivity, SyncActivityState, SyncPartner, SyncState, ToastKind};
 
 use super::AppState;
 
@@ -872,7 +872,6 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
         }
 
         let Some(_turn) = turn() else { break };
-        shared.set_busy(true);
         let files_before = zotero_stamps(&cfg.data_dir);
         let mut pushed = false;
         let mut running_now = false;
@@ -883,7 +882,9 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             // cannot tell what was erased) and to try writing again; so is an edit and the timer.
             let closed_now = last_running == Some(true) && !running;
             last_running = Some(running);
+            // Busy only when there is something to do: most looks at the timer find nothing.
             if closed_now || (pulling && pulled_files != Some(files_before)) {
+                shared.set_busy(true);
                 back_up()?;
                 svc.pull(&db)?;
                 pulled_files = last_read_was_clean(&db).then_some(files_before);
@@ -893,6 +894,7 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
                 || (poll_due && last_push_try.elapsed() >= PUSH_RETRY);
             if try_push && !running && svc.enabled(&db)? && !shares_account(&db)? && pending_count(&db, 1)? > 0 {
                 last_push_try = Instant::now();
+                shared.set_busy(true);
                 back_up()?;
                 svc.push(&db)?;
                 pushed = true;
@@ -1034,6 +1036,18 @@ impl AppState {
         self.zotero_local.folder_found = Path::new(&dir).join("zotero.sqlite").exists();
         self.zotero_local.data_dir = dir;
         self.zotero_local.folder_source = source;
+    }
+
+    /// What the status bar says about it: nothing while there is nothing to do.
+    pub(super) fn zotero_local_activity(&self) -> Option<SyncActivity> {
+        let status = &self.zotero_local.status;
+        let state = match (self.zotero_local.on, status.busy, &status.last_error) {
+            (true, true, _) => SyncActivityState::Running { percent: None },
+            (true, false, Some(_)) => SyncActivityState::Failed,
+            _ => return None,
+        };
+        let detail = status.last_error.clone().filter(|_| !status.busy);
+        Some(SyncActivity { partner: SyncPartner::LocalZotero, state, detail })
     }
 
     /// Whether "Sync with Zotero on this computer" is currently turned on.

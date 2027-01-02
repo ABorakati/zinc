@@ -250,6 +250,8 @@
     "status.syncing": "جارٍ المزامنة…",
     "status.syncing_percent": "جارٍ المزامنة… {percent}%",
     "status.indexing_percent": "جارٍ الفهرسة… {percent}%",
+    "status.sync_named": "{name}: {state}",
+    "status.local_zotero": "Zotero المحلي",
     "status.offline": "غير متصل",
     "status.sync_error": "خطأ في المزامنة",
     "status.citations_stopped": "لم تُحدَّث الاستشهادات",
