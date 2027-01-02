@@ -646,13 +646,7 @@ fn str_to_date_raw<'a>(normalized: &'a str, current_year: i32) -> RawDate<'a> {
                     && yv < 100
                     && !long_year
                 {
-                    let two_digit = current_year.rem_euclid(100);
-                    let century = current_year - two_digit;
-                    y = Some(if yv <= two_digit {
-                        century + yv
-                    } else {
-                        century - 100 + yv
-                    });
+                    y = Some(complete_year(yv, current_year));
                 }
                 if let Some(yv) = y {
                     slash_year_num = Some(yv);
@@ -707,6 +701,18 @@ fn str_to_date_raw<'a>(normalized: &'a str, current_year: i32) -> RawDate<'a> {
     }
 
     date
+}
+
+/// The full year that a year of two digits means: up to the current year it is in this century,
+/// otherwise in the last one (`26` is 2026 and `94` is 1994).
+pub fn complete_year(two_digits: i32, current_year: i32) -> i32 {
+    let this_year = current_year.rem_euclid(100);
+    let century = current_year - this_year;
+    if two_digits <= this_year {
+        century + two_digits
+    } else {
+        century - 100 + two_digits
+    }
 }
 
 /// Extracts year (as string), 0-indexed month (`0..=11`), and day from a free-form English date
@@ -993,7 +999,8 @@ fn parse_era_year_or_range(s: &str) -> Option<(i32, Option<i32>)> {
 }
 
 #[inline]
-fn days_in_month(year: i32, month: u32) -> u32 {
+/// Days of `month` (`1..=12`).
+pub fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         2 => {
             if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
@@ -1312,13 +1319,57 @@ pub fn str_to_multipart(input: &str, current_year: i32) -> String {
     format_multipart(raw.year, raw.month, raw.day, input)
 }
 
+/// What is stored for a date, as numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarDate {
+    /// `1..=9999`
+    pub year: i32,
+    /// `1..=12`
+    pub month: Option<u32>,
+    /// `1..=31`; the month can have fewer days, as in `Feb 30, 2023`.
+    pub day: Option<u32>,
+}
+
+/// The date that [`str_to_multipart`] finds in `input`. `None` without a year.
+pub fn calendar_date(input: &str, current_year: i32) -> Option<CalendarDate> {
+    let stored = str_to_multipart(input, current_year);
+    let number = |range: std::ops::Range<usize>| stored.get(range)?.parse().ok().filter(|n| *n != 0);
+    Some(CalendarDate {
+        year: number(0..4)? as i32,
+        month: number(5..7),
+        day: number(8..10),
+    })
+}
+
+/// The other way to read a date such as `03/04/2024`, which [`calendar_date`] reads month first.
+/// `None` when the numbers can be read in one way only.
+pub fn day_first_date(input: &str, current_year: i32) -> Option<CalendarDate> {
+    let text = collapse_ws(input);
+    let m = find_numeric_date(&text)?;
+    let small = |s: &str| (s.len() <= 2).then(|| parse_ascii_u32(s.as_bytes())).filter(|n| (1..=12).contains(n));
+    let (first, second) = (small(m.first)?, small(m.second?)?);
+    m.third?;
+    let read = calendar_date(input, current_year)?;
+    (first != second && read.month == Some(first) && read.day == Some(second)).then_some(CalendarDate {
+        month: Some(second),
+        day: Some(first),
+        ..read
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn current_utc_year() -> i32 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    utc_year(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    )
+}
+
+/// The year at `secs` seconds after 1970-01-01.
+pub fn utc_year(secs: i64) -> i32 {
     let days = secs.div_euclid(86_400) + 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
     let doe = days - era * 146_097;
@@ -1484,6 +1535,29 @@ mod tests {
         assert_eq!(str_to_date("circa 429 B.C.E.", REF_YEAR).year.as_deref(), Some("circa 429 B.C.E"));
         assert_eq!(str_to_date("01/01/00", REF_YEAR).year.as_deref(), Some("0"));
         assert_eq!(str_to_date("01/01/00 2020", REF_YEAR).year.as_deref(), Some("2020"));
+    }
+
+    #[test]
+    fn calendar_dates_are_what_is_stored() {
+        let read = |s: &str| calendar_date(s, REF_YEAR).map(|d| (d.year, d.month, d.day));
+        assert_eq!(read("03/04/2024"), Some((2024, Some(3), Some(4))));
+        assert_eq!(read("17/5/94"), Some((1994, Some(5), Some(17))));
+        assert_eq!(read("May 2026"), Some((2026, Some(5), None)));
+        assert_eq!(read("Spring 2020"), Some((2020, None, None)));
+        assert_eq!(read("Feb 30, 2023"), Some((2023, Some(2), Some(30))));
+        for none in ["", "in press", "429 BCE", "may 94"] {
+            assert_eq!(read(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn only_numbers_that_can_be_swapped_have_a_second_reading() {
+        let other = |s: &str| day_first_date(s, REF_YEAR).map(|d| (d.year, d.month, d.day));
+        assert_eq!(other("03/04/2024"), Some((2024, Some(4), Some(3))));
+        assert_eq!(other("3.4.24"), Some((2024, Some(4), Some(3))));
+        for one in ["17/05/2024", "05/17/2024", "04/04/2024", "2024-03-04", "3/2024", "May 3, 2024", "in press", ""] {
+            assert_eq!(other(one), None, "{one:?}");
+        }
     }
 
     #[test]

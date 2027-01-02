@@ -8,7 +8,8 @@
 use std::time::Duration;
 
 use gpui::{
-    point, px, size, AppContext as _, Entity, IntoElement, TestAppContext, VisualTestContext,
+    point, px, size, AppContext as _, ClipboardItem, Entity, InputEvent as _, IntoElement, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext,
 };
 use serde_json::{json, Value};
 use zn_base::schema::get_schema;
@@ -239,7 +240,8 @@ fn every_item_type_lists_every_schema_field_in_zotero_order_with_the_right_edito
         for row in &rows {
             let want = match row.field.as_str() {
                 "extra" => FieldEditor::Multiline,
-                "date" => FieldEditor::Date,
+                "date" | "dateDecided" | "dateEnacted" | "filingDate" | "issueDate" | "originalDate"
+                | "priorityDate" => FieldEditor::Date,
                 "DOI" => FieldEditor::Doi,
                 "url" => FieldEditor::Url,
                 _ => FieldEditor::Text,
@@ -287,20 +289,269 @@ fn extra_is_edited_in_a_multiline_box_and_other_fields_in_one_line(cx: &mut Test
     assert_eq!(r.stored_str(KEY, "DOI").as_deref(), Some("10.1000/xyz"));
 }
 
-// A date stays the text the user typed; the year, month and day found in it are what the pane
-// shows under it.
+// ---------------------------------------------------------------------------------------------
+// Dates
+// ---------------------------------------------------------------------------------------------
+
+/// The pane in a window that shows all of its fields, so that clicks and keys go the way they do in the app.
+fn rig_with_date<'a>(cx: &'a mut TestAppContext, label: &str, width: f32, date: &str) -> Rig<'a> {
+    let mut fields = json!({ "title": "A paper" });
+    if !date.is_empty() {
+        fields["date"] = json!(date);
+    }
+    let mut r = rig_with_article(cx, label, fields);
+    r.cx.update(|window, cx| {
+        zn_ui_theme::bind_text_input_keys(cx);
+        window.activate_window();
+    });
+    r.state.update(r.cx, |s, _| s.itempane_width = width);
+    r.cx.simulate_resize(size(px(width), px(1600.)));
+    r.cx.run_until_parked();
+    r
+}
+
+impl Rig<'_> {
+    fn place(&mut self, id: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.cx.debug_bounds(Box::leak(id.to_owned().into_boxed_str()))
+    }
+
+    fn click(&mut self, id: &str) {
+        let at = self.place(id).unwrap_or_else(|| panic!("{id} is drawn")).center();
+        self.cx.simulate_click(at, Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    /// A press and its release before the window is drawn again.
+    fn click_fast(&mut self, id: &str) {
+        let position = self.place(id).unwrap_or_else(|| panic!("{id} is drawn")).center();
+        self.cx.update(|window, cx| {
+            let (button, click_count) = (MouseButton::Left, 1);
+            let press = MouseDownEvent { button, position, click_count, ..Default::default() };
+            window.dispatch_event(press.to_platform_input(), cx);
+            let release = MouseUpEvent { button, position, click_count, ..Default::default() };
+            window.dispatch_event(release.to_platform_input(), cx);
+        });
+        self.cx.run_until_parked();
+    }
+
+    /// Click on "Date", next to the fields.
+    fn click_the_name(&mut self) {
+        let row = self.place("ip-date-date-switch").expect("the date").center();
+        self.cx.simulate_click(point(px(40.), row.y), Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.cx.run_until_parked();
+    }
+
+    fn date(&self) -> Option<String> {
+        self.stored_str(KEY, "date")
+    }
+
+    fn editing(&self) -> bool {
+        self.cx.read(|cx| self.state.read(cx).editing_field.is_some())
+    }
+
+    fn paste(&mut self, text: &str) {
+        self.cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.keys("ctrl-v");
+    }
+}
+
 #[gpui::test]
-fn a_date_is_saved_as_typed(cx: &mut TestAppContext) {
-    let mut r = rig_with_article(cx, "ipf-date", json!({ "title": "A paper" }));
-    r.edit_field("date", "May 17, 2024");
-    assert_eq!(r.stored_str(KEY, "date").as_deref(), Some("May 17, 2024"));
-    let parts = zn_ui_itempane::schema_fields::date_parts("May 17, 2024").expect("parts");
-    assert_eq!(
-        (parts.year, parts.month, parts.day),
-        (2024, Some(5), Some(17))
-    );
-    r.edit_field("date", "Spring 2020");
-    assert_eq!(r.stored_str(KEY, "date").as_deref(), Some("Spring 2020"));
+fn day_month_and_year_are_typed_from_left_to_right_and_saved_once(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-typed", 390., "");
+    r.click("ip-date-date-day");
+    assert!(r.place("ip-date-note").is_some(), "an empty date says that the year is enough");
+    r.keys("1 7 tab m a y tab 9 4");
+    assert_eq!(r.date(), None, "moving between the fields saves nothing");
+    assert!(r.place("ip-date-note").is_none());
+    r.keys("enter");
+    assert_eq!(r.date().as_deref(), Some("1994-05-17"));
+    assert!(!r.editing());
+
+    r.state.update(r.cx, |s, cx| assert!(s.undo(cx)));
+    r.cx.run_until_parked();
+    assert_eq!(r.date().unwrap_or_default(), "", "the whole date is one step");
+}
+
+#[gpui::test]
+fn a_year_or_a_month_is_enough_and_a_click_elsewhere_saves(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-partial", 390., "");
+    r.click("ip-date-date-year");
+    r.keys("2 6");
+    r.click_the_name();
+    assert_eq!(r.date().as_deref(), Some("2026"));
+
+    r.click("ip-date-date-month");
+    r.click("ip-date-month-5");
+    assert!(r.place("ip-date-month-5").is_none(), "the list is closed");
+    r.keys("enter");
+    assert_eq!(r.date().as_deref(), Some("2026-05"));
+
+    r.click("ip-date-date-month");
+    r.click("ip-date-month-0");
+    r.keys("enter");
+    assert_eq!(r.date().as_deref(), Some("2026"));
+}
+
+#[gpui::test]
+fn enter_in_the_list_of_months_takes_a_month_and_does_not_save_yet(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-menu-keys", 390., "1994-02");
+    r.click("ip-date-date-year");
+    r.click_fast("ip-date-date-month");
+    assert!(r.place("ip-date-month-3").is_some(), "a click opens the list");
+    r.keys("down enter");
+    assert!(r.editing(), "the list is closed, and the date is still being edited");
+    assert!(r.place("ip-date-month-3").is_none());
+    // The keyboard is in the month, so Tab goes to the year.
+    r.keys("tab 9 5 shift-tab shift-tab 7 enter");
+    assert_eq!(r.date().as_deref(), Some("1995-03-07"));
+}
+
+/// A report that the month got the keyboard can come when the year already has it.
+#[gpui::test]
+fn two_quick_tabs_select_the_year(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-quick-tabs", 390., "1994-05-17");
+    r.click("ip-date-date-day");
+    r.cx.update(|window, cx| {
+        let tab = || gpui::Keystroke::parse("tab").unwrap();
+        window.dispatch_keystroke(tab(), cx);
+        window.draw(cx).clear(cx);
+        window.dispatch_keystroke(tab(), cx);
+    });
+    r.cx.run_until_parked();
+    r.keys("2 0 0 1 enter");
+    assert_eq!(r.date().as_deref(), Some("2001-05-17"));
+}
+
+#[gpui::test]
+fn a_day_that_cannot_be_saved_says_why_and_keeps_the_row_open(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-impossible", 390., "2024-02-29");
+    // The year changes on a leap day.
+    r.click("ip-date-date-year");
+    r.keys("2 0 2 3");
+    assert!(r.place("ip-date-note").is_some());
+    r.keys("enter");
+    assert!(r.editing());
+    assert_eq!(r.date().as_deref(), Some("2024-02-29"));
+    r.keys("shift-tab shift-tab 2 8 enter");
+    assert_eq!(r.date().as_deref(), Some("2023-02-28"));
+
+    // A day without a month is not dropped.
+    r.click("ip-date-date-month");
+    r.keys("escape delete");
+    assert!(r.place("ip-date-note").is_none(), "nothing is said before a try to save");
+    r.keys("enter");
+    assert!(r.editing() && r.place("ip-date-note").is_some());
+    r.keys("escape");
+    assert!(!r.editing());
+    assert_eq!(r.date().as_deref(), Some("2023-02-28"));
+
+    // The next field does not wait for the date.
+    r.click("ip-date-date-month");
+    r.keys("escape delete");
+    r.begin_field("volume");
+    assert_eq!(r.date().as_deref(), Some("2023-02-28"));
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).toasts.len()), 1, "a message says that the date was not saved");
+}
+
+#[gpui::test]
+fn a_date_that_nobody_changed_is_not_written(cx: &mut TestAppContext) {
+    for (label, date, edit) in [
+        ("ipf-date-same-a", "May 17, 2024", "tab tab enter"),
+        ("ipf-date-same-b", "03/04/2024", "enter"),
+        ("ipf-date-same-c", "Feb 30, 2023", "enter"),
+        ("ipf-date-same-d", "2024-05-17T10:30:00Z", "9 escape"),
+    ] {
+        let mut r = rig_with_date(cx, label, 390., date);
+        let before = r.stored(KEY).data;
+        r.click("ip-date-date-day");
+        r.keys(edit);
+        assert!(!r.editing(), "{date}");
+        assert_eq!(r.stored(KEY).data, before, "{date}");
+    }
+}
+
+#[gpui::test]
+fn a_date_with_two_readings_offers_both(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-two-ways", 390., "03/04/2024");
+    assert!(r.place("ip-date-reading-0").is_none(), "nothing is said at rest");
+    r.click("ip-date-date-year");
+    r.click("ip-date-reading-1");
+    assert_eq!(r.date().as_deref(), Some("2024-04-03"));
+    r.click("ip-date-date-year");
+    assert!(r.place("ip-date-reading-0").is_none());
+}
+
+#[gpui::test]
+fn a_date_that_the_fields_cannot_hold_stays_text(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-text", 390., "Spring 2026");
+    assert!(r.place("ip-date-date-year").is_none() && r.place("ip-date-date-text").is_some());
+
+    // Looking at the fields destroys nothing.
+    r.click("ip-date-date-switch");
+    assert!(r.place("ip-date-date-text").is_none());
+    r.click_the_name();
+    assert!(!r.editing());
+    assert_eq!(r.date().as_deref(), Some("Spring 2026"));
+    r.click("ip-date-date-switch");
+    r.keys("escape");
+    assert_eq!(r.date().as_deref(), Some("Spring 2026"));
+
+    // Enter takes what Zinc understands.
+    r.click("ip-date-date-switch");
+    r.keys("enter");
+    assert_eq!(r.date().as_deref(), Some("2026"));
+
+    r.click("ip-date-date-switch");
+    r.keys("ctrl-a");
+    r.cx.simulate_input("in press");
+    r.keys("enter");
+    assert_eq!(r.date().as_deref(), Some("in press"));
+}
+
+#[gpui::test]
+fn a_pasted_date_fills_all_fields(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-paste", 390., "");
+    for (field, pasted, saved) in [
+        ("ip-date-date-year", "17 May 1994", "1994-05-17"),
+        ("ip-date-date-day", "2026-05", "2026-05"),
+        ("ip-date-date-year", "1987", "1987-05"),
+        ("ip-date-date-year", "Spring 2026", "Spring 2026"),
+    ] {
+        r.click(field);
+        r.paste(pasted);
+        r.keys("enter");
+        assert_eq!(r.date().as_deref(), Some(saved), "{pasted}");
+    }
+}
+
+#[gpui::test]
+fn a_date_in_a_read_only_library_cannot_be_edited(cx: &mut TestAppContext) {
+    let mut r = rig_with_date(cx, "ipf-date-read-only", 390., "2024");
+    r.state.update(r.cx, |s, cx| {
+        s.library_read_only = true;
+        cx.notify();
+    });
+    r.act(|_, cx| cx.notify());
+    assert!(r.place("ip-date-date-switch").is_none());
+    r.click("ip-date-date-year");
+    assert!(!r.editing());
+}
+
+/// In the narrowest pane the fields need a line of their own, and nothing is cut off there.
+#[gpui::test]
+fn the_date_fields_fit_into_every_pane(cx: &mut TestAppContext) {
+    for (label, width) in [("ipf-date-narrow", 260.), ("ipf-date-wide", 390.)] {
+        let mut r = rig_with_date(cx, label, width, "2026-09-17");
+        let month = r.place("ip-date-date-month").expect("the month");
+        let switch = r.place("ip-date-date-switch").expect("the button");
+        assert!(month.size.width >= px(85.), "{width}: {month:?}");
+        assert!(switch.right() <= px(width), "{width}: {switch:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

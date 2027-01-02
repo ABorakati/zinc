@@ -1,6 +1,5 @@
 //! Schema-driven parts of the Info, Collections and Tags sections: the fields each item type has
-//! (in Zotero's order), the plan for changing an item's type, the year / month / day of a date, and
-//! the collections an item can still be added to.
+//! (in Zotero's order), the plan for changing an item's type, and the collections an item can still be added to.
 //!
 //! These are plain functions over the Zotero schema and library data, so they can be tested
 //! without a window.
@@ -46,7 +45,7 @@ pub enum FieldEditor {
     Text,
     /// Several lines (Shift+Enter adds a line, Enter saves).
     Multiline,
-    /// Free text for a date, with the year, month and day found in it shown underneath.
+    /// Day, month and year, or one line of text.
     Date,
     /// One line of text with a button that opens the DOI on the web.
     Doi,
@@ -58,7 +57,9 @@ impl FieldEditor {
     pub fn of(field: &str) -> Self {
         match field {
             "extra" => Self::Multiline,
-            "date" => Self::Date,
+            "date" | "dateDecided" | "dateEnacted" | "filingDate" | "issueDate" | "originalDate" | "priorityDate" => {
+                Self::Date
+            }
             "DOI" => Self::Doi,
             "url" => Self::Url,
             _ => Self::Text,
@@ -268,171 +269,6 @@ pub fn field_link(field: &str, value: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Dates
-// ---------------------------------------------------------------------------
-
-const MONTH_NAMES: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-
-/// The year, month and day found in a free-text date.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DateParts {
-    pub year: i32,
-    pub month: Option<u32>,
-    pub day: Option<u32>,
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        _ => {
-            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-    }
-}
-
-/// A whole number of one or two digits.
-fn small_number(s: &str) -> Option<u32> {
-    if s.is_empty() || s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn four_digit_year(s: &str) -> Option<i32> {
-    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
-        s.parse().ok()
-    } else {
-        None
-    }
-}
-
-/// A month named in words (`May`, `sept.`, `December`): at least three letters of its name.
-fn month_from_word(word: &str) -> Option<u32> {
-    let w = word.trim_end_matches('.').to_ascii_lowercase();
-    if w.len() < 3 {
-        return None;
-    }
-    MONTH_NAMES
-        .iter()
-        .position(|m| m.to_ascii_lowercase().starts_with(&w))
-        .map(|i| i as u32 + 1)
-}
-
-/// `2024`, `2024-05`, `2024-05-17`, optionally followed by a time (`2024-05-17T10:30:00Z`).
-fn iso_date_parts(s: &str) -> Option<DateParts> {
-    let head = s.split(|c| c == 'T' || c == ' ').next()?;
-    let mut it = head.split('-');
-    let year = four_digit_year(it.next()?)?;
-    let month = match it.next() {
-        None => None,
-        Some(m) => Some(small_number(m).filter(|m| (1..=12).contains(m))?),
-    };
-    let day = match (month, it.next()) {
-        (_, None) => None,
-        (Some(m), Some(d)) => {
-            Some(small_number(d).filter(|d| (1..=days_in_month(year, m)).contains(d))?)
-        }
-        (None, Some(_)) => return None,
-    };
-    if it.next().is_some() {
-        return None;
-    }
-    Some(DateParts { year, month, day })
-}
-
-/// The year, month and day in `raw`: ISO dates (`2024-05-17`) and dates with the month in words
-/// (`May 17, 2024`, `17 May 2024`, `Spring 2020`). `None` when there is no four-digit year.
-pub fn date_parts(raw: &str) -> Option<DateParts> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(parts) = iso_date_parts(s) {
-        return Some(parts);
-    }
-    let mut year = None;
-    let mut month = None;
-    let mut day = None;
-    for tok in s
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-    {
-        if year.is_none() {
-            if let Some(y) = four_digit_year(tok) {
-                year = Some(y);
-                continue;
-            }
-        }
-        if month.is_none() {
-            if let Some(m) = month_from_word(tok) {
-                month = Some(m);
-                continue;
-            }
-        }
-        if day.is_none() {
-            day = small_number(tok);
-        }
-    }
-    let year = year?;
-    let day = match (month, day) {
-        (Some(m), Some(d)) if (1..=days_in_month(year, m)).contains(&d) => Some(d),
-        _ => None,
-    };
-    Some(DateParts { year, month, day })
-}
-
-/// The line shown under a date field: the parts found in it (`Year 2024 · Month May · Day 17`).
-/// `None` when the text has no year, such as `in press`.
-pub fn date_parts_hint(raw: &str) -> Option<String> {
-    let p = date_parts(raw)?;
-    let year_s = p.year.to_string();
-    let mut parts = vec![zn_ui_theme::tr_args(
-        zn_i18n::MsgId::ItemPaneDateYearPart,
-        &[("year", year_s.as_str())],
-    )
-    .to_string()];
-    if let Some(m) = p.month {
-        parts.push(
-            zn_ui_theme::tr_args(
-                zn_i18n::MsgId::ItemPaneDateMonthPart,
-                &[("month", MONTH_NAMES[m as usize - 1])],
-            )
-            .to_string(),
-        );
-    }
-    if let Some(d) = p.day {
-        let day_s = d.to_string();
-        parts.push(
-            zn_ui_theme::tr_args(
-                zn_i18n::MsgId::ItemPaneDateDayPart,
-                &[("day", day_s.as_str())],
-            )
-            .to_string(),
-        );
-    }
-    Some(parts.join(" · "))
-}
-
-// ---------------------------------------------------------------------------
 // Collections
 // ---------------------------------------------------------------------------
 
@@ -575,6 +411,9 @@ mod tests {
     fn editors_match_the_kind_of_field() {
         assert_eq!(FieldEditor::of("extra"), FieldEditor::Multiline);
         assert_eq!(FieldEditor::of("date"), FieldEditor::Date);
+        assert_eq!(FieldEditor::of("issueDate"), FieldEditor::Date);
+        // It also holds a time.
+        assert_eq!(FieldEditor::of("accessDate"), FieldEditor::Text);
         assert_eq!(FieldEditor::of("DOI"), FieldEditor::Doi);
         assert_eq!(FieldEditor::of("url"), FieldEditor::Url);
         assert_eq!(FieldEditor::of("volume"), FieldEditor::Text);
@@ -641,42 +480,6 @@ mod tests {
         assert_eq!(field_link("url", "ftp://example.org"), None);
         assert_eq!(field_link("DOI", ""), None);
         assert_eq!(field_link("title", "https://example.org"), None);
-    }
-
-    #[test]
-    fn date_parts_read_iso_and_worded_dates() {
-        let p = |s: &str| date_parts(s).map(|d| (d.year, d.month, d.day));
-        assert_eq!(p("2024"), Some((2024, None, None)));
-        assert_eq!(p("2024-05"), Some((2024, Some(5), None)));
-        assert_eq!(p("2024-05-17"), Some((2024, Some(5), Some(17))));
-        assert_eq!(p("2024-05-17T10:30:00Z"), Some((2024, Some(5), Some(17))));
-        assert_eq!(p("May 17, 2024"), Some((2024, Some(5), Some(17))));
-        assert_eq!(p("17 Sept. 2024"), Some((2024, Some(9), Some(17))));
-        assert_eq!(p("Spring 2020"), Some((2020, None, None)));
-        assert_eq!(p("c. 1890"), Some((1890, None, None)));
-        // An impossible day in an ISO date falls back to the year alone.
-        assert_eq!(p("2023-02-30"), Some((2023, None, None)));
-        assert_eq!(p("in press"), None);
-        assert_eq!(p(""), None);
-    }
-
-    #[test]
-    fn date_hint_names_each_part_found() {
-        assert_eq!(
-            date_parts_hint("2024-05-17").as_deref(),
-            Some("Year 2024 · Month May · Day 17")
-        );
-        assert_eq!(date_parts_hint("Spring 2020").as_deref(), Some("Year 2020"));
-        assert_eq!(date_parts_hint("in press"), None);
-    }
-
-    #[test]
-    fn impossible_days_are_not_reported() {
-        // 30 February: the worded parser drops the day instead of inventing one.
-        let p = date_parts("Feb 30, 2023").unwrap();
-        assert_eq!((p.year, p.month, p.day), (2023, Some(2), None));
-        assert_eq!(days_in_month(2024, 2), 29);
-        assert_eq!(days_in_month(1900, 2), 28);
     }
 
     #[test]

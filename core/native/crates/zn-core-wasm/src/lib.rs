@@ -344,7 +344,7 @@ pub fn preprint_server_json(data_json: &str) -> String {
 
 #[wasm_bindgen]
 pub fn zotero_str_to_multipart(input: &str, current_year: i32) -> String {
-    zn_core::zotero_db::date::str_to_multipart(input, current_year)
+    zn_core::date::str_to_multipart(input, current_year)
 }
 
 #[wasm_bindgen]

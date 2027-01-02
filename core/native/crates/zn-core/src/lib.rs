@@ -1,4 +1,4 @@
-pub use zn_base::{error, schema, traits, types, util};
+pub use zn_base::{date, error, schema, traits, types, util};
 pub use zn_bbt as bbt;
 pub use zn_cite as cite;
 pub use zn_connector::{additems, connector, fulltext, references};

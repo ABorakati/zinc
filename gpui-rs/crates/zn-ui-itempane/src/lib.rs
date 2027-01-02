@@ -1,3 +1,4 @@
+mod date_field;
 mod header;
 mod info_actions;
 mod native_note;
@@ -237,6 +238,8 @@ pub struct ItemPaneView {
     /// Whether the creator row being edited has separate last/first name boxes.
     pub(crate) creator_two_field: bool,
     active_edit: Option<(String, String, String)>,
+    /// The fields of the date row that is being edited.
+    pub(crate) dates: date_field::DateRows,
     /// `Some` when this view is a panel for one section moved out of the item pane.
     pub(crate) only_section: Option<ItemSection>,
     /// The section drawn first in this view (it gets no divider line above it).
@@ -509,6 +512,7 @@ impl ItemPaneView {
             creator_first_input,
             creator_two_field: true,
             active_edit: None,
+            dates: date_field::DateRows::new(cx),
             only_section,
             first_section: None,
             rendered_sections: Vec::new(),
@@ -883,7 +887,8 @@ impl ItemPaneView {
             }
             TextInputEvent::Cancel => self.cancel_field_edit(cx),
             TextInputEvent::Changed(_) => {
-                let mut should_notify = false;
+                // A date that can be read in two ways says so as it is typed.
+                let mut should_notify = self.date_text_changed(cx);
                 if let Some((_, field, _)) = self.active_edit.as_ref() {
                     if field.starts_with("creator:") {
                         self.creator_suggest_index = None;
@@ -891,10 +896,7 @@ impl ItemPaneView {
                     } else {
                         self.field_suggest_index = None;
                         let api_field = field.strip_prefix("header:").unwrap_or(field);
-                        // The year, month and day found in a date show up as it is typed.
-                        if api_field == "date"
-                            || zn_ui_state::backend::item_fields::is_autosuggest_field(api_field)
-                        {
+                        if zn_ui_state::backend::item_fields::is_autosuggest_field(api_field) {
                             should_notify = true;
                         }
                     }
@@ -1059,7 +1061,7 @@ impl ItemPaneView {
         }
 
         let placeholder = match field {
-            "date" => tr(MsgId::ItemPanePhDate),
+            f if schema_fields::FieldEditor::of(f) == schema_fields::FieldEditor::Date => tr(MsgId::ItemPanePhDate),
             "creator:new" => tr(MsgId::ItemPanePhCreatorNew),
             f if f.starts_with("creator:") => tr(MsgId::ItemPanePhCreatorName),
             _ => SharedString::from(""),
@@ -1089,6 +1091,7 @@ impl ItemPaneView {
             inp.set_placeholder(placeholder, cx);
             inp.set_text(initial, cx);
         });
+        self.date_text_opened(field, window, cx);
         let fh = self.field_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
         self.state.update(cx, |s, cx| {
@@ -1100,7 +1103,11 @@ impl ItemPaneView {
     /// Write an inline edit (`item key, field, text it started with`) that is being closed, if
     /// its text was changed. Text of spaces and line breaks counts as empty.
     fn save_edit(&mut self, (item_key, field, initial): (String, String, String), cx: &mut Context<Self>) {
-        let mut typed = self.edit_snapshot(&field, cx);
+        let mut typed = match self.take_date_edit(cx) {
+            Some(Some(date)) => date,
+            Some(None) => return,
+            None => self.edit_snapshot(&field, cx),
+        };
         if typed.trim().is_empty() {
             typed.clear();
         }
@@ -1128,6 +1135,9 @@ impl ItemPaneView {
     }
 
     pub(crate) fn commit_field_edit(&mut self, cx: &mut Context<Self>) {
+        if self.commit_date_edit(true, cx) {
+            return;
+        }
         self.field_suggest_index = None;
         self.creator_suggest_index = None;
         let active = self.active_edit.take();
@@ -1158,6 +1168,7 @@ impl ItemPaneView {
         self.field_suggest_index = None;
         self.creator_suggest_index = None;
         self.active_edit = None;
+        self.dates.stop_edit();
         self.state.update(cx, |s, cx| {
             s.editing_field = None;
             cx.notify();

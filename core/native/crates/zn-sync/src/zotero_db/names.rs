@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
+use zn_base::date::str_to_multipart;
 use zn_base::error::CoreError;
 use crate::import::resolve_files::zotero_raw_path_filename;
 use zn_base::traits::Clock;
 use zn_base::types::Creator;
 use zn_base::util::platform_dirs::join_path;
-use crate::zotero_db::date::str_to_multipart;
 
 pub const LINK_MODES: [&str; 4] = [
     "imported_file",
@@ -315,7 +315,7 @@ pub fn date_to_multipart(text: &str, current_year: i32) -> String {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn date_to_multipart_now(text: &str) -> String {
-    crate::zotero_db::date::str_to_multipart_now(text)
+    zn_base::date::str_to_multipart_now(text)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -2246,7 +2246,7 @@ mod native_writer {
     use super::*;
     use zn_db::db::keys::format_iso_utc;
     use crate::sync::protocol::{ZoteroApplyOutput, ZoteroWriter, zotero_locked_error};
-    use crate::zotero_db::date::current_utc_year;
+    use zn_base::date::current_utc_year;
     use crate::zotero_db::names::{
         ZoteroDbOptions, find_base_attachment_path, find_zotero_data_dir, is_busy_error,
         is_busy_error_msg, is_zotero_process_running, probe_writable, sql_now,

@@ -373,6 +373,8 @@ Below the splitter, a tab row jumps between sections of the scrolling metadata p
 | **Tags** | The item's tags. |
 | **Related** | Segmented **Linked**, **Similar** (instant local vector similarity), **Cited By**, and **Related** (OpenAlex discovery with citation counts, **In Library** badges, and one-click **+ Add**) sub-tabs. |
 
+**Dates** have three fields: **Day**, **Month** and **Year**. The year alone is enough. Press `Tab` to go from one field to the next. A year such as 94 becomes 1994. For the month, type its first letters or its number, or choose it from the list. You can also paste a whole date into any of the three fields. Zinc saves the date when you press `Enter` or leave the row, and `Esc` brings the old date back. A date such as 03/04/2024 can be read in two ways. Click it to see how Zinc reads it, and choose the other way if that is wrong. For a date that these fields cannot hold, such as "in press", "Spring 2026" or "1995-96", click the pencil (**Write as text**).
+
 Selecting several items opens a **Batch Edit Metadata** card in the item pane where you can **Set**, **Append**, or **Clear** shared fields (Publication, Date, Publisher, Language, Place, Rights, Extra) across all selected items at once (undoable with `Ctrl+Z`). Edits are saved as you make them and picked up by the next [sync](sync.md).
 
 ### PDF preview

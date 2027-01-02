@@ -6,37 +6,18 @@ use serde_json::Value;
 use zn_ui_state::{ChildSummary, Collection, ItemDetail};
 use zn_ui_theme::{is_web_snapshot_content_type, parse_hex_color};
 
+use crate::date_field::read_date;
+
 pub const MAX_HEADER_AUTHORS: usize = 6;
 
 const MONTH_ABBR: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-const MONTHS_FULL: [&str; 12] = [
-    "january",
-    "february",
-    "march",
-    "april",
-    "may",
-    "june",
-    "july",
-    "august",
-    "september",
-    "october",
-    "november",
-    "december",
-];
-
 #[derive(Debug, Clone)]
 pub struct CreatorDisplay {
     pub creator_type: String,
     pub full_name: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedDate {
-    pub year: String,
-    pub month: Option<usize>,
 }
 
 pub fn data_str<'a>(detail: &'a ItemDetail, field: &str) -> &'a str {
@@ -344,60 +325,6 @@ pub fn container_venue(detail: &ItemDetail) -> &str {
     ""
 }
 
-fn month_index(word: &str) -> Option<usize> {
-    let lower = word.trim_end_matches('.').to_ascii_lowercase();
-    if lower.len() < 3 {
-        return None;
-    }
-    MONTHS_FULL
-        .iter()
-        .position(|m| m.starts_with(&lower))
-        .map(|i| i + 1)
-}
-
-pub fn parse_date(raw: &str) -> Option<ParsedDate> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    // YYYY-MM-DD or YYYY-MM
-    let mut dash_parts = s.split('-');
-    if let Some(y) = dash_parts.next() {
-        if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) {
-            let month = dash_parts
-                .next()
-                .and_then(|m| {
-                    let digits: String = m.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    digits.parse::<usize>().ok()
-                })
-                .filter(|m| (1..=12).contains(m));
-            return Some(ParsedDate {
-                year: y.to_owned(),
-                month,
-            });
-        }
-    }
-
-    // Search for a 4-digit year and optional month word
-    let mut found_year: Option<String> = None;
-    let mut found_month: Option<usize> = None;
-    for token in s.split(|c: char| !c.is_alphanumeric()) {
-        if token.len() == 4 && token.chars().all(|c| c.is_ascii_digit()) && found_year.is_none() {
-            found_year = Some(token.to_owned());
-        } else if found_month.is_none() {
-            if let Some(m) = month_index(token) {
-                found_month = Some(m);
-            }
-        }
-    }
-
-    found_year.map(|year| ParsedDate {
-        year,
-        month: found_month,
-    })
-}
-
 /// Secondary publication metadata parts: `volume(issue)`, `pages`, `Month Year`.
 pub fn venue_rest_parts(detail: &ItemDetail) -> Vec<String> {
     let mut parts = Vec::new();
@@ -416,12 +343,10 @@ pub fn venue_rest_parts(detail: &ItemDetail) -> Vec<String> {
     if !pages.is_empty() {
         parts.push(pages.to_owned());
     }
-    if let Some(d) = parse_date(data_str(detail, "date")) {
+    if let Some(d) = read_date(data_str(detail, "date")) {
         let when = match d.month {
-            Some(m) if (1..=12).contains(&m) => {
-                format!("{}\u{00A0}{}", MONTH_ABBR[m - 1], d.year)
-            }
-            _ => d.year,
+            Some(m) => format!("{}\u{00A0}{}", MONTH_ABBR[m as usize - 1], d.year),
+            None => d.year.to_string(),
         };
         parts.push(when);
     }

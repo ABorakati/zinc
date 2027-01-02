@@ -185,7 +185,7 @@ pub fn render_header(
     let venue = container_venue(detail).to_owned();
     let mut venue_rest = venue_rest_parts(detail);
     let raw_date = data_str(detail, "date").trim();
-    if !raw_date.is_empty() && crate::util::parse_date(raw_date).is_none() {
+    if !raw_date.is_empty() && crate::date_field::read_date(raw_date).is_none() {
         // Non-breaking, so the date stays on one line.
         venue_rest.push(raw_date.replace(' ', "\u{00A0}"));
     }

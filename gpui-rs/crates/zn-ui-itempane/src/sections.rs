@@ -28,6 +28,7 @@ use zn_ui_theme::{
     tr, with_alpha,
 };
 
+use crate::date_field::render_date_row;
 use crate::note_session::extract_annotation_backlinks;
 use crate::plugin_view::render_plugin_section;
 use crate::related_discovery::{self, RelatedSubTab};
@@ -37,7 +38,7 @@ use crate::util::{
     parse_css_color,
 };
 use crate::schema_fields::{
-    FieldEditor, InfoField, TypeChangePlan, date_parts_hint, field_link, info_fields,
+    FieldEditor, InfoField, TypeChangePlan, field_link, info_fields,
     item_type_changeable, item_type_display, item_type_options,
 };
 use crate::views::render_note_editor_box;
@@ -441,6 +442,11 @@ pub(crate) fn pane_pad_x(pane_width: f32) -> f32 {
 const META_LABEL_W: f32 = 104.0;
 /// Gap between an Info row's label column and its value.
 const META_ROW_GAP: f32 = 12.0;
+/// What the name of an Info row and the gap after it take.
+pub(crate) fn info_label_width(theme: &ThemeTokens) -> f32 {
+    theme.fixed_height(META_LABEL_W) + META_ROW_GAP
+}
+
 /// Horizontal padding on each side of the citekey chip row.
 const CITEKEY_ROW_PAD_X: f32 = 4.0;
 /// Gap between the citekey chip and the Copy / Pin buttons.
@@ -516,7 +522,7 @@ pub fn citekey_row_widths(pane_width: f32) -> CitekeyRowWidths {
     }
 }
 
-fn render_meta_row(
+pub(crate) fn render_meta_row(
     label: &str,
     icon_name: Option<&str>,
     value_el: AnyElement,
@@ -1013,7 +1019,7 @@ fn creator_fields_row(
 
 /// Icon beside an Info row's name. Every field gets one: fields without a specific icon share
 /// a plain text icon, so the labels stay aligned. Icons are Lucide, except `ai-doi` (Academicons).
-fn info_field_icon(field: &str) -> Option<&'static str> {
+pub(crate) fn info_field_icon(field: &str) -> Option<&'static str> {
     Some(match field {
         "title" | "caseName" | "nameOfAct" | "partTitle" | "sessionTitle" => "type",
         "abstractNote" => "align-left",
@@ -1073,15 +1079,6 @@ fn creator_role_icon(creator_type: &str) -> &'static str {
     }
 }
 
-/// The year, month and day found in a date, as a muted line under the date field.
-fn date_hint_line(hint: String, theme: &ThemeTokens) -> Div {
-    div()
-        .px(px(6.))
-        .text_size(px(10.5 * theme.scale))
-        .text_color(theme.muted_foreground)
-        .child(hint)
-}
-
 /// Compact external-link quick-action chip (used for PubMed / PubMed Central links).
 fn render_external_chip(
     id: SharedString,
@@ -1125,7 +1122,7 @@ fn render_external_chip(
 
 /// One schema field of the Info section: its name, its value (click to edit) and, for a DOI or a
 /// web address, a button that opens it. PMID, PMCID, and Extra lines carrying them also expose
-/// compact "View on PubMed" / "View on PMC" chips. A date shows the year, month and day found in it.
+/// compact "View on PubMed" / "View on PMC" chips. Dates have [fields of their own](crate::date_field).
 #[allow(clippy::too_many_arguments)]
 fn render_info_field_row(
     view: &ItemPaneView,
@@ -1141,11 +1138,11 @@ fn render_info_field_row(
     let field_key = def.field.as_str();
     let raw_val = data_str(detail, field_key).to_owned();
     let is_editing = editing_field == Some(field_key);
+    if def.editor == FieldEditor::Date {
+        return render_date_row(view, def, &raw_val, is_editing, theme, cx);
+    }
 
     let val_el: AnyElement = if is_editing {
-        let hint = (def.editor == FieldEditor::Date)
-            .then(|| date_parts_hint(view.field_input.read(cx).text()))
-            .flatten();
         let is_autosuggest = is_autosuggest_field(field_key);
         let field_suggest_list = if is_autosuggest {
             let suggestions = view.field_suggestions(field_key, cx);
@@ -1196,7 +1193,6 @@ fn render_info_field_row(
             .gap(px(3.))
             .child(input_box)
             .when_some(field_suggest_list, |d, list| d.child(list))
-            .when_some(hint, |d, h| d.child(date_hint_line(h, theme)))
             .into_any_element()
     } else {
         let is_empty = raw_val.is_empty();
@@ -1322,9 +1318,6 @@ fn render_info_field_row(
         } else {
             None
         };
-        let hint = (def.editor == FieldEditor::Date)
-            .then(|| date_parts_hint(&raw_val))
-            .flatten();
         div()
             .flex()
             .flex_col()
@@ -1355,7 +1348,6 @@ fn render_info_field_row(
                     }),
             )
             .when_some(quick_chips, |d, chips| d.child(chips))
-            .when_some(hint, |d, h| d.child(date_hint_line(h, theme)))
             .into_any_element()
     };
 

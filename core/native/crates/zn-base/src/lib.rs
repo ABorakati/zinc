@@ -1,3 +1,4 @@
+pub mod date;
 pub mod error;
 pub mod html;
 pub mod http;
