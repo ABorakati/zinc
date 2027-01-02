@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use gpui::Context;
-use zn_base::traits::SqlValue;
+use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::collections::{add_items_to_collection, remove_items_from_collection};
 use zn_db::db::items::{ListOptions, RelatedItem, list_items};
 use zn_db::db::tags::TagCount;
@@ -186,6 +186,69 @@ pub fn rank_tag_suggestions<'a>(
         .collect()
 }
 
+/// Every value of an allowlisted metadata field in a library, with how often it is used. Reads the
+/// whole library, so not while drawing.
+pub fn read_field_values(db: &dyn SqlBackend, library_id: i64, field: &str) -> Vec<FieldValueSuggestion> {
+    if !is_autosuggest_field(field) {
+        return Vec::new();
+    }
+    let sql = format!(
+        "SELECT trim(CAST(json_extract(i.data, '$.{field}') AS TEXT)) AS val, count(*) AS count \
+         FROM items i \
+         WHERE i.deleted = 0 AND i.library_id = ? AND json_extract(i.data, '$.{field}') IS NOT NULL \
+         GROUP BY val"
+    );
+    db.query_rows(&sql, &[SqlValue::Integer(library_id)])
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            let value = r.get_str("val")?.trim();
+            (!value.is_empty()).then(|| FieldValueSuggestion {
+                value: value.to_owned(),
+                count: r.get_i64("count").unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Every creator of a library, with how often the name is used. Reads the whole library, so not
+/// while drawing.
+pub fn read_creators(db: &dyn SqlBackend, library_id: i64) -> Vec<CreatorSuggestion> {
+    db.query_rows(
+        "SELECT
+           trim(COALESCE(json_extract(c.value, '$.lastName'), json_extract(c.value, '$.name'), '')) AS last_name,
+           trim(COALESCE(json_extract(c.value, '$.firstName'), '')) AS first_name,
+           trim(COALESCE(json_extract(c.value, '$.creatorType'), 'author')) AS creator_type,
+           count(*) AS count
+         FROM items i, json_each(i.data, '$.creators') c
+         WHERE i.deleted = 0 AND i.library_id = ?
+         GROUP BY lower(last_name), lower(first_name)",
+        &[SqlValue::Integer(library_id)],
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|r| {
+        let last_name = r.get_str("last_name").unwrap_or("").trim().to_owned();
+        let first_name = r.get_str("first_name").unwrap_or("").trim().to_owned();
+        if last_name.is_empty() && first_name.is_empty() {
+            return None;
+        }
+        let creator_type = r
+            .get_str("creator_type")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("author")
+            .to_owned();
+        Some(CreatorSuggestion {
+            first_name,
+            last_name,
+            creator_type,
+            count: r.get_i64("count").unwrap_or(0),
+        })
+    })
+    .collect()
+}
+
 /// Escape `%`, `_` and `\` so `text` matches itself in a SQL `LIKE ... ESCAPE '\'` pattern.
 fn escape_like(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -231,91 +294,6 @@ impl AppState {
             })
             .collect();
         rank_tag_suggestions(&found, query, exclude, limit)
-    }
-
-    /// Suggest distinct values for an allowlisted metadata field in the open library.
-    pub fn suggest_field_values(
-        &self,
-        field: &str,
-        query: &str,
-        limit: usize,
-    ) -> Vec<FieldValueSuggestion> {
-        if !is_autosuggest_field(field) || query.trim().is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let sql = format!(
-            "SELECT trim(CAST(json_extract(i.data, '$.{field}') AS TEXT)) AS val, count(*) AS count \
-             FROM items i \
-             WHERE i.deleted = 0 AND i.library_id = ? AND json_extract(i.data, '$.{field}') IS NOT NULL \
-             GROUP BY val"
-        );
-        let rows = self
-            .db
-            .query_rows(&sql, &[SqlValue::Integer(self.library_id)])
-            .unwrap_or_default();
-        let found: Vec<FieldValueSuggestion> = rows
-            .into_iter()
-            .filter_map(|r| {
-                let value = r.get_str("val")?.trim().to_owned();
-                if value.is_empty() {
-                    return None;
-                }
-                Some(FieldValueSuggestion {
-                    value,
-                    count: r.get_i64("count").unwrap_or(0),
-                })
-            })
-            .collect();
-        rank_field_suggestions(&found, query, limit)
-    }
-
-    /// Suggest creators from existing items in the open library matching `last_query` / `first_query`.
-    pub fn suggest_creators(
-        &self,
-        last_query: &str,
-        first_query: &str,
-        limit: usize,
-    ) -> Vec<CreatorSuggestion> {
-        if (last_query.trim().is_empty() && first_query.trim().is_empty()) || limit == 0 {
-            return Vec::new();
-        }
-        let rows = self
-            .db
-            .query_rows(
-                "SELECT
-                   trim(COALESCE(json_extract(c.value, '$.lastName'), json_extract(c.value, '$.name'), '')) AS last_name,
-                   trim(COALESCE(json_extract(c.value, '$.firstName'), '')) AS first_name,
-                   trim(COALESCE(json_extract(c.value, '$.creatorType'), 'author')) AS creator_type,
-                   count(*) AS count
-                 FROM items i, json_each(i.data, '$.creators') c
-                 WHERE i.deleted = 0 AND i.library_id = ?
-                 GROUP BY lower(last_name), lower(first_name)",
-                &[SqlValue::Integer(self.library_id)],
-            )
-            .unwrap_or_default();
-        let found: Vec<CreatorSuggestion> = rows
-            .into_iter()
-            .filter_map(|r| {
-                let last_name = r.get_str("last_name").unwrap_or("").trim().to_owned();
-                let first_name = r.get_str("first_name").unwrap_or("").trim().to_owned();
-                if last_name.is_empty() && first_name.is_empty() {
-                    return None;
-                }
-                let creator_type = r
-                    .get_str("creator_type")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("author")
-                    .to_owned();
-                Some(CreatorSuggestion {
-                    first_name,
-                    last_name,
-                    creator_type,
-                    count: r.get_i64("count").unwrap_or(0),
-                })
-            })
-            .collect();
-        rank_creator_suggestions(&found, last_query, first_query, limit)
     }
 
     /// Items of the open library that match what the user typed, for the "Add Related" picker.

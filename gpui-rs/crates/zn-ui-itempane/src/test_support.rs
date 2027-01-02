@@ -600,6 +600,16 @@ impl ItemPaneView {
             .update(cx, |_, cx| cx.emit(zn_ui_theme::TextInputEvent::Submit(text)));
     }
 
+    /// The journals, publishers or places under the field being edited, best first.
+    pub fn test_field_suggestions(&self, field: &str, cx: &gpui::App) -> Vec<String> {
+        self.field_suggestions(field, cx).iter().map(|s| s.value.clone()).collect()
+    }
+
+    /// The names under the creator row being edited, best first.
+    pub fn test_creator_suggestions(&self, cx: &gpui::App) -> Vec<String> {
+        self.creator_suggestions(cx).iter().map(|c| c.last_name.clone()).collect()
+    }
+
     /// The suggestions under the tag box now, best first.
     pub fn test_tag_suggestions(&self, cx: &gpui::App) -> Vec<String> {
         self.tag_suggestions(cx).into_iter().map(|t| t.tag).collect()

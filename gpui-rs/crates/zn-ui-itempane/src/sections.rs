@@ -706,7 +706,7 @@ fn creator_input_box(input: impl IntoElement, theme: &ThemeTokens) -> Div {
 /// Inline Quiet Paper list of previously used values for an auto-suggested metadata field
 /// (journal, publisher, place, etc.) with right-aligned frequency pills.
 fn render_field_suggestions(
-    rows: Vec<FieldValueSuggestion>,
+    rows: &[FieldValueSuggestion],
     highlighted: Option<usize>,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
@@ -724,7 +724,7 @@ fn render_field_suggestions(
         .border_color(theme.border)
         .bg(theme.card)
         .p(px(4.));
-    for (i, item) in rows.into_iter().enumerate() {
+    for (i, item) in rows.iter().enumerate() {
         let pick = item.value.clone();
         list = list.child(
             div()
@@ -754,7 +754,7 @@ fn render_field_suggestions(
                         .text_ellipsis()
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.foreground)
-                        .child(item.value),
+                        .child(item.value.clone()),
                 )
                 .child(
                     div()
@@ -776,7 +776,7 @@ fn render_field_suggestions(
 /// Inline Quiet Paper list of matching creators from the library (`"Last, First"` or `"Last"`
 /// for single-field names) with right-aligned frequency pills. Clicking fills both name boxes.
 fn render_creator_suggestions(
-    rows: Vec<CreatorSuggestion>,
+    rows: &[CreatorSuggestion],
     highlighted: Option<usize>,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
@@ -794,7 +794,7 @@ fn render_creator_suggestions(
         .border_color(theme.border)
         .bg(theme.card)
         .p(px(4.));
-    for (i, item) in rows.into_iter().enumerate() {
+    for (i, item) in rows.iter().enumerate() {
         let last = item.last_name.clone();
         let first = item.first_name.clone();
         let display = match (last.trim().is_empty(), first.trim().is_empty()) {
@@ -997,7 +997,7 @@ fn creator_fields_row(
                 .gap(px(3.))
                 .child(fields)
                 .child(render_creator_suggestions(
-                    suggestions,
+                    &suggestions,
                     view.creator_suggest_index,
                     theme,
                     cx,
@@ -1150,7 +1150,7 @@ fn render_info_field_row(
         let field_suggest_list = if is_autosuggest {
             let suggestions = view.field_suggestions(field_key, cx);
             (!suggestions.is_empty()).then(|| {
-                render_field_suggestions(suggestions, view.field_suggest_index, theme, cx)
+                render_field_suggestions(&suggestions, view.field_suggest_index, theme, cx)
             })
         } else {
             None

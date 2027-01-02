@@ -730,3 +730,42 @@ fn related_items_are_found_in_the_whole_library_and_linked_and_unlinked(cx: &mut
     r.act(|v, cx| v.test_remove_related(KEY, OTHER, cx));
     assert!(r.stored(KEY).related.unwrap_or_default().is_empty());
 }
+
+// The pane is drawn again for every step of scrolling, and reading all journals or authors of a
+// large library takes longer than a frame. The library is read once per edit, not per drawing.
+#[gpui::test]
+fn suggestions_are_read_once_when_an_edit_begins(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "ipf-suggest-once", |db| {
+        put_item(db, KEY, "journalArticle", json!({ "title": "A paper" }));
+        let creators = json!([{ "creatorType": "author", "lastName": "Quiet", "firstName": "Ann" }]);
+        put_item(
+            db,
+            "ITEM0002",
+            "journalArticle",
+            json!({ "title": "B", "publicationTitle": "Quiet Journal", "creators": creators }),
+        );
+    });
+    let forget = |r: &Rig| {
+        let db = r.fixture.open_db().expect("db");
+        db.execute("UPDATE items SET data = '{}' WHERE key = 'ITEM0002'", &[]).expect("update");
+    };
+    let v = r.view.clone();
+
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_field_edit("publicationTitle", "qui", window, cx)));
+    r.settle();
+    let journals = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_field_suggestions("publicationTitle", cx));
+    assert_eq!(journals(&r), vec!["Quiet Journal"]);
+
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_creator_edit(None, false, window, cx)));
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_set_creator_inputs("qui", "", cx)));
+    r.settle();
+    let names = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_creator_suggestions(cx));
+    assert_eq!(names(&r), vec!["Quiet"]);
+    forget(&r);
+    r.redraw();
+    assert_eq!(names(&r), vec!["Quiet"], "drawing does not read the library");
+
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_field_edit("publicationTitle", "qui", window, cx)));
+    r.settle();
+    assert!(journals(&r).is_empty(), "the next edit reads it again");
+}

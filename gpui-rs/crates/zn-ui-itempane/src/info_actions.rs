@@ -6,10 +6,7 @@ use gpui::{App, Context, Focusable, Window};
 use serde_json::{Map, Value};
 use zn_db::db::items::get_item_detail;
 use zn_db::db::tags::TagCount;
-use zn_ui_state::backend::item_fields::{
-    CreatorSuggestion, FieldValueSuggestion, METADATA_SUGGESTION_LIMIT, TAG_SUGGESTION_LIMIT,
-    is_autosuggest_field,
-};
+use zn_ui_state::backend::item_fields::TAG_SUGGESTION_LIMIT;
 use zn_ui_state::{RelatedItem, ToastKind};
 
 use crate::ItemPaneView;
@@ -260,18 +257,6 @@ impl ItemPaneView {
 
     // -- metadata field & creator auto-suggest --------------------------------------------
 
-    /// Library values matching what is typed in an auto-suggested metadata field (such as
-    /// publication title, publisher, or place).
-    pub(crate) fn field_suggestions(&self, field: &str, cx: &App) -> Vec<FieldValueSuggestion> {
-        if !is_autosuggest_field(field) {
-            return Vec::new();
-        }
-        let query = self.field_input.read(cx).text();
-        self.state
-            .read(cx)
-            .suggest_field_values(field, query, METADATA_SUGGESTION_LIMIT)
-    }
-
     /// Down / Up in an auto-suggested metadata field: move the highlight through suggestions.
     pub(crate) fn move_field_suggestion(
         &mut self,
@@ -320,20 +305,6 @@ impl ItemPaneView {
         }
         self.apply_field_suggestion(&value, cx);
         true
-    }
-
-    /// Creators in the open library matching what is typed in the last-name (`field_input`) and
-    /// first-name (`creator_first_input`) boxes.
-    pub(crate) fn creator_suggestions(&self, cx: &App) -> Vec<CreatorSuggestion> {
-        let last = self.field_input.read(cx).text();
-        let first = if self.creator_two_field {
-            self.creator_first_input.read(cx).text()
-        } else {
-            ""
-        };
-        self.state
-            .read(cx)
-            .suggest_creators(last, first, METADATA_SUGGESTION_LIMIT)
     }
 
     /// Down / Up in a creator editor row: move the highlight through creator suggestions.

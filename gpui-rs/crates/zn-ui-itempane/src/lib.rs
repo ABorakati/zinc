@@ -13,6 +13,7 @@ pub(crate) mod related_discovery;
 pub mod rich_note;
 pub mod schema_fields;
 mod sections;
+mod suggestions;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
 mod util;
@@ -45,6 +46,7 @@ use gpui::{
 };
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
+use zn_ui_state::backend::item_fields::{CreatorSuggestion, FieldValueSuggestion};
 use zn_ui_state::{
     AppState, AttachForm, ItemPaneHeaderMode, ItemSection, LibraryView, MenuAction, PopupMenuItem,
     SectionDestination, ToastKind,
@@ -218,6 +220,8 @@ pub struct ItemPaneView {
     pub(crate) field_suggest_index: Option<usize>,
     /// The creator suggestion the arrow keys moved to.
     pub(crate) creator_suggest_index: Option<usize>,
+    pub(crate) field_suggestions: suggestions::Suggestions<FieldValueSuggestion>,
+    pub(crate) creator_suggestions: suggestions::Suggestions<CreatorSuggestion>,
     /// Active sub-tab inside the Related section (`Linked`, `Cited By`, or `Related Records`).
     pub(crate) related_tab: related_discovery::RelatedSubTab,
     /// Bounded cache of Citing Articles and Related Records per `(item_key, doi)`.
@@ -494,6 +498,8 @@ impl ItemPaneView {
             tag_suggest_index: None,
             field_suggest_index: None,
             creator_suggest_index: None,
+            field_suggestions: Default::default(),
+            creator_suggestions: Default::default(),
             related_tab: related_discovery::RelatedSubTab::default(),
             discovery_cache: related_discovery::DiscoveryCache::default(),
             bulk_collection_picker_open: false,
@@ -1074,6 +1080,7 @@ impl ItemPaneView {
         self.field_suggest_index = None;
         self.creator_suggest_index = None;
         self.active_edit = item_key.map(|k| (k, field.to_owned(), initial.clone()));
+        self.read_suggestions(field, cx);
 
         let multiline = schema_fields::FieldEditor::of(field) == schema_fields::FieldEditor::Multiline;
         self.field_input.update(cx, |inp, cx| {
@@ -1314,6 +1321,7 @@ impl ItemPaneView {
             self.set_creator_inputs(row.two_field, row.last, row.first, cx);
             let snapshot = self.edit_snapshot(field, cx);
             self.active_edit = Some((item_key, field.to_owned(), snapshot));
+            self.read_suggestions(field, cx);
             self.state.update(cx, |s, cx| {
                 s.editing_field = Some(field.to_owned());
                 cx.notify();
