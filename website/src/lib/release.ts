@@ -1,9 +1,9 @@
 // The current release. Every version, date and download link on the site comes from here: bump these with each release
 // (docs/developer-guide/releasing.md). Zinc Web has its own versions: a release has
 // the Firefox add-on only when it could be signed (docs/developer-guide/extension-release.md).
-export const version = "0.10.2";
-export const released = "1 January 2027";
-export const webVersion = "0.10.2"; // Chrome and Edge
+export const version = "0.10.3";
+export const released = "2 January 2027";
+export const webVersion = "0.10.3"; // Chrome and Edge
 export const firefoxWebVersion = "0.8.0";
 
 const at = (v: string) => `https://github.com/ABorakati/zinc/releases/download/v${v}/`;
