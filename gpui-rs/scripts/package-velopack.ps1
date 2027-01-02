@@ -11,10 +11,15 @@
       releases.win.json, assets.win.json, RELEASES
 
     Binaries and the setup executable are Authenticode-signed when `$env:ZN_SIGN_CERT` is set.
+    Pass `-StageOnly` and then `-PackOnly` to insert an external signing step (such as SignPath
+    in GitHub Actions) between staging `gpui-rs/dist/velopack-stage/` and running `vpk pack`.
 .EXAMPLE
     pwsh gpui-rs/scripts/package-velopack.ps1
 .EXAMPLE
     pwsh gpui-rs/scripts/package-velopack.ps1 -Version 0.2.0 -DownloadPreviousRepo "https://github.com/ABorakati/zinc"
+.EXAMPLE
+    pwsh gpui-rs/scripts/package-velopack.ps1 -StageOnly
+    pwsh gpui-rs/scripts/package-velopack.ps1 -PackOnly
 #>
 [CmdletBinding()]
 param(
@@ -23,6 +28,8 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipWord,
     [switch]$SkipConnector,
+    [switch]$StageOnly,
+    [switch]$PackOnly,
     [string]$DownloadPreviousRepo = "",
     [string]$ReleaseNotes = "",
     [string]$OutDir = ""
@@ -30,6 +37,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($StageOnly -and $PackOnly) {
+    throw "-StageOnly and -PackOnly cannot be combined."
+}
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $GpuiRsRoot = Split-Path -Parent $ScriptDir
@@ -43,23 +54,37 @@ if (-not $OutDir) {
 }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 
-# 1. Verify Velopack CLI (`vpk`) is installed
-$vpkCmd = Get-Command "vpk" -ErrorAction SilentlyContinue
-$VpkExe = if ($vpkCmd) {
-    $vpkCmd.Source
-} else {
-    $dotnetTool = Join-Path $env:USERPROFILE ".dotnet\tools\vpk.exe"
-    if (Test-Path -LiteralPath $dotnetTool -PathType Leaf) {
-        $dotnetTool
+# 1. Verify Velopack CLI (`vpk`) is installed (not needed for -StageOnly)
+$VpkExe = $null
+if (-not $StageOnly) {
+    $vpkCmd = Get-Command "vpk" -ErrorAction SilentlyContinue
+    $VpkExe = if ($vpkCmd) {
+        $vpkCmd.Source
     } else {
-        $null
+        $dotnetTool = Join-Path $env:USERPROFILE ".dotnet\tools\vpk.exe"
+        if (Test-Path -LiteralPath $dotnetTool -PathType Leaf) {
+            $dotnetTool
+        } else {
+            $null
+        }
+    }
+    if (-not $VpkExe) {
+        throw "vpk was not found on PATH or at $env:USERPROFILE\.dotnet\tools\vpk.exe. Install it with: dotnet tool install -g vpk"
     }
 }
-if (-not $VpkExe) {
-    throw "vpk was not found on PATH or at $env:USERPROFILE\.dotnet\tools\vpk.exe. Install it with: dotnet tool install -g vpk"
-}
+
+$StageDir = Join-Path $GpuiRsRoot "dist" | Join-Path -ChildPath "velopack-stage"
 
 # 2. Resolve version and build stamp (<version>+<short-sha>-<yyyymmdd>)
+if ($PackOnly -and -not $env:ZN_BUILD_STAMP) {
+    $stagedVersionFile = Join-Path $StageDir "version.txt"
+    if (Test-Path -LiteralPath $stagedVersionFile -PathType Leaf) {
+        $stagedStamp = (Get-Content -LiteralPath $stagedVersionFile -Raw).Trim()
+        if ($stagedStamp) {
+            $env:ZN_BUILD_STAMP = $stagedStamp
+        }
+    }
+}
 $BuildInfo = Resolve-ZincBuildInfo -GpuiRsRoot $GpuiRsRoot -RepoRoot $RepoRoot -Version $Version
 $Version = $BuildInfo.Version
 $BuildStamp = $BuildInfo.BuildStamp
@@ -67,87 +92,106 @@ $BuildStamp = $BuildInfo.BuildStamp
 $env:ZN_RELEASE = $Version
 $env:ZN_BUILD_STAMP = $BuildStamp
 
-Write-Host "[package-velopack] Windows x64 | Version: $Version ($BuildStamp) | vpk: $VpkExe" -ForegroundColor Cyan
+$modeLabel = if ($StageOnly) { "stage-only" } elseif ($PackOnly) { "pack-only" } else { "full" }
+Write-Host "[package-velopack] Windows x64 ($modeLabel) | Version: $Version ($BuildStamp)$(if ($VpkExe) { " | vpk: $VpkExe" })" -ForegroundColor Cyan
 
-# 3. Build & stage standalone app + vendor/ into gpui-rs/dist/zinc/
-$BundleDir = Join-Path $GpuiRsRoot "dist" | Join-Path -ChildPath "zinc"
-$bundleParams = @{ Release = $true }
-if ($Offline) { $bundleParams["Offline"] = $true }
-if ($SkipBuild) { $bundleParams["SkipBuild"] = $true }
-& (Join-Path $ScriptDir "bundle-standalone.ps1") @bundleParams
+if (-not $PackOnly) {
+    # 3. Build & stage standalone app + vendor/ into gpui-rs/dist/zinc/
+    $BundleDir = Join-Path $GpuiRsRoot "dist" | Join-Path -ChildPath "zinc"
+    $bundleParams = @{ Release = $true }
+    if ($Offline) { $bundleParams["Offline"] = $true }
+    if ($SkipBuild) { $bundleParams["SkipBuild"] = $true }
+    & (Join-Path $ScriptDir "bundle-standalone.ps1") @bundleParams
 
-$BundleExe = Join-Path $BundleDir "zinc-gpui.exe"
-if (-not (Test-Path -LiteralPath $BundleExe -PathType Leaf)) {
-    throw "Expected zinc-gpui.exe not found at: $BundleExe"
-}
-$BundleDll = Join-Path $BundleDir "zinc_app.dll"
-if (-not (Test-Path -LiteralPath $BundleDll -PathType Leaf)) {
-    throw "Expected zinc_app.dll not found at: $BundleDll"
-}
-$BundleCliExe = Join-Path $BundleDir "bin\zinc.exe"
-if (-not (Test-Path -LiteralPath $BundleCliExe -PathType Leaf)) {
-    throw "Expected bin\zinc.exe not found at: $BundleCliExe"
-}
-
-# 4. Assemble clean Velopack staging directory (gpui-rs/dist/velopack-stage/)
-$StageDir = Join-Path $GpuiRsRoot "dist" | Join-Path -ChildPath "velopack-stage"
-if (Test-Path -LiteralPath $StageDir) {
-    Remove-Item -LiteralPath $StageDir -Recurse -Force
-}
-New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
-
-foreach ($entry in (Get-ChildItem -LiteralPath $BundleDir -Force)) {
-    Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $StageDir $entry.Name) -Recurse -Force
-}
-
-Set-Content -LiteralPath (Join-Path $StageDir "version.txt") -Value $BuildStamp -Encoding UTF8 -NoNewline
-
-# 4a. Installer helper script
-$InstallerSrc = Join-Path $GpuiRsRoot "packaging\nsis\zinc-installer-helper.ps1"
-if (-not (Test-Path -LiteralPath $InstallerSrc -PathType Leaf)) {
-    throw "Installer helper not found at: $InstallerSrc"
-}
-$InstallerDstDir = Join-Path $StageDir "installer"
-New-Item -ItemType Directory -Path $InstallerDstDir -Force | Out-Null
-Copy-Item -LiteralPath $InstallerSrc -Destination (Join-Path $InstallerDstDir "zinc-installer-helper.ps1") -Force
-
-# 4b. Microsoft Word COM add-in
-if (-not $SkipWord) {
-    $WordScriptsDir = Join-Path $RepoRoot "word"
-    $WordStageCache = Join-Path $GpuiRsRoot "dist\packager-cache\word"
-    Build-ZincWordAddin -RepoRoot $RepoRoot -StageDir $WordStageCache -SkipBuild:$SkipBuild -Tag "package-velopack"
-
-    $WordDst = Join-Path $StageDir "word"
-    New-Item -ItemType Directory -Path $WordDst -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $WordStageCache "addin") -Destination (Join-Path $WordDst "addin") -Recurse -Force
-    foreach ($scriptName in @("install.ps1", "uninstall.ps1")) {
-        $srcScript = Join-Path $WordScriptsDir $scriptName
-        if (-not (Test-Path -LiteralPath $srcScript -PathType Leaf)) {
-            throw "Word add-in script not found at: $srcScript"
-        }
-        Copy-Item -LiteralPath $srcScript -Destination (Join-Path $WordDst $scriptName) -Force
+    $BundleExe = Join-Path $BundleDir "zinc-gpui.exe"
+    if (-not (Test-Path -LiteralPath $BundleExe -PathType Leaf)) {
+        throw "Expected zinc-gpui.exe not found at: $BundleExe"
     }
-    Write-Host "[package-velopack] Staged Word COM add-in into $WordDst"
+    $BundleDll = Join-Path $BundleDir "zinc_app.dll"
+    if (-not (Test-Path -LiteralPath $BundleDll -PathType Leaf)) {
+        throw "Expected zinc_app.dll not found at: $BundleDll"
+    }
+    $BundleCliExe = Join-Path $BundleDir "bin\zinc.exe"
+    if (-not (Test-Path -LiteralPath $BundleCliExe -PathType Leaf)) {
+        throw "Expected bin\zinc.exe not found at: $BundleCliExe"
+    }
+
+    # 4. Assemble clean Velopack staging directory (gpui-rs/dist/velopack-stage/)
+    if (Test-Path -LiteralPath $StageDir) {
+        Remove-Item -LiteralPath $StageDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+
+    foreach ($entry in (Get-ChildItem -LiteralPath $BundleDir -Force)) {
+        Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $StageDir $entry.Name) -Recurse -Force
+    }
+
+    Set-Content -LiteralPath (Join-Path $StageDir "version.txt") -Value $BuildStamp -Encoding UTF8 -NoNewline
+
+    # 4a. Installer helper script
+    $InstallerSrc = Join-Path $GpuiRsRoot "packaging\nsis\zinc-installer-helper.ps1"
+    if (-not (Test-Path -LiteralPath $InstallerSrc -PathType Leaf)) {
+        throw "Installer helper not found at: $InstallerSrc"
+    }
+    $InstallerDstDir = Join-Path $StageDir "installer"
+    New-Item -ItemType Directory -Path $InstallerDstDir -Force | Out-Null
+    Copy-Item -LiteralPath $InstallerSrc -Destination (Join-Path $InstallerDstDir "zinc-installer-helper.ps1") -Force
+
+    # 4b. Microsoft Word COM add-in
+    if (-not $SkipWord) {
+        $WordScriptsDir = Join-Path $RepoRoot "word"
+        $WordStageCache = Join-Path $GpuiRsRoot "dist\packager-cache\word"
+        Build-ZincWordAddin -RepoRoot $RepoRoot -StageDir $WordStageCache -SkipBuild:$SkipBuild -Tag "package-velopack"
+
+        $WordDst = Join-Path $StageDir "word"
+        New-Item -ItemType Directory -Path $WordDst -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $WordStageCache "addin") -Destination (Join-Path $WordDst "addin") -Recurse -Force
+        foreach ($scriptName in @("install.ps1", "uninstall.ps1")) {
+            $srcScript = Join-Path $WordScriptsDir $scriptName
+            if (-not (Test-Path -LiteralPath $srcScript -PathType Leaf)) {
+                throw "Word add-in script not found at: $srcScript"
+            }
+            Copy-Item -LiteralPath $srcScript -Destination (Join-Path $WordDst $scriptName) -Force
+        }
+        Write-Host "[package-velopack] Staged Word COM add-in into $WordDst"
+    } else {
+        Write-Host "[package-velopack] -SkipWord: leaving the Word COM add-in out" -ForegroundColor Yellow
+    }
+
+    # 4c. Browser connector native-messaging host (+ optional unpacked MV3 extension)
+    if (-not $SkipConnector) {
+        $ConnDst = Join-Path $StageDir "connector"
+        $conn = Build-ZincConnector -RepoRoot $RepoRoot -GpuiRsRoot $GpuiRsRoot -StageDir $ConnDst -SkipBuild:$SkipBuild -Offline:$Offline -Tag "package-velopack"
+        Write-Host "[package-velopack] Staged browser connector into $ConnDst (how-to: $($conn.HasHowto), extension: $($conn.HasExtension))"
+    } else {
+        Write-Host "[package-velopack] -SkipConnector: leaving the browser connector out" -ForegroundColor Yellow
+    }
+
+    Assert-VisualCppRuntime -Root $StageDir -Tag "package-velopack"
+
+    # 5. Sign executables (staged Word DLL and connector host are signed by their helpers)
+    $StagedExe = Join-Path $StageDir "zinc-gpui.exe"
+    Invoke-OptionalCodeSign -TargetFile $StagedExe
+    Invoke-OptionalCodeSign -TargetFile (Join-Path $StageDir "zinc_app.dll")
+    Invoke-OptionalCodeSign -TargetFile (Join-Path $StageDir "bin\zinc.exe")
+
+    if ($StageOnly) {
+        Write-Host "[package-velopack] -StageOnly complete: payload staged in $StageDir" -ForegroundColor Green
+        return
+    }
 } else {
-    Write-Host "[package-velopack] -SkipWord: leaving the Word COM add-in out" -ForegroundColor Yellow
+    if (-not (Test-Path -LiteralPath $StageDir -PathType Container)) {
+        throw "-PackOnly requested, but staging directory does not exist: $StageDir"
+    }
+    foreach ($req in @("zinc-gpui.exe", "zinc_app.dll", "bin\zinc.exe")) {
+        $reqPath = Join-Path $StageDir $req
+        if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
+            throw "-PackOnly requested, but required staged file is missing: $reqPath"
+        }
+    }
+    Assert-VisualCppRuntime -Root $StageDir -Tag "package-velopack"
+    $StagedExe = Join-Path $StageDir "zinc-gpui.exe"
 }
-
-# 4c. Browser connector native-messaging host (+ optional unpacked MV3 extension)
-if (-not $SkipConnector) {
-    $ConnDst = Join-Path $StageDir "connector"
-    $conn = Build-ZincConnector -RepoRoot $RepoRoot -GpuiRsRoot $GpuiRsRoot -StageDir $ConnDst -SkipBuild:$SkipBuild -Offline:$Offline -Tag "package-velopack"
-    Write-Host "[package-velopack] Staged browser connector into $ConnDst (how-to: $($conn.HasHowto), extension: $($conn.HasExtension))"
-} else {
-    Write-Host "[package-velopack] -SkipConnector: leaving the browser connector out" -ForegroundColor Yellow
-}
-
-Assert-VisualCppRuntime -Root $StageDir -Tag "package-velopack"
-
-# 5. Sign executables (staged Word DLL and connector host are signed by their helpers)
-$StagedExe = Join-Path $StageDir "zinc-gpui.exe"
-Invoke-OptionalCodeSign -TargetFile $StagedExe
-Invoke-OptionalCodeSign -TargetFile (Join-Path $StageDir "zinc_app.dll")
-Invoke-OptionalCodeSign -TargetFile (Join-Path $StageDir "bin\zinc.exe")
 
 # 6. Prepare clean output directory and optionally download previous Velopack release for delta generation
 if (Test-Path -LiteralPath $OutDir) {

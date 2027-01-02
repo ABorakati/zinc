@@ -667,8 +667,11 @@ jobs:
       (github.event_name == 'workflow_dispatch' || github.event_name == 'release')
       && needs.gate.outputs.promote_run_id == ''
       && needs.gate.outputs.package_matrix != '[]'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -792,13 +795,96 @@ jobs:
           name: zinc-browser-extension
           path: extension/dist
 
-      - name: Package Windows Velopack installer & portable ZIP (with Word add-in and connector)
+      - name: Stage Windows Velopack payload (with Word add-in and connector)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          if ($env:PACK_VERSION) {
+            $env:ZN_RELEASE = $env:PACK_VERSION -creplace '^v', ''
+          }
+          & gpui-rs/scripts/package-velopack.ps1 -StageOnly
+          if (-not (Test-Path gpui-rs/dist/velopack-stage/connector/extension/manifest.json)) { throw 'the package has no browser extension' }
+
+      - name: Prepare unsigned Windows binaries for SignPath
+        if: matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          $stage = "gpui-rs/dist/velopack-stage"
+          $out = "gpui-rs/dist/signpath-unsigned-binaries"
+          if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+          $targets = @(
+            "zinc-gpui.exe",
+            "zinc_app.dll",
+            "bin/zinc.exe",
+            "connector/zinc-host.exe",
+            "word/addin/ZoteroNextWord.dll"
+          )
+          foreach ($rel in $targets) {
+            $src = Join-Path $stage $rel
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+              throw "Missing expected PE binary to sign: $src"
+            }
+            $dst = Join-Path $out $rel
+            New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
+            Copy-Item -LiteralPath $src -Destination $dst -Force
+          }
+
+      - name: Upload unsigned Windows binaries for SignPath
+        id: upload-unsigned-binaries
+        if: matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zinc-signpath-unsigned-binaries
+          path: gpui-rs/dist/signpath-unsigned-binaries
+          retention-days: 1
+
+      - name: Sign Windows binaries via SignPath
+        if: matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'zinc' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_BINARIES_ARTIFACT_CONFIG_SLUG || 'windows-binaries' }}
+          github-artifact-id: ${{ steps.upload-unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: gpui-rs/dist/signpath-signed-binaries
+
+      - name: Verify and overlay SignPath-signed Windows binaries
+        if: matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          $signedRoot = "gpui-rs/dist/signpath-signed-binaries"
+          $stage = "gpui-rs/dist/velopack-stage"
+          $targets = @(
+            "zinc-gpui.exe",
+            "zinc_app.dll",
+            "bin/zinc.exe",
+            "connector/zinc-host.exe",
+            "word/addin/ZoteroNextWord.dll"
+          )
+          foreach ($rel in $targets) {
+            $signed = Join-Path $signedRoot $rel
+            if (-not (Test-Path -LiteralPath $signed -PathType Leaf)) {
+              throw "SignPath output is missing expected signed binary: $signed"
+            }
+            $sig = Get-AuthenticodeSignature -FilePath $signed
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode verification failed for ${rel}: $($sig.Status) ($($sig.StatusMessage))"
+            }
+            Write-Host "Verified signature on ${rel}: $($sig.SignerCertificate.Subject)"
+            Copy-Item -LiteralPath $signed -Destination (Join-Path $stage $rel) -Force
+          }
+
+      - name: Pack Windows Velopack installer & portable ZIP
         if: matrix.os == 'windows-latest'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          $packArgs = @{}
+          $packArgs = @{ PackOnly = $true }
           if ($env:PACK_VERSION) {
             $env:ZN_RELEASE = $env:PACK_VERSION -creplace '^v', ''
             $packArgs["DownloadPreviousRepo"] = "https://github.com/${{ github.repository }}"
@@ -806,7 +892,49 @@ jobs:
           & gpui-rs/scripts/package-velopack.ps1 @packArgs
           if (-not (Test-Path gpui-rs/dist/release/Zinc-win-Setup.exe)) { throw 'no Velopack installer was built' }
           if (-not (Test-Path gpui-rs/dist/release/releases.win.json)) { throw 'no Velopack releases.win.json was built' }
-          if (-not (Test-Path gpui-rs/dist/velopack-stage/connector/extension/manifest.json)) { throw 'the package has no browser extension' }
+
+      - name: Upload unsigned Windows installer for SignPath
+        id: upload-unsigned-installer
+        if: matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zinc-signpath-unsigned-installer
+          path: gpui-rs/dist/release/Zinc-win-Setup.exe
+          retention-days: 1
+
+      - name: Sign Windows installer via SignPath
+        if: matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'zinc' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIG_SLUG || 'windows-installer' }}
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: gpui-rs/dist/signpath-signed-installer
+
+      - name: Verify signed Windows installer and refresh SHA-256 sidecar
+        if: matrix.os == 'windows-latest' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          . gpui-rs/scripts/windows-packaging-common.ps1
+          $found = @(Get-ChildItem -Path "gpui-rs/dist/signpath-signed-installer" -Recurse -Filter "*.exe" -File)
+          if ($found.Count -ne 1) {
+            throw "Expected exactly 1 signed installer .exe from SignPath, found $($found.Count)"
+          }
+          $signedSetup = $found[0].FullName
+          $sig = Get-AuthenticodeSignature -FilePath $signedSetup
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode verification failed for Zinc-win-Setup.exe: $($sig.Status) ($($sig.StatusMessage))"
+          }
+          Write-Host "Verified signature on Zinc-win-Setup.exe: $($sig.SignerCertificate.Subject)"
+          $setupDst = "gpui-rs/dist/release/Zinc-win-Setup.exe"
+          Copy-Item -LiteralPath $signedSetup -Destination $setupDst -Force
+          $stamp = (Get-Content -LiteralPath "gpui-rs/dist/velopack-stage/version.txt" -Raw).Trim()
+          Write-ArtifactMetadata -ArtifactPath $setupDst -Stamp $stamp -Tag "signpath"
 
       - name: Check Zinc starts on a processor without AVX2
         if: matrix.os == 'windows-latest'

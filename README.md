@@ -583,6 +583,10 @@ Zinc stands on other people's work.
 
 This is an independent project and is not affiliated with or endorsed by Zotero.
 
+### Code signing
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See the [Code Signing Policy](CODE_SIGNING.md) for team roles, build provenance, and privacy details.
+
 ## Licence
 
 Zinc is licensed under the **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)). See [`NOTICE`](NOTICE) for contributor acknowledgements and bundled third-party component notices (`citeproc-rs` under MPL-2.0, 39 unmodified CSL 1.0.2 styles under CC-BY-SA 3.0, GPUI under Apache-2.0, Quiet.md and Better BibTeX design under MIT, bundled fonts and Academicons under SIL OFL 1.1, Lucide icons under ISC, and SQLite in the Public Domain).
