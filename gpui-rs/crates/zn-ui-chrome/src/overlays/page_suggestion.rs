@@ -9,7 +9,7 @@ use gpui::{
     ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use zn_ui_state::ReaderPageSuggestion;
-use zn_ui_theme::{DirExt, ThemeTokens, WhenExt, icon, with_alpha};
+use zn_ui_theme::{LogicalStyled, ThemeTokens, WhenExt, icon, with_alpha};
 
 use super::integration_dialog::ClusterItem;
 

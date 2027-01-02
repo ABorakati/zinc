@@ -8,59 +8,106 @@ use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 /// Connections that may fail in a row before the remaining files are left for the next sync.
 const MAX_FAILED_CONNECTIONS: usize = 3;
 
-/// Counts connections that failed in a row. Any answer, also an error status, starts again.
+/// Counts connections that failed in a row, tracking downloads (`GET`) and uploads separately so
+/// failed uploads do not disable download retries. Any server answer or local-file error starts
+/// the counter for that direction again.
 ///
 /// A download whose connection fails is tried once more: a connection can go dead halfway through a
 /// file while the server is well and answers new ones.
 pub(crate) struct ConnectionGuard<'a> {
     inner: &'a dyn HttpBackend,
-    failed: AtomicUsize,
+    failed_downloads: AtomicUsize,
+    failed_uploads: AtomicUsize,
 }
 
 impl<'a> ConnectionGuard<'a> {
     pub fn new(inner: &'a dyn HttpBackend) -> Self {
-        Self { inner, failed: AtomicUsize::new(0) }
+        Self {
+            inner,
+            failed_downloads: AtomicUsize::new(0),
+            failed_uploads: AtomicUsize::new(0),
+        }
     }
 
-    /// The server does not answer any more.
+    /// The server does not answer any more in either direction.
     pub fn is_lost(&self) -> bool {
-        self.failed.load(Ordering::Relaxed) >= MAX_FAILED_CONNECTIONS
+        self.downloads_lost() || self.uploads_lost()
+    }
+
+    fn downloads_lost(&self) -> bool {
+        self.failed_downloads.load(Ordering::Relaxed) >= MAX_FAILED_CONNECTIONS
+    }
+
+    fn uploads_lost(&self) -> bool {
+        self.failed_uploads.load(Ordering::Relaxed) >= MAX_FAILED_CONNECTIONS
     }
 }
 
-/// The server answered, with a file that is too large.
+/// Anything other than a transport/unreachable failure means the server answered or the failure
+/// was local (e.g. file too large, file modified while uploading, full disk).
 fn is_answer(error: &CoreError) -> bool {
-    matches!(error, CoreError::Unsupported(_))
+    !zn_sync::websync::service::is_unreachable_error(error)
 }
 
 impl HttpBackend for ConnectionGuard<'_> {
     fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
-        let again = (req.method == "GET").then(|| req.clone());
+        let is_download = req.method == "GET";
+        let again = is_download.then(|| req.clone());
         let time_for_file = req.timeout_ms.map(Duration::from_millis);
         let started = Instant::now();
-        let result = self.send_once(req);
+        let result = self.send_once(req, is_download);
         match again {
             // A file that used up its whole time would not arrive in time the second time either.
             Some(req)
                 if result.as_ref().is_err_and(|e| !is_answer(e))
-                    && !self.is_lost()
+                    && !self.downloads_lost()
                     && time_for_file.is_none_or(|time| started.elapsed() < time) =>
             {
-                self.send_once(req)
+                self.send_once(req, true)
             }
             _ => result,
         }
     }
+
+    fn send_stream(
+        &self,
+        req: HttpRequest,
+        body: &mut dyn std::io::Read,
+        content_length: u64,
+    ) -> CoreResult<HttpResponse> {
+        let result = self.inner.send_stream(req, body, content_length);
+        self.record_outcome(&result, false);
+        result
+    }
+
+    fn receive_stream(
+        &self,
+        req: HttpRequest,
+        sink: &mut dyn std::io::Write,
+    ) -> CoreResult<HttpResponse> {
+        let result = self.inner.receive_stream(req, sink);
+        self.record_outcome(&result, true);
+        result
+    }
 }
 
 impl ConnectionGuard<'_> {
-    fn send_once(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
-        let result = self.inner.send(req);
-        if result.as_ref().map_or_else(is_answer, |_| true) {
-            self.failed.store(0, Ordering::Relaxed);
+    fn record_outcome(&self, result: &CoreResult<HttpResponse>, is_download: bool) {
+        let counter = if is_download {
+            &self.failed_downloads
         } else {
-            self.failed.fetch_add(1, Ordering::Relaxed);
+            &self.failed_uploads
+        };
+        if result.as_ref().map_or_else(is_answer, |_| true) {
+            counter.store(0, Ordering::Relaxed);
+        } else {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn send_once(&self, req: HttpRequest, is_download: bool) -> CoreResult<HttpResponse> {
+        let result = self.inner.send(req);
+        self.record_outcome(&result, is_download);
         result
     }
 }
@@ -181,6 +228,95 @@ mod tests {
         }
         assert!(!guard.is_lost());
         assert_eq!(http.0.load(Ordering::Relaxed), 4, "no file is tried twice");
+    }
+
+    #[test]
+    fn local_file_errors_do_not_trip_connection_guard_and_failed_uploads_keep_get_retries() {
+        struct LocalAndUploadFail {
+            get_attempts: AtomicUsize,
+        }
+        impl HttpBackend for LocalAndUploadFail {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.method == "POST" {
+                    return Err(CoreError::Io("upload connection reset".to_owned()));
+                }
+                if self.get_attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(CoreError::Io("mid-download disconnect".to_owned()));
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Default::default(),
+                    body: b"ok".to_vec(),
+                })
+            }
+
+            fn send_stream(
+                &self,
+                _req: HttpRequest,
+                _body: &mut dyn std::io::Read,
+                _content_length: u64,
+            ) -> CoreResult<HttpResponse> {
+                Err(CoreError::Io("attachment file changed while uploading".to_owned()))
+            }
+
+            fn receive_stream(
+                &self,
+                _req: HttpRequest,
+                _sink: &mut dyn std::io::Write,
+            ) -> CoreResult<HttpResponse> {
+                Err(CoreError::Io("failed writing downloaded file: disk full".to_owned()))
+            }
+        }
+
+        let http = LocalAndUploadFail {
+            get_attempts: AtomicUsize::new(0),
+        };
+        let guard = ConnectionGuard::new(&http);
+
+        // Local filesystem errors in send_stream / receive_stream must never trip is_lost().
+        for _ in 0..4 {
+            let mut empty = std::io::Cursor::new(&[][..]);
+            assert!(
+                guard
+                    .send_stream(
+                        HttpRequest {
+                            method: "POST".to_owned(),
+                            url: "https://files.example/u".to_owned(),
+                            headers: Default::default(),
+                            body: None,
+                            timeout_ms: None,
+                        },
+                        &mut empty,
+                        0,
+                    )
+                    .is_err()
+            );
+            let mut sink = Vec::new();
+            assert!(
+                guard
+                    .receive_stream(download("https://files.example/d"), &mut sink)
+                    .is_err()
+            );
+        }
+        assert!(!guard.is_lost());
+
+        // Three failed uploads mark uploads lost, yet a GET download still gets its one retry.
+        for _ in 0..3 {
+            let _ = guard.send(HttpRequest {
+                method: "POST".to_owned(),
+                url: "https://api.zotero.org/file".to_owned(),
+                headers: Default::default(),
+                body: None,
+                timeout_ms: None,
+            });
+        }
+        assert!(guard.uploads_lost());
+        assert!(!guard.downloads_lost());
+        let res = guard
+            .send(download("https://files.example/d"))
+            .expect("GET still retried once despite upload failures");
+        assert_eq!(res.status, 200);
+        assert_eq!(http.get_attempts.load(Ordering::Relaxed), 2);
     }
 
     /// A server that stops halfway through the file on its first `dead` connections, without

@@ -308,12 +308,8 @@ pub fn sanitize_annotation_hex_color(raw: &str) -> &str {
     }
 }
 
-/// Render Zotero's child-note format for an explicit "Add note from annotations" action.
-pub fn notes_html(annotations: &[ReaderAnnotation]) -> String {
-    notes_html_with_labels(annotations, &[], &HashMap::new())
-}
-
-/// Like [`notes_html`], preferring each annotation's stored `pageLabel` over PDF `/PageLabels`
+/// Render Zotero's child-note format for an explicit "Add note from annotations" action,
+/// preferring each annotation's stored `pageLabel` over PDF `/PageLabels`
 /// and falling back to the 1-based file page number.
 pub(crate) fn notes_html_with_labels(
     annotations: &[ReaderAnnotation],
@@ -455,10 +451,10 @@ mod tests {
 
     #[test]
     fn notes_html_sanitizes_annotation_color_against_css_injection() {
-        let valid = notes_html(&[sample_highlight("#A1B2c3")]);
+        let valid = notes_html_with_labels(&[sample_highlight("#A1B2c3")], &[], &HashMap::new());
         assert!(valid.contains("style=\"background-color: #A1B2c380\""));
 
-        let evil = notes_html(&[sample_highlight("#ffd400; background-image: url(evil)")]);
+        let evil = notes_html_with_labels(&[sample_highlight("#ffd400; background-image: url(evil)")], &[], &HashMap::new());
         assert!(evil.contains("style=\"background-color: #ffd40080\""));
         assert!(!evil.contains("background-image"));
         assert!(!evil.contains("evil"));

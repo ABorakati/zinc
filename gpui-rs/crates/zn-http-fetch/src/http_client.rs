@@ -21,7 +21,9 @@ use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver
 #[cfg(not(target_arch = "wasm32"))]
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use zn_base::error::{CoreError, CoreResult};
-use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
+use zn_base::traits::{
+    HttpBackend, HttpRequest, HttpResponse, receive_stream_buffered, send_stream_buffered,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::netguard::{
     ParsedUrl, SystemResolver, is_loopback_or_unspecified, is_private_address, normalize_host,
@@ -403,6 +405,32 @@ impl HttpBackend for UreqHttpBackend {
     fn send_all(&self, reqs: Vec<HttpRequest>) -> Vec<CoreResult<HttpResponse>> {
         send_at_once(self, reqs)
     }
+
+    fn send_stream(
+        &self,
+        req: HttpRequest,
+        body: &mut dyn std::io::Read,
+        content_length: u64,
+    ) -> CoreResult<HttpResponse> {
+        if self.public_only.is_some() {
+            if content_length > self.max_body_bytes {
+                return Err(self.too_large());
+            }
+            return send_stream_buffered(self, req, body, content_length);
+        }
+        self.send_stream_once(req, body, content_length)
+    }
+
+    fn receive_stream(
+        &self,
+        req: HttpRequest,
+        sink: &mut dyn std::io::Write,
+    ) -> CoreResult<HttpResponse> {
+        if self.public_only.is_some() {
+            return receive_stream_buffered(self, req, sink);
+        }
+        self.receive_stream_once(req, sink)
+    }
 }
 
 /// Sends every request on its own thread. The caller decides how many it passes.
@@ -437,6 +465,65 @@ impl HttpBackend for OneHop<'_> {
     }
 }
 
+/// Wraps a streamed request body so `ureq` cannot spin on early EOF or silently truncate trailing
+/// bytes when sending a fixed `Content-Length`.
+#[cfg(not(target_arch = "wasm32"))]
+struct ExactLenReader<'a> {
+    inner: &'a mut dyn std::io::Read,
+    remaining: u64,
+    eof_checked: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> ExactLenReader<'a> {
+    fn new(inner: &'a mut dyn std::io::Read, expected_len: u64) -> Self {
+        Self {
+            inner,
+            remaining: expected_len,
+            eof_checked: false,
+        }
+    }
+
+    fn check_eof(&mut self) -> std::io::Result<()> {
+        if !self.eof_checked {
+            self.eof_checked = true;
+            let mut extra = [0u8; 1];
+            if std::io::Read::read(self.inner, &mut extra)? > 0 {
+                return Err(std::io::Error::other(
+                    "request body longer than Content-Length",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Read for ExactLenReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            self.check_eof()?;
+            return Ok(0);
+        }
+        let cap = usize::try_from(self.remaining).unwrap_or(usize::MAX).min(buf.len());
+        let n = std::io::Read::read(self.inner, &mut buf[..cap])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "request body shorter than Content-Length",
+            ));
+        }
+        self.remaining -= n as u64;
+        if self.remaining == 0 {
+            self.check_eof()?;
+        }
+        Ok(n)
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl UreqHttpBackend {
     /// Not an I/O error: the connection is well, and trying again would not help.
@@ -445,7 +532,146 @@ impl UreqHttpBackend {
         CoreError::Unsupported(format!("the file is larger than {megabytes} MB"))
     }
 
+    fn read_response(&self, resp: ureq::http::Response<ureq::Body>) -> CoreResult<HttpResponse> {
+        let status = resp.status().as_u16();
+        let mut headers = BTreeMap::new();
+        for (name, val) in resp.headers() {
+            if let Ok(val_str) = val.to_str() {
+                headers.insert(name.as_str().to_owned(), val_str.to_owned());
+            }
+        }
+        // Refused before it is transferred, where the server says how large it is.
+        if resp.body().content_length().is_some_and(|size| size > self.max_body_bytes) {
+            return Err(self.too_large());
+        }
+        let body = resp
+            .into_body()
+            .with_config()
+            .limit(self.max_body_bytes)
+            .read_to_vec()
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => self.too_large(),
+                e => CoreError::Io(format!("failed reading HTTP response body: {e}")),
+            })?;
+
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
     fn send_once(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        let method = Method::from_bytes(req.method.as_bytes()).map_err(|e| {
+            CoreError::InvalidInput(format!("invalid HTTP method {}: {e}", req.method))
+        })?;
+
+        let mut builder = HttpCrateRequest::builder().method(method).uri(req.url.as_str());
+        let mut has_ua = false;
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("user-agent") {
+                has_ua = true;
+            }
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        if !has_ua {
+            builder = builder.header("User-Agent", self.user_agent.as_str());
+        }
+
+        let resp = if let Some(body) = req.body {
+            let http_req = builder
+                .body(body)
+                .map_err(|e| CoreError::Io(format!("failed to build HTTP request: {e}")))?;
+            self.agent
+                .run(self.with_limits(http_req, req.timeout_ms))
+                .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?
+        } else {
+            let http_req = builder
+                .body(())
+                .map_err(|e| CoreError::Io(format!("failed to build HTTP request: {e}")))?;
+            self.agent
+                .run(self.with_limits(http_req, req.timeout_ms))
+                .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?
+        };
+
+        self.read_response(resp)
+    }
+
+    fn send_stream_once(
+        &self,
+        req: HttpRequest,
+        body: &mut dyn std::io::Read,
+        content_length: u64,
+    ) -> CoreResult<HttpResponse> {
+        let method = Method::from_bytes(req.method.as_bytes()).map_err(|e| {
+            CoreError::InvalidInput(format!("invalid HTTP method {}: {e}", req.method))
+        })?;
+
+        let mut builder = HttpCrateRequest::builder().method(method).uri(req.url.as_str());
+        let mut has_ua = false;
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("user-agent") {
+                has_ua = true;
+            }
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        if !has_ua {
+            builder = builder.header("User-Agent", self.user_agent.as_str());
+        }
+        builder = builder.header("Content-Length", content_length.to_string());
+
+        let resp = if content_length == 0 {
+            let mut extra = [0u8; 1];
+            let n = std::io::Read::read(body, &mut extra)
+                .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?;
+            if n > 0 {
+                return Err(CoreError::Io(
+                    "HTTP request failed: request body longer than Content-Length".to_owned(),
+                ));
+            }
+            let http_req = builder
+                .body(&[][..])
+                .map_err(|e| CoreError::Io(format!("failed to build HTTP request: {e}")))?;
+            let configured = self
+                .agent
+                .configure_request(self.with_limits(http_req, req.timeout_ms))
+                .max_redirects(0)
+                .build();
+            self.agent
+                .run(configured)
+                .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?
+        } else {
+            // Setting `Content-Length` above tells `ureq` to stream directly from the reader
+            // without chunked transfer encoding or buffering the payload in memory. Disabling
+            // automatic redirects prevents `ureq` from re-sending a consumed stream on 307/308,
+            // and `ExactLenReader` prevents spinning on early EOF or truncating extra bytes.
+            let mut exact = ExactLenReader::new(body, content_length);
+            let http_req = builder
+                .body(ureq::SendBody::from_reader(&mut exact))
+                .map_err(|e| CoreError::Io(format!("failed to build HTTP request: {e}")))?;
+            let configured = self
+                .agent
+                .configure_request(self.with_limits(http_req, req.timeout_ms))
+                .max_redirects(0)
+                .build();
+            self.agent
+                .run(configured)
+                .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?
+        };
+
+        self.read_response(resp)
+    }
+
+    fn receive_stream_once(
+        &self,
+        req: HttpRequest,
+        sink: &mut dyn std::io::Write,
+    ) -> CoreResult<HttpResponse> {
+        use std::io::Read as _;
+
         let method = Method::from_bytes(req.method.as_bytes()).map_err(|e| {
             CoreError::InvalidInput(format!("invalid HTTP method {}: {e}", req.method))
         })?;
@@ -485,10 +711,36 @@ impl UreqHttpBackend {
                 headers.insert(name.as_str().to_owned(), val_str.to_owned());
             }
         }
-        // Refused before it is transferred, where the server says how large it is.
         if resp.body().content_length().is_some_and(|size| size > self.max_body_bytes) {
             return Err(self.too_large());
         }
+
+        if (200..300).contains(&status) {
+            let limit = self.max_body_bytes;
+            let mut reader = resp.into_body().into_reader().take(limit.saturating_add(1));
+            let mut buf = vec![0u8; 65_536];
+            let mut total = 0u64;
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| CoreError::Io(format!("failed reading HTTP response body: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > limit {
+                    return Err(self.too_large());
+                }
+                std::io::Write::write_all(sink, &buf[..n])
+                    .map_err(|e| CoreError::Io(format!("failed writing downloaded file: {e}")))?;
+            }
+            return Ok(HttpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+            });
+        }
+
         let body = resp
             .into_body()
             .with_config()
@@ -757,5 +1009,189 @@ mod tests {
             ["resolver.uni.lan", "login.proxy.uni.lan", "ez.uni.lan"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_stream_sets_exact_content_length_without_chunked_encoding() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("connection");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = socket.read(&mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    for line in head.lines() {
+                        if let Some(val) = line
+                            .split_once(':')
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .map(|(_, v)| v.trim())
+                        {
+                            content_len = val.parse().expect("content-length");
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let _ = socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok");
+            let end = header_end.expect("headers");
+            (
+                String::from_utf8_lossy(&raw[..end]).into_owned(),
+                raw[end..end + content_len].to_vec(),
+            )
+        });
+
+        let payload = b"PREFIX-file-payload-SUFFIX".to_vec();
+        let mut cursor = std::io::Cursor::new(payload.clone());
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Type".to_owned(), "application/octet-stream".to_owned());
+        let res = UreqHttpBackend::zotero_api()
+            .send_stream(
+                HttpRequest {
+                    method: "POST".to_owned(),
+                    url: format!("http://127.0.0.1:{port}/upload"),
+                    headers,
+                    body: None,
+                    timeout_ms: Some(10_000),
+                },
+                &mut cursor,
+                payload.len() as u64,
+            )
+            .expect("streamed upload");
+        assert_eq!(res.status, 201);
+        assert_eq!(res.body, b"ok");
+        let (raw_headers, received_body) = server.join().expect("server");
+        let lower = raw_headers.to_ascii_lowercase();
+        assert!(
+            lower.contains(&format!("content-length: {}", payload.len())),
+            "{raw_headers}"
+        );
+        assert!(!lower.contains("transfer-encoding: chunked"), "{raw_headers}");
+        assert_eq!(received_body, payload);
+    }
+
+    #[test]
+    fn receive_stream_writes_body_to_sink_and_enforces_limit() {
+        let size = 128 * 1024;
+        let url = serve_zeros(size);
+        let mut sink = Vec::new();
+        let res = UreqHttpBackend::zotero_api()
+            .receive_stream(file_request("GET", url), &mut sink)
+            .expect("streamed download");
+        assert_eq!(res.status, 200);
+        assert!(res.body.is_empty());
+        assert_eq!(sink.len(), size);
+
+        let mut capped = UreqHttpBackend::zotero_api();
+        capped.max_body_bytes = 1024;
+        let mut sink2 = Vec::new();
+        let err = capped
+            .receive_stream(file_request("GET", serve_zeros(2048)), &mut sink2)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{err}");
+    }
+
+    #[test]
+    fn send_stream_errors_on_short_or_overlong_reader_and_does_not_follow_307() {
+        use std::io::{Read as _, Write as _};
+
+        // Short reader must error promptly instead of spinning until timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let short_srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+            }
+        });
+        let mut short = std::io::Cursor::new(b"abc".to_vec());
+        let err = UreqHttpBackend::zotero_api()
+            .send_stream(
+                HttpRequest {
+                    method: "POST".to_owned(),
+                    url: format!("http://127.0.0.1:{port}/short"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(5_000),
+                },
+                &mut short,
+                10,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("shorter than Content-Length"), "{err}");
+        let _ = short_srv.join();
+
+        // Over-long reader must error instead of silently truncating trailing bytes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let long_srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+            }
+        });
+        let mut overlong = std::io::Cursor::new(b"0123456789EXTRA".to_vec());
+        let err = UreqHttpBackend::zotero_api()
+            .send_stream(
+                HttpRequest {
+                    method: "POST".to_owned(),
+                    url: format!("http://127.0.0.1:{port}/long"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(5_000),
+                },
+                &mut overlong,
+                10,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("longer than Content-Length"), "{err}");
+        let _ = long_srv.join();
+
+        // Even on an agent with max_redirects > 0, send_stream must not follow a 307 redirect
+        // with an already-consumed stream.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let redir_srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("connection");
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/next\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let mut payload = std::io::Cursor::new(b"hello".to_vec());
+        let res = UreqHttpBackend::new(5, Duration::from_secs(5))
+            .send_stream(
+                HttpRequest {
+                    method: "POST".to_owned(),
+                    url: format!("http://127.0.0.1:{port}/start"),
+                    headers: BTreeMap::new(),
+                    body: None,
+                    timeout_ms: Some(5_000),
+                },
+                &mut payload,
+                5,
+            )
+            .expect("307 returned without following");
+        assert_eq!(res.status, 307);
+        redir_srv.join().expect("server");
     }
 }

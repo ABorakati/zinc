@@ -47,8 +47,9 @@ use zn_sync::websync::webdav::{WebDavStorage, plain_message};
 use zn_sync::websync::webdav_files::WebDavFiles;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::service::{
-    FileJob, FileRedirect, FilesContext, WebSyncOptions, WebSyncService, download_missing,
-    reconcile_files, upload_missing,
+    FileDirection, FileJob, FileRedirect, FilesContext, WebSyncOptions, WebSyncService,
+    direction_stopped_message, download_missing, reconcile_files_directions,
+    upload_missing_with_report,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -660,61 +661,145 @@ impl SyncRun<'_> {
         Ok(entries)
     }
 
-    /// Uploads, replaces and downloads the attachment files of `library`. Returns how many are too large,
-    /// and whether the server stopped answering.
+    /// Uploads, replaces and downloads the attachment files of `library`, stopping uploads and
+    /// downloads independently if the server stops answering.
     fn sync_files(
         &self,
         library: &LibraryRef,
         webdav: Option<&WebDavFiles<'_>>,
         upload: bool,
+        download: bool,
         attachments: &mut AttachmentSync,
-    ) -> (usize, bool) {
-        let connection = ConnectionGuard::new(self.http);
-        let connection_lost = || connection.is_lost();
-        let files = FilesContext {
-            db: self.db,
-            fs: &NativeFs,
-            http: &connection,
-            client: self.client,
-            user_id: self.user_id,
-            ref_lib: Some(library.clone()),
-            storage_dir: self.storage_dir,
-            file_redirect: FileRedirect::Manual,
-            should_stop: Some(&connection_lost),
-            webdav,
+    ) -> SyncFilesOutcome {
+        let service = if webdav.is_some() {
+            "the WebDAV server"
+        } else {
+            "zotero.org"
         };
+        let mut upload_stopped = None;
         if upload {
+            let upload_conn = ConnectionGuard::new(self.http);
+            let upload_lost = || upload_conn.is_lost();
+            let files = FilesContext {
+                db: self.db,
+                fs: &NativeFs,
+                http: &upload_conn,
+                client: self.client,
+                user_id: self.user_id,
+                ref_lib: Some(library.clone()),
+                storage_dir: self.storage_dir,
+                file_redirect: FileRedirect::Manual,
+                should_stop: Some(&upload_lost),
+                webdav,
+            };
             attachments.record(
                 "Upload missing attachments",
-                upload_missing(&files).map(|(uploaded, failed)| FileCounts {
-                    uploaded,
-                    failed,
-                    ..Default::default()
+                upload_missing_with_report(&files).map(|report| {
+                    upload_stopped = report.stopped_reason.or_else(|| {
+                        upload_conn
+                            .is_lost()
+                            .then(|| direction_stopped_message(service, FileDirection::Upload))
+                    });
+                    FileCounts {
+                        uploaded: report.uploaded,
+                        failed: report.failed,
+                        ..Default::default()
+                    }
                 }),
             );
         }
         let mut too_large = 0;
-        attachments.record(
-            "Reconcile attachments",
-            reconcile_files(&files, upload).map(|result| {
-                too_large += result.too_large;
-                FileCounts {
-                    downloaded: result.downloaded,
-                    uploaded: result.uploaded,
-                    failed: result.failed,
-                }
-            }),
-        );
+        let mut download_stopped = None;
+        {
+            let reconcile_conn = ConnectionGuard::new(self.http);
+            let files = FilesContext {
+                db: self.db,
+                fs: &NativeFs,
+                http: &reconcile_conn,
+                client: self.client,
+                user_id: self.user_id,
+                ref_lib: Some(library.clone()),
+                storage_dir: self.storage_dir,
+                file_redirect: FileRedirect::Manual,
+                should_stop: None,
+                webdav,
+            };
+            let allow_upload = upload && upload_stopped.is_none();
+            if allow_upload || download {
+                attachments.record(
+                    "Reconcile attachments",
+                    reconcile_files_directions(&files, allow_upload, download).map(|result| {
+                        too_large += result.too_large;
+                        if upload_stopped.is_none() {
+                            upload_stopped = result.upload_stopped;
+                        }
+                        download_stopped = result.download_stopped;
+                        FileCounts {
+                            downloaded: result.downloaded,
+                            uploaded: result.uploaded,
+                            failed: result.failed,
+                        }
+                    }),
+                );
+            }
+        }
         let mut job = FileJob::default();
-        attachments.record(
-            "Download missing attachments",
-            download_missing(&files, &mut job).map(|()| FileCounts {
-                downloaded: job.done,
-                failed: job.failed,
-                ..Default::default()
-            }),
-        );
-        (too_large + job.too_large, connection.is_lost())
+        if download && download_stopped.is_none() {
+            let download_conn = ConnectionGuard::new(self.http);
+            let download_lost = || download_conn.is_lost();
+            let files = FilesContext {
+                db: self.db,
+                fs: &NativeFs,
+                http: &download_conn,
+                client: self.client,
+                user_id: self.user_id,
+                ref_lib: Some(library.clone()),
+                storage_dir: self.storage_dir,
+                file_redirect: FileRedirect::Manual,
+                should_stop: Some(&download_lost),
+                webdav,
+            };
+            attachments.record(
+                "Download missing attachments",
+                download_missing(&files, &mut job).map(|()| {
+                    download_stopped = job.stopped_reason.clone().or_else(|| {
+                        download_conn
+                            .is_lost()
+                            .then(|| direction_stopped_message(service, FileDirection::Download))
+                    });
+                    FileCounts {
+                        downloaded: job.done,
+                        failed: job.failed,
+                        ..Default::default()
+                    }
+                }),
+            );
+        }
+        SyncFilesOutcome {
+            too_large: too_large + job.too_large,
+            upload_stopped,
+            download_stopped,
+        }
+    }
+}
+
+struct SyncFilesOutcome {
+    too_large: usize,
+    upload_stopped: Option<String>,
+    download_stopped: Option<String>,
+}
+
+fn format_stopped_reason(
+    service: &str,
+    upload_stopped: Option<String>,
+    download_stopped: Option<String>,
+) -> Option<String> {
+    match (upload_stopped, download_stopped) {
+        (Some(_), Some(_)) => Some(format!(
+            "{service} stopped answering, so the remaining files were left for the next sync"
+        )),
+        (Some(msg), None) | (None, Some(msg)) => Some(msg),
+        (None, None) => None,
     }
 }
 
@@ -857,41 +942,68 @@ pub fn run_full_zotero_sync_with_progress(
             Err(e) => webdav_error = Some(plain_message(&e)),
         }
     }
+    let mut zotero_uploads_stopped = false;
+    let mut zotero_downloads_stopped = false;
     if files_access && cfg.files != FilesMode::Off && webdav_error.is_none() {
-        let (too_large, server_lost) =
-            run.sync_files(&my_library, webdav_files.as_ref(), can_upload, &mut attachments);
+        let outcome =
+            run.sync_files(&my_library, webdav_files.as_ref(), can_upload, true, &mut attachments);
         add_conflicts(USER_LIBRARY);
-        files_too_large = too_large;
-        if server_lost {
+        files_too_large = outcome.too_large;
+        let service = if webdav_files.is_some() {
+            "the WebDAV server"
+        } else {
+            "zotero.org"
+        };
+        if webdav_files.is_none() {
+            zotero_uploads_stopped = outcome.upload_stopped.is_some();
+            zotero_downloads_stopped = outcome.download_stopped.is_some();
+        }
+        if let Some(reason) =
+            format_stopped_reason(service, outcome.upload_stopped, outcome.download_stopped)
+        {
             if webdav_files.is_some() {
-                webdav_error = Some(
-                    "the WebDAV server stopped answering, so the remaining files were left for the next sync"
-                        .to_owned(),
-                );
+                webdav_error = Some(reason);
             } else {
-                attachments.phase_errors.push(
-                    "Attachment files: the server stopped answering, so the remaining files were left for the next sync"
-                        .to_owned(),
-                );
+                attachments.phase_errors.push(reason);
             }
         }
     }
 
     // The files of groups are always on zotero.org.
     if cfg.files != FilesMode::Off {
+        let mut group_uploads_stopped = zotero_uploads_stopped;
+        let mut group_downloads_stopped = zotero_downloads_stopped;
         for (group, library) in &groups {
-            let upload = cfg.push && cfg.files == FilesMode::Sync && group.files_editable;
-            let mut files = AttachmentSync::default();
-            let (too_large, server_lost) = run.sync_files(library, None, upload, &mut files);
-            add_conflicts(group.id);
-            files_too_large += too_large;
-            attachments.add(files, &group.name);
-            if server_lost {
-                attachments.phase_errors.push(
-                    "Attachment files of groups: zotero.org stopped answering, so the remaining files were left for the next sync"
-                        .to_owned(),
-                );
+            let uploads_possible =
+                cfg.push && cfg.files == FilesMode::Sync && !group_uploads_stopped;
+            if group_downloads_stopped && !uploads_possible {
                 break;
+            }
+            let upload = uploads_possible && group.files_editable;
+            let download = !group_downloads_stopped;
+            if !download && !upload {
+                continue;
+            }
+            let mut files = AttachmentSync::default();
+            let outcome = run.sync_files(library, None, upload, download, &mut files);
+            add_conflicts(group.id);
+            files_too_large += outcome.too_large;
+            attachments.add(files, &group.name);
+            group_uploads_stopped |= outcome.upload_stopped.is_some();
+            group_downloads_stopped |= outcome.download_stopped.is_some();
+            if let Some(reason) = format_stopped_reason(
+                "zotero.org",
+                outcome.upload_stopped,
+                outcome.download_stopped,
+            ) {
+                attachments
+                    .phase_errors
+                    .push(format!("group libraries on zotero.org: {reason}"));
+                let still_uploads_possible =
+                    cfg.push && cfg.files == FilesMode::Sync && !group_uploads_stopped;
+                if group_downloads_stopped && !still_uploads_possible {
+                    break;
+                }
             }
         }
     }
@@ -2451,5 +2563,151 @@ mod tests {
             .expect("webdav_error should be set");
         assert!(err.contains("address"), "{err}");
         assert!(!err.contains("password"), "{err}");
+    }
+
+    #[test]
+    fn full_zotero_sync_stops_failing_uploads_without_blocking_downloads_and_names_service() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zn_base::error::{CoreError, CoreResult};
+        use zn_base::traits::{HttpRequest, HttpResponse};
+        use zn_sync::import::resolve_files::md5_bytes;
+
+        struct UploadDownDownloadUpHttp {
+            upload_attempts: AtomicUsize,
+        }
+        impl HttpBackend for UploadDownDownloadUpHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                let mut headers = BTreeMap::new();
+                headers.insert("Last-Modified-Version".to_owned(), "10".to_owned());
+                if req.url.ends_with("/keys/current") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers,
+                        body: serde_json::to_vec(&json!({
+                            "userID": 42,
+                            "username": "ada",
+                            "access": { "user": { "library": true, "write": true, "files": true } }
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if req.url.contains("format=versions") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers,
+                        body: b"{}".to_vec(),
+                    });
+                }
+                if req.method == "POST" && req.url.ends_with("/file") {
+                    self.upload_attempts.fetch_add(1, Ordering::Relaxed);
+                    return Err(CoreError::Io("upload endpoint unreachable".to_owned()));
+                }
+                if req.method == "GET" && req.url.ends_with("/DOWN0001/file") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers,
+                        body: b"downloaded-ok".to_vec(),
+                    });
+                }
+                panic!("unexpected request: {} {}", req.method, req.url);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("zn-dir-sep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.sqlite");
+        let db = RusqliteBackend::open_library(db_path.to_str().unwrap()).unwrap();
+        let local_file = dir.join("paper.txt");
+        std::fs::write(&local_file, b"local").unwrap();
+
+        db.execute("INSERT INTO sync_flags(name) VALUES('suppress')", &[])
+            .unwrap();
+        for i in 1..=5 {
+            let key = format!("UPFAIL0{i}");
+            let data = json!({
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "contentType": "text/plain",
+                "filename": "paper.txt",
+            });
+            create_item(
+                &db,
+                data.as_object().unwrap(),
+                Some(USER_LIBRARY),
+                CreateItemOptions {
+                    key: Some(key.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE attachments SET path = ? WHERE item_key = ?",
+                &[
+                    SqlValue::Text(local_file.to_string_lossy().into_owned()),
+                    SqlValue::Text(key.clone()),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO websync_versions(type, key, version) VALUES('item', ?, 1)",
+                &[SqlValue::Text(key)],
+            )
+            .unwrap();
+        }
+        let dl_data = json!({
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "contentType": "text/plain",
+            "filename": "remote.txt",
+            "md5": md5_bytes(b"downloaded-ok"),
+        });
+        create_item(
+            &db,
+            dl_data.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            CreateItemOptions {
+                key: Some("DOWN0001".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[])
+            .unwrap();
+
+        let http = UploadDownDownloadUpHttp {
+            upload_attempts: AtomicUsize::new(0),
+        };
+        let cfg = ZoteroSyncConfig {
+            api_key: "test-api-key".to_owned(),
+            files: FilesMode::Sync,
+            ..Default::default()
+        };
+        let summary = crate::ServicesManager::new()
+            .sync_zotero_with_http(&db, None, &cfg, &http)
+            .expect("sync finishes even when uploads stop");
+
+        assert_eq!(http.upload_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(summary.files_uploaded, 0);
+        assert_eq!(summary.files_downloaded, 1);
+        assert_eq!(summary.files_failed, 3);
+        assert!(
+            summary
+                .attachment_errors
+                .iter()
+                .any(|e| e.contains("zotero.org") && e.contains("uploading")),
+            "{:?}",
+            summary.attachment_errors
+        );
+        if let Ok(rows) = db.query_rows(
+            "SELECT path FROM attachments WHERE item_key = 'DOWN0001'",
+            &[],
+        ) && let Some(path) = rows.first().and_then(|r| r.get_str("path"))
+            && let Some(parent) = std::path::Path::new(path).parent()
+        {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

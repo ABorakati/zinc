@@ -640,6 +640,179 @@ pub fn write_zip_with_dos_time(
     Ok(out)
 }
 
+/// One streamed input entry for [`write_zip_from_readers`].
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ZipStreamEntry<'a> {
+    pub name: &'a str,
+    pub reader: &'a mut dyn Read,
+    pub deflate: bool,
+    pub expected_md5: Option<&'a str>,
+}
+
+/// Streams file entries into a ZIP archive on disk without holding raw or compressed payloads in
+/// memory, returning the finished archive's byte length.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_zip_from_readers(
+    out: &mut std::fs::File,
+    entries: &mut [ZipStreamEntry<'_>],
+) -> Result<u64, ZipError> {
+    use std::io::{Seek as _, SeekFrom};
+
+    if entries.len() >= u16::MAX as usize {
+        return Err(ZipError::new("zip has too many entries"));
+    }
+
+    let flags: u16 = 0x0800; // UTF-8
+    let mut central = Vec::new();
+    let mut buf = vec![0u8; 65_536];
+
+    for entry in entries.iter_mut() {
+        let name_bytes = entry.name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| ZipError::new("zip entry name too long"))?;
+        let offset_u64 = out
+            .stream_position()
+            .map_err(|e| ZipError::new(format!("could not seek zip file: {e}")))?;
+        let offset = u32::try_from(offset_u64)
+            .map_err(|_| ZipError::new("zip archive exceeds 4 GiB"))?;
+        let method: u16 = if entry.deflate { 8 } else { 0 };
+
+        // Local file header (30 bytes); crc, comp_len, raw_len are patched once the stream finishes.
+        let mut header = [0u8; 30];
+        header[0..4].copy_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
+        header[4..6].copy_from_slice(&20u16.to_le_bytes());
+        header[6..8].copy_from_slice(&flags.to_le_bytes());
+        header[8..10].copy_from_slice(&method.to_le_bytes());
+        header[26..28].copy_from_slice(&name_len.to_le_bytes());
+        out.write_all(&header)
+            .and_then(|()| out.write_all(name_bytes))
+            .map_err(|e| ZipError::new(format!("zip write failed: {e}")))?;
+
+        let data_start = out
+            .stream_position()
+            .map_err(|e| ZipError::new(format!("could not seek zip file: {e}")))?;
+        let mut crc_hasher = Crc32Hasher::new();
+        let mut md5_hasher = entry
+            .expected_md5
+            .map(|_| crate::import::resolve_files::Md5::new());
+        let mut raw_total = 0u64;
+
+        if entry.deflate {
+            let mut encoder = DeflateEncoder::new(&mut *out, Compression::default());
+            loop {
+                let n = entry
+                    .reader
+                    .read(&mut buf)
+                    .map_err(|e| ZipError::new(format!("could not read local file: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                crc_hasher.update(&buf[..n]);
+                if let Some(m) = md5_hasher.as_mut() {
+                    m.update(&buf[..n]);
+                }
+                raw_total = raw_total.saturating_add(n as u64);
+                if raw_total > u64::from(u32::MAX) {
+                    return Err(ZipError::new("zip entry too large"));
+                }
+                encoder
+                    .write_all(&buf[..n])
+                    .map_err(|e| ZipError::new(format!("zip compression failed: {e}")))?;
+            }
+            encoder
+                .finish()
+                .map_err(|e| ZipError::new(format!("zip compression failed: {e}")))?;
+        } else {
+            loop {
+                let n = entry
+                    .reader
+                    .read(&mut buf)
+                    .map_err(|e| ZipError::new(format!("could not read local file: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                crc_hasher.update(&buf[..n]);
+                if let Some(m) = md5_hasher.as_mut() {
+                    m.update(&buf[..n]);
+                }
+                raw_total = raw_total.saturating_add(n as u64);
+                if raw_total > u64::from(u32::MAX) {
+                    return Err(ZipError::new("zip entry too large"));
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| ZipError::new(format!("zip write failed: {e}")))?;
+            }
+        }
+
+        if let (Some(expected), Some(actual)) =
+            (entry.expected_md5, md5_hasher.map(|m| m.finish()))
+            && !actual.eq_ignore_ascii_case(expected)
+        {
+            return Err(ZipError::new("attachment file changed before upload"));
+        }
+
+        let data_end = out
+            .stream_position()
+            .map_err(|e| ZipError::new(format!("could not seek zip file: {e}")))?;
+        let comp_len = u32::try_from(data_end.saturating_sub(data_start))
+            .map_err(|_| ZipError::new("compressed zip entry too large"))?;
+        let raw_len = u32::try_from(raw_total)
+            .map_err(|_| ZipError::new("zip entry too large"))?;
+        let crc = crc_hasher.finalize();
+
+        let mut sizes = [0u8; 12];
+        sizes[0..4].copy_from_slice(&crc.to_le_bytes());
+        sizes[4..8].copy_from_slice(&comp_len.to_le_bytes());
+        sizes[8..12].copy_from_slice(&raw_len.to_le_bytes());
+        out.seek(SeekFrom::Start(offset_u64 + 14))
+            .and_then(|_| out.write_all(&sizes))
+            .and_then(|()| out.seek(SeekFrom::Start(data_end)))
+            .map_err(|e| ZipError::new(format!("zip header patch failed: {e}")))?;
+
+        central.extend_from_slice(&CENTRAL_DIR_HEADER_SIG.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&flags.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&comp_len.to_le_bytes());
+        central.extend_from_slice(&raw_len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset_u64 = out
+        .stream_position()
+        .map_err(|e| ZipError::new(format!("could not seek zip file: {e}")))?;
+    let cd_offset = u32::try_from(cd_offset_u64)
+        .map_err(|_| ZipError::new("zip archive exceeds 4 GiB"))?;
+    let cd_size = u32::try_from(central.len())
+        .map_err(|_| ZipError::new("zip central directory too large"))?;
+    let count = entries.len() as u16;
+
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&EOCD_SIG.to_le_bytes());
+    eocd[8..10].copy_from_slice(&count.to_le_bytes());
+    eocd[10..12].copy_from_slice(&count.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+
+    out.write_all(&central)
+        .and_then(|()| out.write_all(&eocd))
+        .and_then(|()| out.flush())
+        .map_err(|e| ZipError::new(format!("zip write failed: {e}")))?;
+    out.stream_position()
+        .map_err(|e| ZipError::new(format!("could not read zip length: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

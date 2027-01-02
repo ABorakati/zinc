@@ -210,6 +210,21 @@ pub trait FsBackend {
     fn copy_file_verified(&self, _from: &str, _to: &str) -> Option<CoreResult<()>> {
         None
     }
+    /// Opens `path` for streaming reads when this backend reads directly from the OS filesystem.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_read(&self, _path: &str) -> Option<CoreResult<std::fs::File>> {
+        None
+    }
+    /// Opens `path` for streaming writes when this backend writes directly to the OS filesystem.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_write(&self, _path: &str) -> Option<CoreResult<std::fs::File>> {
+        None
+    }
+    /// Atomically replaces `to` with `from` on the OS filesystem when supported.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rename_file(&self, _from: &str, _to: &str) -> Option<CoreResult<()>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +257,72 @@ pub trait HttpBackend {
     fn send_all(&self, reqs: Vec<HttpRequest>) -> Vec<CoreResult<HttpResponse>> {
         reqs.into_iter().map(|req| self.send(req)).collect()
     }
+
+    /// Sends a request whose body is read from `body` (`content_length` bytes) instead of buffered
+    /// in memory. Backends that stream directly override this; the default reads the stream into
+    /// memory (bounded by `content_length + 1`) and calls [`Self::send`].
+    fn send_stream(
+        &self,
+        req: HttpRequest,
+        body: &mut dyn std::io::Read,
+        content_length: u64,
+    ) -> CoreResult<HttpResponse> {
+        send_stream_buffered(self, req, body, content_length)
+    }
+
+    /// Sends a request and streams an OK (`2xx`) response body into `sink`, returning response
+    /// metadata with an empty `body` on `2xx` (non-`2xx` responses keep their body in
+    /// `HttpResponse::body`). Backends that stream directly override this; the default calls
+    /// [`Self::send`] and copies a `2xx` body into `sink`.
+    fn receive_stream(
+        &self,
+        req: HttpRequest,
+        sink: &mut dyn std::io::Write,
+    ) -> CoreResult<HttpResponse> {
+        receive_stream_buffered(self, req, sink)
+    }
+}
+
+/// Buffered fallback for [`HttpBackend::send_stream`]: reads at most `content_length + 1` bytes
+/// from `body` to verify exact length before delegating to [`HttpBackend::send`].
+pub fn send_stream_buffered<B: HttpBackend + ?Sized>(
+    http: &B,
+    mut req: HttpRequest,
+    body: &mut dyn std::io::Read,
+    content_length: u64,
+) -> CoreResult<HttpResponse> {
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(body, content_length.saturating_add(1));
+    let read = std::io::Read::read_to_end(&mut limited, &mut buf)
+        .map_err(|e| crate::error::CoreError::Io(e.to_string()))?;
+    if (read as u64) < content_length {
+        return Err(crate::error::CoreError::Io(format!(
+            "request body shorter than Content-Length ({read} < {content_length})"
+        )));
+    }
+    if (read as u64) > content_length {
+        return Err(crate::error::CoreError::Io(format!(
+            "request body longer than Content-Length ({read} > {content_length})"
+        )));
+    }
+    req.body = Some(buf);
+    http.send(req)
+}
+
+/// Buffered fallback for [`HttpBackend::receive_stream`]: delegates to [`HttpBackend::send`] and
+/// writes a `2xx` body into `sink`.
+pub fn receive_stream_buffered<B: HttpBackend + ?Sized>(
+    http: &B,
+    req: HttpRequest,
+    sink: &mut dyn std::io::Write,
+) -> CoreResult<HttpResponse> {
+    let mut res = http.send(req)?;
+    if (200..300).contains(&res.status) {
+        std::io::Write::write_all(sink, &res.body)
+            .map_err(|e| crate::error::CoreError::Io(e.to_string()))?;
+        res.body.clear();
+    }
+    Ok(res)
 }
 
 /// Portable wall-clock abstraction so timestamps stay deterministic in tests and work on wasm32.

@@ -145,6 +145,7 @@ pub struct LoadedItem {
     pub key: String,
     pub type_name: String,
     pub version: i64,
+    pub synced: bool,
     pub client_version: i64,
     pub date_added: String,
     pub date_modified: String,
@@ -183,16 +184,34 @@ fn group_rows(rows: Vec<SqlRow>, key: &str) -> HashMap<i64, Vec<SqlRow>> {
     m
 }
 
+/// Loads `ids` in chunks of 400 and hands each chunk to `on_chunk`, so callers can process a
+/// large library without holding every chunk's loaded items in memory at once.
+pub fn load_items_chunked(
+    db: &dyn SqlBackend,
+    lk: &Lookups,
+    ids: &[i64],
+    mut on_chunk: impl FnMut(Vec<LoadedItem>) -> CoreResult<()>,
+) -> CoreResult<()> {
+    for chunk in ids.chunks(CHUNK) {
+        let loaded = load_chunk(db, lk, chunk)?;
+        on_chunk(loaded)?;
+    }
+    Ok(())
+}
+
 /// Bulk-load the given items (by `itemID`). Feed items are returned like any other.
 pub fn load_items(
     db: &dyn SqlBackend,
     lk: &Lookups,
     ids: &[i64],
 ) -> CoreResult<HashMap<i64, LoadedItem>> {
-    let mut out = HashMap::new();
-    for chunk in ids.chunks(CHUNK) {
-        load_chunk(db, lk, chunk, &mut out)?;
-    }
+    let mut out = HashMap::with_capacity(ids.len());
+    load_items_chunked(db, lk, ids, |chunk| {
+        for item in chunk {
+            out.insert(item.item_id, item);
+        }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -200,10 +219,9 @@ fn load_chunk(
     db: &dyn SqlBackend,
     lk: &Lookups,
     ids: &[i64],
-    out: &mut HashMap<i64, LoadedItem>,
-) -> CoreResult<()> {
+) -> CoreResult<Vec<LoadedItem>> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ph = placeholders(ids.len());
     let params: Vec<SqlValue> = ids.iter().map(|&id| SqlValue::Integer(id)).collect();
@@ -212,7 +230,7 @@ fn load_chunk(
     };
 
     let base = q(
-        "SELECT itemID, itemTypeID, dateAdded, dateModified, clientDateModified, key, version, clientVersion FROM items WHERE itemID IN ({IDS})",
+        "SELECT itemID, itemTypeID, dateAdded, dateModified, clientDateModified, key, version, synced, clientVersion FROM items WHERE itemID IN ({IDS})",
     )?;
     let deleted: HashSet<i64> = q("SELECT itemID FROM deletedItems WHERE itemID IN ({IDS})")?
         .into_iter()
@@ -326,6 +344,7 @@ fn load_chunk(
         }
     }
 
+    let mut out = Vec::with_capacity(base.len());
     for r in base {
         let Some(item_id) = r.get_i64("itemID") else {
             continue;
@@ -338,6 +357,7 @@ fn load_chunk(
             .unwrap_or_else(|| format!("type{item_type_id}"));
         let key = r.get_str("key").unwrap_or("").to_owned();
         let version = r.get_i64("version").unwrap_or(0);
+        let synced = r.get_i64("synced") == Some(1);
         let client_version = r.get_i64("clientVersion").unwrap_or(0);
         let date_added = r.get_str("dateAdded").unwrap_or("").to_owned();
         let date_modified = r.get_str("dateModified").unwrap_or("").to_owned();
@@ -385,25 +405,23 @@ fn load_chunk(
                 parent_id: an_row.get_i64("parentItemID").unwrap_or(0),
                 parent_key: p_key.clone(),
             };
-            out.insert(
+            out.push(LoadedItem {
                 item_id,
-                LoadedItem {
-                    item_id,
-                    key,
-                    type_name,
-                    version,
-                    client_version,
-                    date_added,
-                    date_modified,
-                    client_date_modified,
-                    deleted: deleted.contains(&item_id),
-                    parent_id,
-                    parent_key: p_key,
-                    input: None,
-                    annotation: Some(ann),
-                    att_row: None,
-                },
-            );
+                key,
+                type_name,
+                version,
+                synced,
+                client_version,
+                date_added,
+                date_modified,
+                client_date_modified,
+                deleted: deleted.contains(&item_id),
+                parent_id,
+                parent_key: p_key,
+                input: None,
+                annotation: Some(ann),
+                att_row: None,
+            });
             continue;
         }
 
@@ -512,28 +530,26 @@ fn load_chunk(
             attachment: att_input,
         };
 
-        out.insert(
+        out.push(LoadedItem {
             item_id,
-            LoadedItem {
-                item_id,
-                key,
-                type_name,
-                version,
-                client_version,
-                date_added,
-                date_modified,
-                client_date_modified,
-                deleted: deleted.contains(&item_id),
-                parent_id,
-                parent_key: p_key,
-                input: Some(input),
-                annotation: None,
-                att_row: a.cloned(),
-            },
-        );
+            key,
+            type_name,
+            version,
+            synced,
+            client_version,
+            date_added,
+            date_modified,
+            client_date_modified,
+            deleted: deleted.contains(&item_id),
+            parent_id,
+            parent_key: p_key,
+            input: Some(input),
+            annotation: None,
+            att_row: a.cloned(),
+        });
     }
 
-    Ok(())
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------

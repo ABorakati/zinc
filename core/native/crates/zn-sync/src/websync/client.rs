@@ -529,6 +529,13 @@ impl ZoteroWebClient {
         }
     }
 
+    fn note_external_wait(&self, res: &HttpResponse) {
+        if matches!(res.status, 429 | 503) && header_ci(&res.headers, "retry-after").is_some() {
+            let wait = retry_after_ms(res, self.now_ms());
+            self.pause(wait);
+        }
+    }
+
     /// Outbound request to a non-API host (redirected file download / S3 upload). Never carries the API key.
     /// Files can be large, so it may take long.
     pub fn external(
@@ -539,13 +546,64 @@ impl ZoteroWebClient {
         headers: BTreeMap<String, String>,
         body: Option<Vec<u8>>,
     ) -> CoreResult<HttpResponse> {
-        http.send(HttpRequest {
+        let res = http.send(HttpRequest {
             method: method.to_owned(),
             url: url.to_owned(),
             headers,
             body,
             timeout_ms: Some(FILE_TIMEOUT_MS),
-        })
+        })?;
+        self.note_external_wait(&res);
+        Ok(res)
+    }
+
+    /// Streams an outbound request body to a non-API host (e.g. Zotero Storage / S3 upload)
+    /// without buffering the file in memory. Never carries the API key.
+    pub fn external_stream(
+        &self,
+        http: &dyn HttpBackend,
+        method: &str,
+        url: &str,
+        mut headers: BTreeMap<String, String>,
+        body: &mut dyn std::io::Read,
+        content_length: u64,
+    ) -> CoreResult<HttpResponse> {
+        headers.insert("Content-Length".to_owned(), content_length.to_string());
+        let res = http.send_stream(
+            HttpRequest {
+                method: method.to_owned(),
+                url: url.to_owned(),
+                headers,
+                body: None,
+                timeout_ms: Some(FILE_TIMEOUT_MS),
+            },
+            body,
+            content_length,
+        )?;
+        self.note_external_wait(&res);
+        Ok(res)
+    }
+
+    /// Streams an outbound GET from a non-API host directly into `sink`. Never carries the API key.
+    pub fn external_download(
+        &self,
+        http: &dyn HttpBackend,
+        url: &str,
+        headers: BTreeMap<String, String>,
+        sink: &mut dyn std::io::Write,
+    ) -> CoreResult<HttpResponse> {
+        let res = http.receive_stream(
+            HttpRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers,
+                body: None,
+                timeout_ms: Some(FILE_TIMEOUT_MS),
+            },
+            sink,
+        )?;
+        self.note_external_wait(&res);
+        Ok(res)
     }
 
     /// Reads several addresses at once, as many as `concurrency`, and returns the answers in order.
@@ -816,6 +874,31 @@ mod tests {
             .external(&http, "GET", "https://files.example/blob/1", BTreeMap::new(), None)
             .unwrap();
         assert_eq!(res.body, b"bytes");
+
+        let mut cursor = std::io::Cursor::new(b"streamed");
+        let stream_res = client
+            .external_stream(
+                &http,
+                "POST",
+                "https://files.example/upload/1",
+                BTreeMap::new(),
+                &mut cursor,
+                8,
+            )
+            .unwrap();
+        assert_eq!(stream_res.status, 200);
+
+        let mut out = Vec::new();
+        let dl_res = client
+            .external_download(
+                &http,
+                "https://files.example/blob/1",
+                BTreeMap::new(),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(dl_res.status, 200);
+        assert_eq!(out, b"bytes");
     }
 
     #[test]

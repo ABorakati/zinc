@@ -1071,6 +1071,25 @@ impl HttpBackend for LocalHttp {
         req.url = self.localize(&req.url);
         self.inner.send(req)
     }
+
+    fn send_stream(
+        &self,
+        mut req: HttpRequest,
+        body: &mut dyn std::io::Read,
+        content_length: u64,
+    ) -> CoreResult<HttpResponse> {
+        req.url = self.localize(&req.url);
+        self.inner.send_stream(req, body, content_length)
+    }
+
+    fn receive_stream(
+        &self,
+        mut req: HttpRequest,
+        sink: &mut dyn std::io::Write,
+    ) -> CoreResult<HttpResponse> {
+        req.url = self.localize(&req.url);
+        self.inner.receive_stream(req, sink)
+    }
 }
 
 // =================================================================================================

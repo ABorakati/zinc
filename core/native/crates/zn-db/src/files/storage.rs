@@ -3727,6 +3727,18 @@ impl FsBackend for NativeFs {
     fn copy_file_verified(&self, from: &str, to: &str) -> Option<CoreResult<()>> {
         Some(copy_verified_native(from, to))
     }
+
+    fn open_read(&self, path: &str) -> Option<CoreResult<std::fs::File>> {
+        Some(std::fs::File::open(path).map_err(|e| CoreError::Io(e.to_string())))
+    }
+
+    fn open_write(&self, path: &str) -> Option<CoreResult<std::fs::File>> {
+        Some(std::fs::File::create(path).map_err(|e| CoreError::Io(e.to_string())))
+    }
+
+    fn rename_file(&self, from: &str, to: &str) -> Option<CoreResult<()>> {
+        Some(std::fs::rename(from, to).map_err(|e| CoreError::Io(e.to_string())))
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

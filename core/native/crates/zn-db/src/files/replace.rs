@@ -119,19 +119,52 @@ pub fn parse_replace_json_body(json_text: &str) -> CoreResult<(Vec<u8>, Vec<u32>
     Ok((body, deleted_pages))
 }
 
-/// Whether `bytes` start as a PDF and end with the pointer to its table of contents, without which
-/// a reader has to guess. A file that was cut off, or that only looks like a PDF, does not.
-pub fn is_whole_pdf(bytes: &[u8]) -> bool {
+/// Whether a PDF with the given leading bytes (`head`), trailing bytes (`tail`) and `total_len`
+/// starts as a PDF and ends with a valid `startxref` pointer.
+pub fn is_whole_pdf_parts(head: &[u8], tail: &[u8], total_len: u64) -> bool {
     const START: &[u8] = b"startxref";
-    let head = &bytes[..bytes.len().min(1024)];
-    let tail = &bytes[bytes.len().saturating_sub(2048)..];
     let Some(at) = tail.windows(START.len()).rposition(|w| w == START) else {
         return false;
     };
     let offset = tail[at + START.len()..].trim_ascii_start();
     let digits = offset.iter().take_while(|b| b.is_ascii_digit()).count();
-    let offset = std::str::from_utf8(&offset[..digits]).ok().and_then(|n| n.parse::<usize>().ok());
-    head.windows(5).any(|w| w == b"%PDF-") && offset.is_some_and(|n| n < bytes.len())
+    let offset = std::str::from_utf8(&offset[..digits])
+        .ok()
+        .and_then(|n| n.parse::<u64>().ok());
+    head.windows(5).any(|w| w == b"%PDF-") && offset.is_some_and(|n| n < total_len)
+}
+
+/// Whether `bytes` start as a PDF and end with the pointer to its table of contents, without which
+/// a reader has to guess. A file that was cut off, or that only looks like a PDF, does not.
+pub fn is_whole_pdf(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    let tail = &bytes[bytes.len().saturating_sub(2048)..];
+    is_whole_pdf_parts(head, tail, bytes.len() as u64)
+}
+
+/// Like [`is_whole_pdf`], reading only the start and end of an open file handle.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_whole_pdf_reader(file: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let total_len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(0))?;
+    let head_len = usize::try_from(total_len.min(1024)).unwrap_or(1024);
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head)?;
+    let tail_len = usize::try_from(total_len.min(2048)).unwrap_or(2048);
+    let tail_start = total_len.saturating_sub(tail_len as u64);
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)?;
+    Ok(is_whole_pdf_parts(&head, &tail, total_len))
+}
+
+/// Like [`is_whole_pdf`], reading only the start and end of the file on disk.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_whole_pdf_file(path: &str) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    is_whole_pdf_reader(&mut file)
 }
 
 pub fn validate_pdf_bytes(body: &[u8]) -> CoreResult<()> {
@@ -577,6 +610,16 @@ mod tests {
         for bad in [&b"%PDF-abc"[..], b"", &whole[..whole.len() - 12], b"startxref\n0\n%%EOF", b"%PDF-1.7\nstartxref\n99999\n%%EOF"] {
             assert!(!is_whole_pdf(bad) && validate_pdf_bytes(bad).is_err(), "{bad:?}");
         }
+        let tmp = TempDir::new();
+        let good_path = tmp.0.join("good.pdf");
+        std::fs::write(&good_path, whole).unwrap();
+        assert!(is_whole_pdf_file(good_path.to_str().unwrap()).unwrap());
+        let bad_path = tmp.0.join("bad.pdf");
+        std::fs::write(&bad_path, &whole[..whole.len() - 12]).unwrap();
+        assert!(!is_whole_pdf_file(bad_path.to_str().unwrap()).unwrap());
+        let empty_path = tmp.0.join("empty.pdf");
+        std::fs::write(&empty_path, b"").unwrap();
+        assert!(!is_whole_pdf_file(empty_path.to_str().unwrap()).unwrap());
     }
 
     #[test]

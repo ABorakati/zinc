@@ -14,12 +14,18 @@ use zn_base::util::base64::decode_base64;
 use zn_db::files::storage::{join_rel, path_basename, path_dirname};
 
 use crate::import::resolve_files::md5_bytes;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::import::resolve_files::md5_reader;
 use crate::websync::service::{
     FilesContext, ImportedAttachment, file_mtime_ms, keep_whole_pdf, percent_decode_lossy, put_file, set_attachment_path,
     record_file_base, set_file_base, set_item_file, without_outbox,
 };
 use crate::websync::webdav::{FileProperties, WebDavStorage};
-use crate::websync::zip::{ZipFile, ZipWriteEntry, entry_target, read_zip, safe_entry_name, write_zip};
+use crate::websync::zip::{
+    ZipFile, ZipWriteEntry, entry_target, read_zip, safe_entry_name, write_zip,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::websync::zip::{ZipStreamEntry, write_zip_from_readers};
 
 /// A WebDAV server and the attachments it holds, listed once per sync. Asking for every
 /// attachment on its own would take one request each.
@@ -172,7 +178,11 @@ fn files_beside(main: &str) -> CoreResult<Vec<(String, std::path::PathBuf)>> {
             }
             if kind.is_dir() {
                 walk(&entry.path(), &format!("{prefix}{name}/"), out)?;
-            } else if kind.is_file() && !name.contains(".conflict-") && !name.ends_with(".part") {
+            } else if kind.is_file()
+                && !name.contains(".conflict-")
+                && !name.ends_with(".part")
+                && !name.ends_with(".zn-part")
+            {
                 out.push((format!("{prefix}{name}"), entry.path()));
             }
         }
@@ -232,8 +242,29 @@ pub(super) fn upload_to_webdav(
     // Taken before reading and kept for the record below: a change made here while the file is
     // uploaded then looks new to the next sync.
     let mtime = file_mtime_ms(path).unwrap_or_else(|| ctx.client.now_ms());
-    let bytes = ctx.fs.read_bytes(path)?;
-    let md5 = md5_bytes(&bytes);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut opened_main: Option<std::fs::File> = None;
+    let (md5, size, preloaded): (String, u64, Option<Vec<u8>>) = {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(opened) = ctx.fs.open_read(path) {
+            let mut file =
+                opened.map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+            let (hash, len) = md5_reader(&mut file)
+                .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+            opened_main = Some(file);
+            (hash, len, None)
+        } else {
+            let bytes = ctx.fs.read_bytes(path)?;
+            let len = bytes.len() as u64;
+            (md5_bytes(&bytes), len, Some(bytes))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let bytes = ctx.fs.read_bytes(path)?;
+            let len = bytes.len() as u64;
+            (md5_bytes(&bytes), len, Some(bytes))
+        }
+    };
     // An unchanged file keeps the time its item has, so other computers see no change.
     let recorded = a.mtime.filter(|_| a.md5.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&md5)));
     let mut uploaded = FileProperties { mtime: recorded.unwrap_or(mtime), md5: Some(md5) };
@@ -263,15 +294,115 @@ pub(super) fn upload_to_webdav(
                     "another computer changed the file on the WebDAV server; it was not replaced",
                 ));
             }
-            let zip = attachment_zip(ctx.fs, a, path, &bytes)?;
-            webdav.storage.upload(ctx.http, &a.key, zip, &uploaded)?;
-            webdav.stored.borrow_mut().insert(a.key.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            let streamed = if let Some(mut main_file) = opened_main.take() {
+                let tmp_zip = format!("{path}.zn-part");
+                if let Some(opened_zip) = ctx.fs.open_write(&tmp_zip) {
+                    let mut zip_out = opened_zip.map_err(|e| {
+                        CoreError::Io(format!("could not create temporary file: {e}"))
+                    })?;
+                    let upload_res = (|| -> CoreResult<()> {
+                        std::io::Seek::seek(&mut main_file, std::io::SeekFrom::Start(0))
+                            .map_err(|e| {
+                                CoreError::Io(format!("could not read local file: {e}"))
+                            })?;
+                        let own_folder = path_basename(&path_dirname(path)) == a.key;
+                        let mut side_files: Vec<(String, std::fs::File)> = Vec::new();
+                        if own_folder {
+                            for (name, other) in files_beside(path)? {
+                                if name != a.filename {
+                                    let other_s = other.to_string_lossy();
+                                    let f = ctx
+                                        .fs
+                                        .open_read(&other_s)
+                                        .ok_or_else(|| {
+                                            CoreError::Io(
+                                                "could not read local file: vanished".to_owned(),
+                                            )
+                                        })?
+                                        .map_err(|e| {
+                                            CoreError::Io(format!(
+                                                "could not read local file: {e}"
+                                            ))
+                                        })?;
+                                    side_files.push((name, f));
+                                }
+                            }
+                        }
+                        let mut entries: Vec<ZipStreamEntry<'_>> =
+                            Vec::with_capacity(1 + side_files.len());
+                        entries.push(ZipStreamEntry {
+                            name: &a.filename,
+                            reader: &mut main_file,
+                            deflate: true,
+                            expected_md5: uploaded.md5.as_deref(),
+                        });
+                        for (name, f) in &mut side_files {
+                            entries.push(ZipStreamEntry {
+                                name: name.as_str(),
+                                reader: f,
+                                deflate: true,
+                                expected_md5: None,
+                            });
+                        }
+                        let zip_len = write_zip_from_readers(&mut zip_out, &mut entries)?;
+                        drop(entries);
+                        drop(side_files);
+                        drop(main_file);
+                        drop(zip_out);
+
+                        let mut zip_read = ctx
+                            .fs
+                            .open_read(&tmp_zip)
+                            .ok_or_else(|| {
+                                CoreError::Io(
+                                    "could not read local file: temp zip vanished".to_owned(),
+                                )
+                            })?
+                            .map_err(|e| {
+                                CoreError::Io(format!("could not read local file: {e}"))
+                            })?;
+                        webdav
+                            .storage
+                            .upload_stream(ctx.http, &a.key, &mut zip_read, zip_len, &uploaded)
+                    })();
+                    let _ = ctx.fs.remove_file(&tmp_zip);
+                    upload_res?;
+                    webdav.stored.borrow_mut().insert(a.key.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(target_arch = "wasm32")]
+            let streamed = false;
+
+            if !streamed {
+                let bytes = match preloaded {
+                    Some(b) => b,
+                    None => ctx
+                        .fs
+                        .read_bytes(path)
+                        .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?,
+                };
+                if uploaded.md5.as_deref() != Some(md5_bytes(&bytes).as_str()) {
+                    return Err(CoreError::Io(
+                        "attachment file changed before upload".to_owned(),
+                    ));
+                }
+                let zip = attachment_zip(ctx.fs, a, path, &bytes)?;
+                drop(bytes);
+                webdav.storage.upload(ctx.http, &a.key, zip, &uploaded)?;
+                webdav.stored.borrow_mut().insert(a.key.clone());
+            }
         }
     }
 
     let md5 = uploaded.md5.unwrap_or_default();
     if !a.snapshot {
-        record_file_base(ctx.db, &a.key, &md5, mtime, bytes.len() as u64)?;
+        record_file_base(ctx.db, &a.key, &md5, mtime, size)?;
     }
     if !a.md5.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&md5))
         || a.mtime != Some(uploaded.mtime)

@@ -136,6 +136,8 @@ If you open another library, it syncs automatically only after you have synced i
 
 The **zotero.org status** row shows the last sync time, the number of changes waiting to be sent, and the number of conflicts. zotero.org may ask clients to slow down; Zinc then pauses and shows "zotero.org asked us to wait; resuming at <time>". The last error, if any, is shown in red.
 
+If zotero.org or your WebDAV server stops answering while syncing attachment files, Zinc stops that direction (uploading or downloading) after a few failures in a row instead of trying every remaining file, names the service that failed, and picks up the rest on the next sync.
+
 ## Conflicts
 
 Zinc combines changes in the same way as Zotero, with zotero.org and with Zotero on this computer. When the same item changed on both sides since the last sync:

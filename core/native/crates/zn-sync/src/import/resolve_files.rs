@@ -12,7 +12,30 @@ use zn_base::util::platform_dirs::join_path;
 
 // ---------------------------------------------------------------- pure MD5 (RFC 1321)
 
-pub fn md5_bytes(input: &[u8]) -> String {
+/// Incremental RFC 1321 MD5 hasher for streaming files without buffering them in memory.
+pub struct Md5 {
+    state: [u32; 4],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Default for Md5 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Md5 {
+    pub fn new() -> Self {
+        Self {
+            state: [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
     #[inline]
     fn compress_block(state: &mut [u32; 4], block: &[u8]) {
         const S: [u32; 64] = [
@@ -57,33 +80,74 @@ pub fn md5_bytes(input: &[u8]) -> String {
         state[3] = state[3].wrapping_add(d);
     }
 
-    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
-    let mut chunks = input.chunks_exact(64);
-    for chunk in &mut chunks {
-        compress_block(&mut state, chunk);
-    }
-
-    // Pad the trailing remainder (< 64 bytes) on the stack without copying `input`.
-    let rem = chunks.remainder();
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let tail_len = if rem.len() < 56 { 64 } else { 128 };
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_le_bytes());
-    for block in tail[..tail_len].chunks_exact(64) {
-        compress_block(&mut state, block);
-    }
-
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(32);
-    for w in state {
-        for b in w.to_le_bytes() {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if input.len() < need {
+                self.buf[self.buf_len..self.buf_len + input.len()].copy_from_slice(input);
+                self.buf_len += input.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&input[..need]);
+            Self::compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+            input = &input[need..];
+        }
+        let mut chunks = input.chunks_exact(64);
+        for chunk in &mut chunks {
+            Self::compress_block(&mut self.state, chunk);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
-    out
+
+    pub fn finish(mut self) -> String {
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let tail_len = if self.buf_len < 56 { 64 } else { 128 };
+        let bit_len = self.total_len.wrapping_mul(8);
+        tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_le_bytes());
+        for block in tail[..tail_len].chunks_exact(64) {
+            Self::compress_block(&mut self.state, block);
+        }
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(32);
+        for w in self.state {
+            for b in w.to_le_bytes() {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+}
+
+pub fn md5_bytes(input: &[u8]) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(input);
+    hasher.finish()
+}
+
+/// Streams `reader` through MD5 in 64 KiB chunks, returning `(lowercase_hex, bytes_read)`.
+pub fn md5_reader(reader: &mut dyn std::io::Read) -> std::io::Result<(String, u64)> {
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = std::io::Read::read(reader, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hasher.finish(), total))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,7 +471,8 @@ pub fn resolve_in_storage_dir(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn md5_file(path: &str) -> Option<String> {
-    std::fs::read(path).ok().map(|b| md5_bytes(&b))
+    let mut file = std::fs::File::open(path).ok()?;
+    md5_reader(&mut file).ok().map(|(hex, _)| hex)
 }
 
 fn path_rank(path: &str) -> u8 {
@@ -812,6 +877,25 @@ mod tests {
             md5_bytes(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
             "57edf4a22be3c955ac49da2e2107b67a"
         );
+    }
+
+    #[test]
+    fn md5_streaming_matches_single_shot_across_chunk_boundaries() {
+        let data: Vec<u8> = (0..131_200u32)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let expected = md5_bytes(&data);
+        for chunk_size in [1, 7, 55, 56, 63, 64, 65, 128, 4096] {
+            let mut hasher = Md5::new();
+            for chunk in data.chunks(chunk_size) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finish(), expected, "chunk_size={chunk_size}");
+        }
+        let mut cursor = std::io::Cursor::new(&data);
+        let (streamed, len) = md5_reader(&mut cursor).unwrap();
+        assert_eq!(streamed, expected);
+        assert_eq!(len, data.len() as u64);
     }
 
     #[test]

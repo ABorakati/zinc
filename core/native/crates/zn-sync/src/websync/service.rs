@@ -17,11 +17,15 @@ use zn_db::db::libraries::{
 };
 use zn_base::error::{CoreError, CoreResult};
 use zn_db::files::replace::is_whole_pdf;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::files::replace::{is_whole_pdf_file, is_whole_pdf_reader};
 use zn_db::files::storage::{
     FilesConfig, config_file_for, db_file_of, join_rel, path_basename, path_dirname, path_extname,
     read_config_from_str,
 };
-use crate::import::resolve_files::md5_bytes;
+use crate::import::resolve_files::{Md5, md5_bytes};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::import::resolve_files::md5_reader;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
 use crate::websync::client::{
     SyncStep,
@@ -44,6 +48,24 @@ use crate::websync::zip::{entry_target, is_zip, read_zip};
 pub const BROWSER_DB_FILE: &str = "/opfs/zinc/library.sqlite";
 pub const BROWSER_DATA_DIR: &str = "/opfs/zinc";
 pub const OPAQUE_REDIRECT_MESSAGE: &str = "the browser hid the file redirect (opaqueredirect): set the sync option fileRedirect to \"follow\" and install the declarativeNetRequest rule that removes Zotero-API-Key for hosts other than api.zotero.org";
+/// Consecutive unreachable-server failures that stop one file-sync direction (uploads or downloads)
+/// for the rest of the current sync.
+pub const MAX_CONSECUTIVE_UNREACHABLE: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDirection {
+    Upload,
+    Download,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadReport {
+    pub uploaded: usize,
+    pub failed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_reason: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +86,8 @@ pub struct FileJob {
     pub too_large: usize,
     pub bytes: u64,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +130,10 @@ pub struct ReconcileResult {
     pub too_large: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_quota_exceeded: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_stopped: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,13 +420,283 @@ pub(super) fn put_file(fs: &dyn FsBackend, path: &str, data: &[u8]) -> CoreResul
 
 const DAMAGED_PDF: &str = "the new file is a damaged PDF; the one here was kept";
 
+fn file_service_name(ctx: &FilesContext<'_>) -> &'static str {
+    if ctx.webdav.is_some() {
+        "the WebDAV server"
+    } else {
+        "zotero.org"
+    }
+}
+
+pub fn direction_stopped_message(service: &str, direction: FileDirection) -> String {
+    match direction {
+        FileDirection::Upload => format!(
+            "uploading to {service} stopped because {service} stopped answering, so the remaining uploads were left for the next sync"
+        ),
+        FileDirection::Download => format!(
+            "downloading from {service} stopped because {service} stopped answering, so the remaining downloads were left for the next sync"
+        ),
+    }
+}
+
+fn is_local_file_error(msg: &str) -> bool {
+    msg.contains("downloaded file does not match its checksum")
+        || msg.contains("the snapshot archive does not contain its main file")
+        || msg.contains("the archive on the WebDAV server does not contain the file")
+        || msg.contains("attachment file changed")
+        || msg.contains("could not read local file:")
+        || msg.contains("could not create temporary file:")
+        || msg.contains("failed writing downloaded file:")
+        || msg.contains("request body shorter than Content-Length")
+        || msg.contains("request body longer than Content-Length")
+        || msg.contains("request body size mismatch")
+        || msg.contains("redirect without a location")
+        || msg.contains("unexpected upload authorization")
+        || msg == OPAQUE_REDIRECT_MESSAGE
+}
+
+/// Whether `err` means the remote file service could not be reached (or kept failing with 5xx/429),
+/// as opposed to a per-file, permission, quota, or local filesystem problem.
+pub fn is_unreachable_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Http { status, .. } => {
+            *status == 429 || ((500..=599).contains(status) && *status != 507)
+        }
+        CoreError::Io(msg) => !is_local_file_error(msg),
+        _ => false,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    mtime_ms: i64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
+    use std::time::UNIX_EPOCH;
+
+    let modified = meta.modified().ok();
+    let mtime_ms = modified
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    FileStamp {
+        size: meta.len(),
+        modified,
+        mtime_ms,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_stamp(path: &str) -> CoreResult<FileStamp> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+    Ok(file_stamp_from_meta(&meta))
+}
+
+fn hash_fs_file(fs: &dyn FsBackend, path: &str) -> CoreResult<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(opened) = fs.open_read(path) {
+        let mut file = opened.map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+        let (md5, _) =
+            md5_reader(&mut file).map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+        return Ok(md5);
+    }
+    let bytes = fs
+        .read_bytes(path)
+        .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+    Ok(md5_bytes(&bytes))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Md5,
+    written: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Md5::new(),
+            written: 0,
+        }
+    }
+
+    fn finish(self) -> (W, String, u64) {
+        (self.inner, self.hasher.finish(), self.written)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = std::io::Write::write(&mut self.inner, buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.inner)
+    }
+}
+
+/// Streams `prefix + file + suffix` while verifying that `file` has the exact expected length and
+/// MD5 digest so a concurrent local edit aborts before the upload completes.
+struct UploadBody<R> {
+    prefix: Vec<u8>,
+    prefix_pos: usize,
+    file: R,
+    expected_file_size: u64,
+    file_read: u64,
+    expected_md5: String,
+    hasher: Option<Md5>,
+    suffix: Vec<u8>,
+    suffix_pos: usize,
+}
+
+impl<R> UploadBody<R> {
+    fn new(
+        prefix: Vec<u8>,
+        file: R,
+        expected_file_size: u64,
+        expected_md5: String,
+        suffix: Vec<u8>,
+    ) -> Self {
+        Self {
+            prefix,
+            prefix_pos: 0,
+            file,
+            expected_file_size,
+            file_read: 0,
+            expected_md5,
+            hasher: Some(Md5::new()),
+            suffix,
+            suffix_pos: 0,
+        }
+    }
+
+    fn total_len(&self) -> CoreResult<u64> {
+        (self.prefix.len() as u64)
+            .checked_add(self.expected_file_size)
+            .and_then(|n| n.checked_add(self.suffix.len() as u64))
+            .ok_or_else(|| CoreError::InvalidInput("upload body size overflow".to_owned()))
+    }
+}
+
+impl<R: std::io::Read> UploadBody<R> {
+    fn verify_file_complete(&mut self) -> std::io::Result<()> {
+        if let Some(hasher) = self.hasher.take() {
+            let mut extra = [0u8; 1];
+            if std::io::Read::read(&mut self.file, &mut extra)? > 0 {
+                return Err(std::io::Error::other(
+                    "attachment file changed while uploading",
+                ));
+            }
+            if hasher.finish() != self.expected_md5 {
+                return Err(std::io::Error::other(
+                    "attachment file changed while uploading",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for UploadBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.prefix_pos < self.prefix.len() {
+            let rem = &self.prefix[self.prefix_pos..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.prefix_pos += n;
+            return Ok(n);
+        }
+        if self.file_read < self.expected_file_size {
+            let left = self.expected_file_size - self.file_read;
+            let cap = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+            let n = std::io::Read::read(&mut self.file, &mut buf[..cap])?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "attachment file changed while uploading",
+                ));
+            }
+            if let Some(hasher) = self.hasher.as_mut() {
+                hasher.update(&buf[..n]);
+            }
+            self.file_read += n as u64;
+            if self.file_read == self.expected_file_size {
+                self.verify_file_complete()?;
+            }
+            return Ok(n);
+        }
+        self.verify_file_complete()?;
+        if self.suffix_pos < self.suffix.len() {
+            let rem = &self.suffix[self.suffix_pos..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.suffix_pos += n;
+            return Ok(n);
+        }
+        Ok(0)
+    }
+}
+
+fn existing_pdf_is_whole(ctx: &FilesContext<'_>, a: &ImportedAttachment) -> CoreResult<bool> {
+    let Some(path) = a.path.as_deref().filter(|p| ctx.fs.exists(p)) else {
+        return Ok(false);
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(opened) = ctx.fs.open_read(path) {
+        let mut file =
+            opened.map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+        return is_whole_pdf_reader(&mut file)
+            .map_err(|e| CoreError::Io(format!("could not read local file: {e}")));
+    }
+    let old = ctx
+        .fs
+        .read_bytes(path)
+        .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+    Ok(is_whole_pdf(&old))
+}
+
 /// A PDF that can be read is not replaced by one that cannot, even when that is what was uploaded.
 pub(super) fn keep_whole_pdf(ctx: &FilesContext<'_>, a: &ImportedAttachment, new: &[u8]) -> CoreResult<()> {
     if !path_extname(&a.filename).eq_ignore_ascii_case(".pdf") || is_whole_pdf(new) {
         return Ok(());
     }
-    let here = a.path.as_deref().filter(|p| ctx.fs.exists(p)).map(|p| ctx.fs.read_bytes(p)).transpose()?;
-    if here.is_some_and(|old| is_whole_pdf(&old)) {
+    if existing_pdf_is_whole(ctx, a)? {
+        return Err(CoreError::InvalidInput(DAMAGED_PDF.to_owned()));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_whole_pdf_file(
+    ctx: &FilesContext<'_>,
+    a: &ImportedAttachment,
+    new_path: &str,
+) -> CoreResult<()> {
+    if !path_extname(&a.filename).eq_ignore_ascii_case(".pdf") {
+        return Ok(());
+    }
+    if is_whole_pdf_file(new_path)
+        .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?
+    {
+        return Ok(());
+    }
+    if existing_pdf_is_whole(ctx, a)? {
         return Err(CoreError::InvalidInput(DAMAGED_PDF.to_owned()));
     }
     Ok(())
@@ -418,6 +716,119 @@ pub fn download_one(
         .client
         .request(ctx.http, "GET", &req_path, RequestInitEx::default())?;
 
+    let dir = join_rel(ctx.storage_dir, &a.key);
+    let target = conflict_copy
+        .map(str::to_owned)
+        .unwrap_or_else(|| join_rel(&dir, &a.filename));
+
+    // Stream redirected non-snapshot files straight to a sibling temporary file, verify checksum
+    // and PDF integrity, then atomically replace the target without holding the file in memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    if (300..400).contains(&res.status) && !a.snapshot {
+        let loc = header_ci(&res.headers, "location")
+            .ok_or_else(|| CoreError::Io("redirect without a location".to_owned()))?;
+        let base_req_url = format!("{}{}", ctx.client.base(), req_path);
+        let target_url = resolve_url(&base_req_url, loc);
+        let target_dir = path_dirname(&target);
+        if !target_dir.is_empty() {
+            ctx.fs.create_dir_all(&target_dir)?;
+        }
+        let tmp = format!("{target}.zn-part");
+        if let Some(opened) = ctx.fs.open_write(&tmp) {
+            let mut file_opt = Some(
+                opened
+                    .map_err(|e| CoreError::Io(format!("could not create temporary file: {e}")))?,
+            );
+            let started = std::time::Instant::now();
+            let retry_budget = std::time::Duration::from_secs(1800);
+            let step = (|| -> CoreResult<(String, u64)> {
+                let mut attempt = 0u8;
+                let (mut file, md5, written) = loop {
+                    let file = match file_opt.take() {
+                        Some(f) => f,
+                        None => ctx
+                            .fs
+                            .open_write(&tmp)
+                            .ok_or_else(|| {
+                                CoreError::Io("could not create temporary file: unavailable".to_owned())
+                            })?
+                            .map_err(|e| {
+                                CoreError::Io(format!("could not create temporary file: {e}"))
+                            })?,
+                    };
+                    let mut writer = HashingWriter::new(file);
+                    match ctx.client.external_download(
+                        ctx.http,
+                        &target_url,
+                        BTreeMap::new(),
+                        &mut writer,
+                    ) {
+                        Ok(file_res) => {
+                            if !is_ok_status(file_res.status) {
+                                return Err(CoreError::http(
+                                    file_res.status,
+                                    format!("file download answered {}", file_res.status),
+                                ));
+                            }
+                            break writer.finish();
+                        }
+                        Err(e)
+                            if attempt == 0
+                                && matches!(e, CoreError::Io(_))
+                                && is_unreachable_error(&e)
+                                && !ctx.should_stop.is_some_and(|f| f())
+                                && started.elapsed() < retry_budget =>
+                        {
+                            attempt += 1;
+                            drop(writer);
+                            let _ = ctx.fs.remove_file(&tmp);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                std::io::Write::flush(&mut file)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| CoreError::Io(format!("failed writing downloaded file: {e}")))?;
+                drop(file);
+                if let Some(ref expected) = a.md5
+                    && md5 != expected.to_ascii_lowercase()
+                {
+                    return Err(CoreError::Io(
+                        "downloaded file does not match its checksum".to_owned(),
+                    ));
+                }
+                if conflict_copy.is_none() {
+                    keep_whole_pdf_file(ctx, a, &tmp)?;
+                }
+                match ctx.fs.rename_file(&tmp, &target) {
+                    Some(res) => res.map_err(|e| {
+                        CoreError::Io(format!("failed writing downloaded file: {e}"))
+                    })?,
+                    None => {
+                        let data = ctx.fs.read_bytes(&tmp)?;
+                        put_file(ctx.fs, &target, &data)?;
+                        let _ = ctx.fs.remove_file(&tmp);
+                    }
+                }
+                Ok((md5, written))
+            })();
+            match step {
+                Ok((md5, written)) => {
+                    if conflict_copy.is_some() {
+                        return Ok(written);
+                    }
+                    set_file_base(ctx.db, ctx.fs, &a.key, &target, &md5)?;
+                    without_outbox(ctx.db, || set_attachment_path(ctx.db, &a.key, &target))?;
+                    return Ok(written);
+                }
+                Err(e) => {
+                    let _ = ctx.fs.remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     let bytes = if res.status == 0 {
         return Err(CoreError::Io(OPAQUE_REDIRECT_MESSAGE.to_owned()));
     } else if (300..400).contains(&res.status) {
@@ -429,10 +840,10 @@ pub fn download_one(
             ctx.client
                 .external(ctx.http, "GET", &target_url, BTreeMap::new(), None)?;
         if !is_ok_status(file_res.status) {
-            return Err(CoreError::Io(format!(
-                "file download answered {}",
-                file_res.status
-            )));
+            return Err(CoreError::http(
+                file_res.status,
+                format!("file download answered {}", file_res.status),
+            ));
         }
         file_res.body
     } else if is_ok_status(res.status) {
@@ -440,11 +851,6 @@ pub fn download_one(
     } else {
         return Err(failure(&res));
     };
-
-    let dir = join_rel(ctx.storage_dir, &a.key);
-    let target = conflict_copy
-        .map(str::to_owned)
-        .unwrap_or_else(|| join_rel(&dir, &a.filename));
 
     if a.snapshot && is_zip(&bytes) {
         let entries = read_zip(&bytes)?;
@@ -585,7 +991,9 @@ pub fn download_missing(ctx: &FilesContext<'_>, job: &mut FileJob) -> CoreResult
     job.too_large = 0;
     job.bytes = 0;
     job.running = true;
+    job.stopped_reason = None;
     let total = todo.len();
+    let mut consecutive_unreachable = 0usize;
     for (done, a) in todo.iter().enumerate() {
         if ctx.should_stop.is_some_and(|f| f()) {
             break;
@@ -593,17 +1001,28 @@ pub fn download_missing(ctx: &FilesContext<'_>, job: &mut FileJob) -> CoreResult
         ctx.client.report(SyncStep::DownloadingFiles { done, total });
         match download_one(ctx, a, None) {
             Ok(n) => {
+                consecutive_unreachable = 0;
                 job.bytes += n;
                 job.done += 1;
             }
             Err(e) => {
                 job.failed += 1;
                 job.too_large += usize::from(matches!(e, CoreError::Unsupported(_)));
-                let part = format!(
-                    "{}.part",
-                    join_rel(&join_rel(ctx.storage_dir, &a.key), &a.filename)
-                );
-                let _ = ctx.fs.remove_file(&part);
+                let target = join_rel(&join_rel(ctx.storage_dir, &a.key), &a.filename);
+                let _ = ctx.fs.remove_file(&format!("{target}.part"));
+                let _ = ctx.fs.remove_file(&format!("{target}.zn-part"));
+                if is_unreachable_error(&e) {
+                    consecutive_unreachable += 1;
+                    if consecutive_unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+                        job.stopped_reason = Some(direction_stopped_message(
+                            file_service_name(ctx),
+                            FileDirection::Download,
+                        ));
+                        break;
+                    }
+                } else {
+                    consecutive_unreachable = 0;
+                }
             }
         }
     }
@@ -622,6 +1041,25 @@ struct UploadAuthResp {
     upload_key: Option<String>,
 }
 
+fn check_upload_put_response(put: &zn_base::traits::HttpResponse) -> CoreResult<()> {
+    if is_ok_status(put.status) {
+        return Ok(());
+    }
+    if is_storage_quota_status_or_body(put.status, &put.body) {
+        let lossy = String::from_utf8_lossy(&put.body);
+        let text = lossy.trim();
+        return Err(CoreError::http_code(
+            put.status,
+            STORAGE_QUOTA_ERROR_CODE,
+            format_storage_quota_message((!text.is_empty()).then_some(text)),
+        ));
+    }
+    Err(CoreError::http(
+        put.status,
+        format!("file upload answered {}", put.status),
+    ))
+}
+
 fn upload_file(
     ctx: &FilesContext<'_>,
     a: &ImportedAttachment,
@@ -634,9 +1072,6 @@ fn upload_file(
         .path
         .as_deref()
         .ok_or_else(|| CoreError::InvalidInput("missing attachment path".to_owned()))?;
-    let bytes = ctx.fs.read_bytes(path)?;
-    let md5 = md5_bytes(&bytes);
-    let mtime = file_mtime_ms(path).unwrap_or_else(|| ctx.client.now_ms());
     let prefix = ref_of(ctx).prefix;
 
     let mut cond_headers = BTreeMap::new();
@@ -653,7 +1088,135 @@ fn upload_file(
         }
     }
 
-    let size_s = bytes.len().to_string();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(opened) = ctx.fs.open_read(path) {
+        let mut file =
+            opened.map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+        let stamp_before = file_stamp_from_meta(&meta);
+        let (md5, hashed_len) = md5_reader(&mut file)
+            .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+        let meta_after_hash = file
+            .metadata()
+            .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+        if hashed_len != stamp_before.size
+            || file_stamp_from_meta(&meta_after_hash) != stamp_before
+            || file_stamp(path)? != stamp_before
+        {
+            return Err(CoreError::Io(
+                "attachment file changed while preparing upload".to_owned(),
+            ));
+        }
+
+        let mtime = if stamp_before.mtime_ms > 0 {
+            stamp_before.mtime_ms
+        } else {
+            ctx.client.now_ms()
+        };
+        let size_s = stamp_before.size.to_string();
+        let mtime_s = mtime.to_string();
+        let form_body = form_urlencode(&[
+            ("md5", &md5),
+            ("filename", path_basename(path)),
+            ("filesize", &size_s),
+            ("mtime", &mtime_s),
+        ]);
+        let auth = ctx.client.request(
+            ctx.http,
+            "POST",
+            &format!("{prefix}/items/{}/file", a.key),
+            RequestInitEx {
+                headers: cond_headers.clone(),
+                body: Some(form_body),
+                ..Default::default()
+            },
+        )?;
+        if !is_ok_status(auth.status) {
+            return Err(failure(&auth));
+        }
+        let j: UploadAuthResp = serde_json::from_slice(&auth.body)?;
+        if j.exists.unwrap_or(0) == 0 {
+            let upload_url = j
+                .url
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CoreError::Io("unexpected upload authorization".to_owned()))?;
+            let upload_key = j
+                .upload_key
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CoreError::Io("unexpected upload authorization".to_owned()))?;
+
+            let meta_before_send = file
+                .metadata()
+                .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+            if file_stamp_from_meta(&meta_before_send) != stamp_before
+                || file_stamp(path)? != stamp_before
+            {
+                return Err(CoreError::Io(
+                    "attachment file changed before upload".to_owned(),
+                ));
+            }
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))
+                .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+
+            let mut body = UploadBody::new(
+                j.prefix.unwrap_or_default().into_bytes(),
+                file,
+                stamp_before.size,
+                md5.clone(),
+                j.suffix.unwrap_or_default().into_bytes(),
+            );
+            let total_len = body.total_len()?;
+
+            let mut ext_headers = BTreeMap::new();
+            ext_headers.insert(
+                "Content-Type".to_owned(),
+                j.content_type
+                    .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            );
+            let put = ctx.client.external_stream(
+                ctx.http,
+                "POST",
+                &upload_url,
+                ext_headers,
+                &mut body,
+                total_len,
+            )?;
+            check_upload_put_response(&put)?;
+
+            // `UploadBody` proved the exact `stamp_before.size` and `md5` bytes were sent; register
+            // the completed upload and record `stamp_before` as the file base so any edit made
+            // afterward is detected and uploaded on the next sync.
+            let reg_body = form_urlencode(&[("upload", &upload_key)]);
+            let reg = ctx.client.request(
+                ctx.http,
+                "POST",
+                &format!("{prefix}/items/{}/file", a.key),
+                RequestInitEx {
+                    headers: cond_headers,
+                    body: Some(reg_body),
+                    ..Default::default()
+                },
+            )?;
+            if !is_ok_status(reg.status) && reg.status != 204 {
+                return Err(failure(&reg));
+            }
+        }
+
+        record_file_base(ctx.db, &a.key, &md5, stamp_before.mtime_ms, stamp_before.size)?;
+        return without_outbox(ctx.db, || set_item_file(ctx.db, &a.key, &md5, mtime));
+    }
+
+    let bytes = ctx
+        .fs
+        .read_bytes(path)
+        .map_err(|e| CoreError::Io(format!("could not read local file: {e}")))?;
+    let md5 = md5_bytes(&bytes);
+    let size = bytes.len() as u64;
+    let mtime = file_mtime_ms(path).unwrap_or_else(|| ctx.client.now_ms());
+
+    let size_s = size.to_string();
     let mtime_s = mtime.to_string();
     let form_body = form_urlencode(&[
         ("md5", &md5),
@@ -685,12 +1248,14 @@ fn upload_file(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| CoreError::Io("unexpected upload authorization".to_owned()))?;
 
-        let pre = j.prefix.as_deref().unwrap_or("").as_bytes();
-        let suf = j.suffix.as_deref().unwrap_or("").as_bytes();
-        let mut payload = Vec::with_capacity(pre.len() + bytes.len() + suf.len());
-        payload.extend_from_slice(pre);
-        payload.extend_from_slice(&bytes);
-        payload.extend_from_slice(suf);
+        let mut body = UploadBody::new(
+            j.prefix.unwrap_or_default().into_bytes(),
+            std::io::Cursor::new(bytes),
+            size,
+            md5.clone(),
+            j.suffix.unwrap_or_default().into_bytes(),
+        );
+        let total_len = body.total_len()?;
 
         let mut ext_headers = BTreeMap::new();
         ext_headers.insert(
@@ -698,24 +1263,15 @@ fn upload_file(
             j.content_type
                 .unwrap_or_else(|| "application/octet-stream".to_owned()),
         );
-        let put = ctx
-            .client
-            .external(ctx.http, "POST", &upload_url, ext_headers, Some(payload))?;
-        if !is_ok_status(put.status) {
-            if is_storage_quota_status_or_body(put.status, &put.body) {
-                let lossy = String::from_utf8_lossy(&put.body);
-                let text = lossy.trim();
-                return Err(CoreError::http_code(
-                    put.status,
-                    STORAGE_QUOTA_ERROR_CODE,
-                    format_storage_quota_message((!text.is_empty()).then_some(text)),
-                ));
-            }
-            return Err(CoreError::Io(format!(
-                "file upload answered {}",
-                put.status
-            )));
-        }
+        let put = ctx.client.external_stream(
+            ctx.http,
+            "POST",
+            &upload_url,
+            ext_headers,
+            &mut body,
+            total_len,
+        )?;
+        check_upload_put_response(&put)?;
 
         let reg_body = form_urlencode(&[("upload", &upload_key)]);
         let reg = ctx.client.request(
@@ -743,7 +1299,7 @@ fn uploadable(ctx: &FilesContext<'_>, a: &ImportedAttachment) -> bool {
     ctx.webdav.is_some() || a.link_mode == "imported_file"
 }
 
-pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
+pub fn upload_missing_with_report(ctx: &FilesContext<'_>) -> CoreResult<UploadReport> {
     let rows = ctx
         .db
         .query_rows("SELECT key FROM websync_versions WHERE type = 'item'", &[])?;
@@ -760,8 +1316,8 @@ pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
                 && on_server_items.contains(&a.key)
         })
         .collect();
-    let mut uploaded = 0;
-    let mut failed = 0;
+    let mut report = UploadReport::default();
+    let mut consecutive_unreachable = 0usize;
     let total = todo.len();
     for (done, a) in todo.iter().enumerate() {
         if ctx.should_stop.is_some_and(|f| f()) {
@@ -769,20 +1325,40 @@ pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
         }
         ctx.client.report(SyncStep::UploadingFiles { done, total });
         match upload_file(ctx, a, None) {
-            Ok(()) => uploaded += 1,
+            Ok(()) => {
+                consecutive_unreachable = 0;
+                report.uploaded += 1;
+            }
             Err(err) => {
-                failed += 1;
+                report.failed += 1;
                 if is_storage_quota_error(&err) {
-                    let msg = match err {
-                        CoreError::Http { message, .. } => message,
+                    let msg = match &err {
+                        CoreError::Http { message, .. } => message.clone(),
                         other => format_storage_quota_message(Some(&other.to_string())),
                     };
                     let _ = set_state(ctx.db, STORAGE_QUOTA_STATE_KEY, Some(&msg));
                 }
+                if is_unreachable_error(&err) {
+                    consecutive_unreachable += 1;
+                    if consecutive_unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+                        report.stopped_reason = Some(direction_stopped_message(
+                            file_service_name(ctx),
+                            FileDirection::Upload,
+                        ));
+                        break;
+                    }
+                } else {
+                    consecutive_unreachable = 0;
+                }
             }
         }
     }
-    Ok((uploaded, failed))
+    Ok(report)
+}
+
+pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
+    let report = upload_missing_with_report(ctx)?;
+    Ok((report.uploaded, report.failed))
 }
 
 fn conflict_once(
@@ -831,6 +1407,20 @@ fn conflict_once(
 }
 
 pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<ReconcileResult> {
+    reconcile_files_directions(ctx, upload, true)
+}
+
+pub fn reconcile_files_directions(
+    ctx: &FilesContext<'_>,
+    upload: bool,
+    download: bool,
+) -> CoreResult<ReconcileResult> {
+    enum ReconcileOp {
+        None,
+        Upload,
+        Download,
+    }
+
     ctx.client.report(SyncStep::CheckingFiles);
     let mut out = ReconcileResult::default();
     let todo: Vec<ImportedAttachment> = imported_attachments(ctx.db, ref_of(ctx).id)?
@@ -842,10 +1432,19 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
         })
         .collect();
 
+    let mut consecutive_upload_unreachable = 0usize;
+    let mut consecutive_download_unreachable = 0usize;
+
     for a in &todo {
         if ctx.should_stop.is_some_and(|f| f()) {
             break;
         }
+        if (!download || out.download_stopped.is_some())
+            && (!upload || out.upload_stopped.is_some())
+        {
+            break;
+        }
+        let mut op = ReconcileOp::None;
         let res: CoreResult<()> = (|| {
             let path = a.path.as_deref().unwrap();
             let remote = a.md5.as_deref().unwrap().to_ascii_lowercase();
@@ -853,7 +1452,11 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
             let not_on_webdav = upload && ctx.webdav.is_some_and(|w| !w.has(&a.key));
             // Snapshots are uploaded once and not compared again.
             if a.snapshot {
-                if not_on_webdav && md5_bytes(&ctx.fs.read_bytes(path)?) == remote {
+                if not_on_webdav
+                    && out.upload_stopped.is_none()
+                    && hash_fs_file(ctx.fs, path)? == remote
+                {
+                    op = ReconcileOp::Upload;
                     upload_file(ctx, a, Some(&remote))?;
                     out.uploaded += 1;
                 }
@@ -872,8 +1475,7 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
             {
                 b.md5.clone()
             } else {
-                let bytes = ctx.fs.read_bytes(path)?;
-                let h = md5_bytes(&bytes);
+                let h = hash_fs_file(ctx.fs, path)?;
                 if let Some(ref b) = base
                     && h == b.md5
                 {
@@ -886,7 +1488,8 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
                 if base.as_ref().is_none_or(|b| b.md5 != local) {
                     set_file_base(ctx.db, ctx.fs, &a.key, path, &local)?;
                 }
-                if not_on_webdav {
+                if not_on_webdav && out.upload_stopped.is_none() {
+                    op = ReconcileOp::Upload;
                     upload_file(ctx, a, Some(&remote))?;
                     out.uploaded += 1;
                 }
@@ -914,12 +1517,17 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
             let local_changed = local != b.md5;
             let remote_changed = remote != b.md5;
             if remote_changed && !local_changed {
+                if !download || out.download_stopped.is_some() {
+                    return Ok(());
+                }
                 let refused = format!("web_file_damaged:{}", a.key);
                 if get_state(ctx.db, &refused)?.as_deref() == Some(remote.as_str()) {
                     return Ok(());
                 }
+                op = ReconcileOp::Download;
                 match download_one(ctx, a, None) {
                     Err(CoreError::InvalidInput(why)) if why == DAMAGED_PDF => {
+                        op = ReconcileOp::None;
                         if conflict_once(ctx.db, &a.key, &local, &remote, Some(&why), None)? {
                             out.conflicts += 1;
                         }
@@ -932,7 +1540,8 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
                     }
                 }
             } else if local_changed && !remote_changed {
-                if upload {
+                if upload && out.upload_stopped.is_none() {
+                    op = ReconcileOp::Upload;
                     upload_file(ctx, a, Some(&remote))?;
                     out.uploaded += 1;
                 }
@@ -949,6 +1558,10 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
                     join_rel(&dir, &copy_name)
                 };
                 if !ctx.fs.exists(&copy) {
+                    if !download || out.download_stopped.is_some() {
+                        return Ok(());
+                    }
+                    op = ReconcileOp::Download;
                     download_one(ctx, a, Some(&copy))?;
                 }
                 if conflict_once(ctx.db, &a.key, &local, &remote, None, Some(&copy))? {
@@ -957,24 +1570,58 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
             }
             Ok(())
         })();
-        if let Err(err) = res {
-            out.failed += 1;
-            out.too_large += usize::from(matches!(err, CoreError::Unsupported(_)));
-            if is_storage_quota_error(&err) {
-                let msg = match err {
-                    CoreError::Http { message, .. } => message,
-                    other => format_storage_quota_message(Some(&other.to_string())),
-                };
-                let _ = set_state(ctx.db, STORAGE_QUOTA_STATE_KEY, Some(&msg));
-                if out.storage_quota_exceeded.is_none() {
-                    out.storage_quota_exceeded = Some(msg);
+        match res {
+            Ok(()) => match op {
+                ReconcileOp::Upload => consecutive_upload_unreachable = 0,
+                ReconcileOp::Download => consecutive_download_unreachable = 0,
+                ReconcileOp::None => {}
+            },
+            Err(err) => {
+                out.failed += 1;
+                out.too_large += usize::from(matches!(err, CoreError::Unsupported(_)));
+                if is_storage_quota_error(&err) {
+                    let msg = match &err {
+                        CoreError::Http { message, .. } => message.clone(),
+                        other => format_storage_quota_message(Some(&other.to_string())),
+                    };
+                    let _ = set_state(ctx.db, STORAGE_QUOTA_STATE_KEY, Some(&msg));
+                    if out.storage_quota_exceeded.is_none() {
+                        out.storage_quota_exceeded = Some(msg);
+                    }
                 }
+                match op {
+                    ReconcileOp::Upload => {
+                        if is_unreachable_error(&err) {
+                            consecutive_upload_unreachable += 1;
+                            if consecutive_upload_unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+                                out.upload_stopped = Some(direction_stopped_message(
+                                    file_service_name(ctx),
+                                    FileDirection::Upload,
+                                ));
+                            }
+                        } else {
+                            consecutive_upload_unreachable = 0;
+                        }
+                    }
+                    ReconcileOp::Download => {
+                        if is_unreachable_error(&err) {
+                            consecutive_download_unreachable += 1;
+                            if consecutive_download_unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+                                out.download_stopped = Some(direction_stopped_message(
+                                    file_service_name(ctx),
+                                    FileDirection::Download,
+                                ));
+                            }
+                        } else {
+                            consecutive_download_unreachable = 0;
+                        }
+                    }
+                    ReconcileOp::None => {}
+                }
+                let target = join_rel(&join_rel(ctx.storage_dir, &a.key), &a.filename);
+                let _ = ctx.fs.remove_file(&format!("{target}.part"));
+                let _ = ctx.fs.remove_file(&format!("{target}.zn-part"));
             }
-            let part = format!(
-                "{}.part",
-                join_rel(&join_rel(ctx.storage_dir, &a.key), &a.filename)
-            );
-            let _ = ctx.fs.remove_file(&part);
         }
     }
     Ok(out)
@@ -1893,6 +2540,7 @@ impl WebSyncService {
             let can_write = self.can_write(db).unwrap_or(false);
             let upload = mode == FilesMode::Sync && files_access;
 
+            let mut user_uploads_stopped = false;
             if upload && can_write {
                 let ctx = FilesContext {
                     db,
@@ -1906,11 +2554,20 @@ impl WebSyncService {
                     should_stop: None,
                     webdav: None,
                 };
-                if let Err(e) = upload_missing(&ctx) {
-                    let _ = set_state(db, "web_error", Some(&e.to_string()));
+                match upload_missing_with_report(&ctx) {
+                    Ok(report) => {
+                        if let Some(msg) = report.stopped_reason {
+                            user_uploads_stopped = true;
+                            let _ = set_state(db, "web_error", Some(&msg));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = set_state(db, "web_error", Some(&e.to_string()));
+                    }
                 }
             }
-            if upload {
+            let mut group_uploads_stopped = false;
+            if upload && !user_uploads_stopped {
                 if let Ok(groups) = self.group_libraries(db) {
                     for g in groups {
                         if !g.files_editable {
@@ -1931,12 +2588,25 @@ impl WebSyncService {
                             should_stop: None,
                             webdav: None,
                         };
-                        if let Err(e) = upload_missing(&ctx) {
-                            let _ = set_state(
-                                db,
-                                &self.state_name("web_error", g.id),
-                                Some(&e.to_string()),
-                            );
+                        match upload_missing_with_report(&ctx) {
+                            Ok(report) => {
+                                if let Some(msg) = report.stopped_reason {
+                                    group_uploads_stopped = true;
+                                    let _ = set_state(
+                                        db,
+                                        &self.state_name("web_error", g.id),
+                                        Some(&msg),
+                                    );
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = set_state(
+                                    db,
+                                    &self.state_name("web_error", g.id),
+                                    Some(&e.to_string()),
+                                );
+                            }
                         }
                     }
                 }
@@ -1955,8 +2625,21 @@ impl WebSyncService {
                 should_stop: None,
                 webdav: None,
             };
-            if let Err(e) = reconcile_files(&base_ctx, upload && can_write) {
-                let _ = set_state(db, "web_error", Some(&e.to_string()));
+            let mut downloads_stopped = false;
+            match reconcile_files(&base_ctx, upload && can_write && !user_uploads_stopped) {
+                Ok(rec) => {
+                    if let Some(msg) = rec.upload_stopped {
+                        user_uploads_stopped = true;
+                        let _ = set_state(db, "web_error", Some(&msg));
+                    }
+                    if let Some(msg) = rec.download_stopped {
+                        downloads_stopped = true;
+                        let _ = set_state(db, "web_error", Some(&msg));
+                    }
+                }
+                Err(e) => {
+                    let _ = set_state(db, "web_error", Some(&e.to_string()));
+                }
             }
             if let Ok(groups) = self.group_libraries(db) {
                 for g in groups {
@@ -1975,16 +2658,48 @@ impl WebSyncService {
                         should_stop: None,
                         webdav: None,
                     };
-                    if let Err(e) = reconcile_files(&gctx, upload && g.files_editable) {
-                        let _ = set_state(
-                            db,
-                            &self.state_name("web_error", g.id),
-                            Some(&e.to_string()),
-                        );
+                    let uploads_possible =
+                        upload && !user_uploads_stopped && !group_uploads_stopped;
+                    if downloads_stopped && !uploads_possible {
+                        break;
+                    }
+                    let allow_upload = uploads_possible && g.files_editable;
+                    let allow_download = !downloads_stopped;
+                    if !allow_download && !allow_upload {
+                        continue;
+                    }
+                    match reconcile_files_directions(&gctx, allow_upload, allow_download) {
+                        Ok(rec) => {
+                            if let Some(msg) = rec.upload_stopped {
+                                group_uploads_stopped = true;
+                                let _ = set_state(
+                                    db,
+                                    &self.state_name("web_error", g.id),
+                                    Some(&msg),
+                                );
+                            }
+                            if let Some(msg) = rec.download_stopped {
+                                downloads_stopped = true;
+                                let _ = set_state(
+                                    db,
+                                    &self.state_name("web_error", g.id),
+                                    Some(&msg),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let _ = set_state(
+                                db,
+                                &self.state_name("web_error", g.id),
+                                Some(&e.to_string()),
+                            );
+                        }
                     }
                 }
             }
-            self.run_download_job(db, fs, http);
+            if !downloads_stopped {
+                self.run_download_job(db, fs, http);
+            }
         }
         self.active.fetch_sub(1, Ordering::Relaxed);
     }
@@ -2044,6 +2759,7 @@ impl WebSyncService {
             too_large: 0,
             bytes: 0,
             running: true,
+            stopped_reason: None,
         };
         let stop_check = || self.abort_files.load(Ordering::Relaxed);
         let ctx = FilesContext {
@@ -2061,7 +2777,12 @@ impl WebSyncService {
         if let Err(e) = download_missing(&ctx, &mut job) {
             let _ = set_state(db, "web_error", Some(&e.to_string()));
         }
-        if let Ok(groups) = self.group_libraries(db) {
+        if let Some(ref msg) = job.stopped_reason {
+            let _ = set_state(db, "web_error", Some(msg));
+        }
+        if job.stopped_reason.is_none()
+            && let Ok(groups) = self.group_libraries(db)
+        {
             for g in groups {
                 if self.abort_files.load(Ordering::Relaxed) {
                     break;
@@ -2090,6 +2811,11 @@ impl WebSyncService {
                 job.failed += sub.failed;
                 job.too_large += sub.too_large;
                 job.bytes += sub.bytes;
+                if let Some(msg) = sub.stopped_reason {
+                    let _ = set_state(db, &self.state_name("web_error", g.id), Some(&msg));
+                    job.stopped_reason = Some(msg);
+                    break;
+                }
             }
         }
         job.running = false;
@@ -3720,6 +4446,679 @@ mod tests {
         )
         .unwrap();
         assert_eq!((rec.failed, rec.too_large), (1, 1));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn streaming_upload_sends_prefix_file_suffix_with_exact_content_length_without_read_bytes() {
+        struct StreamOnlyFs;
+        impl FsBackend for StreamOnlyFs {
+            fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+                panic!("upload_file must stream via open_read instead of read_bytes({path})");
+            }
+            fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+                NativeFs.write_bytes(path, data)
+            }
+            fn exists(&self, path: &str) -> bool {
+                NativeFs.exists(path)
+            }
+            fn remove_file(&self, path: &str) -> CoreResult<()> {
+                NativeFs.remove_file(path)
+            }
+            fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+                NativeFs.create_dir_all(path)
+            }
+            fn read_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+                NativeFs.read_dir(path)
+            }
+            fn file_size(&self, path: &str) -> CoreResult<u64> {
+                NativeFs.file_size(path)
+            }
+            fn open_read(&self, path: &str) -> Option<CoreResult<std::fs::File>> {
+                NativeFs.open_read(path)
+            }
+        }
+
+        struct StreamUploadHttp {
+            streamed: Mutex<Option<(u64, Option<String>, Vec<u8>)>>,
+            registered: AtomicBool,
+        }
+        impl HttpBackend for StreamUploadHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.url.contains("/upload/") {
+                    panic!("Zotero Storage upload must use send_stream, not send");
+                }
+                let body_s = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+                if body_s.contains("upload=UPSTREAM1") {
+                    self.registered.store(true, Ordering::Relaxed);
+                    return Ok(HttpResponse {
+                        status: 204,
+                        headers: BTreeMap::new(),
+                        body: Vec::new(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::to_vec(&json!({
+                        "url": "https://files.example/upload/STRM0001",
+                        "contentType": "multipart/form-data; boundary=BOUND",
+                        "prefix": "--BOUND\r\n",
+                        "suffix": "\r\n--BOUND--",
+                        "uploadKey": "UPSTREAM1"
+                    }))
+                    .unwrap(),
+                })
+            }
+
+            fn send_stream(
+                &self,
+                req: HttpRequest,
+                body: &mut dyn std::io::Read,
+                content_length: u64,
+            ) -> CoreResult<HttpResponse> {
+                assert!(!req.headers.contains_key("Zotero-API-Key"));
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(body, &mut got).unwrap();
+                *self.streamed.lock().unwrap() = Some((
+                    content_length,
+                    req.headers.get("Content-Length").cloned(),
+                    got,
+                ));
+                Ok(HttpResponse {
+                    status: 201,
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("zn-stream-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("storage/STRM0001");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("paper.pdf");
+        let file_bytes = b"%PDF-1.7 body content\nstartxref\n0\n%%EOF\n";
+        std::fs::write(&file_path, file_bytes).unwrap();
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let data = json!({
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "contentType": "application/pdf",
+            "filename": "paper.pdf",
+        });
+        zn_db::db::items::create_item(
+            &db,
+            data.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            zn_db::db::items::CreateItemOptions {
+                key: Some("STRM0001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE attachments SET path = ? WHERE item_key = 'STRM0001'",
+            &[SqlValue::Text(file_path.to_string_lossy().into_owned())],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO websync_versions(type, key, version) VALUES('item', 'STRM0001', 1)",
+            &[],
+        )
+        .unwrap();
+
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(Arc::new(MemoryKeyStore::new(Some("k".to_owned())))),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let http = StreamUploadHttp {
+            streamed: Mutex::new(None),
+            registered: AtomicBool::new(false),
+        };
+        let report = upload_missing_with_report(&FilesContext {
+            db: &db,
+            fs: &StreamOnlyFs,
+            http: &http,
+            client: &svc.client,
+            user_id: 42,
+            ref_lib: None,
+            storage_dir: svc.storage_dir(),
+            file_redirect: FileRedirect::Manual,
+            should_stop: None,
+            webdav: None,
+        })
+        .unwrap();
+        assert_eq!(report, UploadReport { uploaded: 1, failed: 0, stopped_reason: None });
+        assert!(http.registered.load(Ordering::Relaxed));
+
+        let mut expected = b"--BOUND\r\n".to_vec();
+        expected.extend_from_slice(file_bytes);
+        expected.extend_from_slice(b"\r\n--BOUND--");
+        let (len, header, got) = http.streamed.lock().unwrap().clone().expect("streamed body");
+        assert_eq!(len, expected.len() as u64);
+        assert_eq!(header.as_deref(), Some(expected.len().to_string().as_str()));
+        assert_eq!(got, expected);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upload_aborts_if_file_changes_before_or_during_upload() {
+        let mut truncated = UploadBody::new(
+            b"PRE".to_vec(),
+            std::io::Cursor::new(b"short".to_vec()),
+            10,
+            md5_bytes(b"0123456789"),
+            b"SUF".to_vec(),
+        );
+        let mut out = Vec::new();
+        assert!(std::io::Read::read_to_end(&mut truncated, &mut out).is_err());
+
+        let mut grown = UploadBody::new(
+            b"PRE".to_vec(),
+            std::io::Cursor::new(b"0123456789EXTRA".to_vec()),
+            10,
+            md5_bytes(b"0123456789"),
+            b"SUF".to_vec(),
+        );
+        out.clear();
+        assert!(std::io::Read::read_to_end(&mut grown, &mut out).is_err());
+
+        let mut mutated = UploadBody::new(
+            b"PRE".to_vec(),
+            std::io::Cursor::new(b"012345678X".to_vec()),
+            10,
+            md5_bytes(b"0123456789"),
+            b"SUF".to_vec(),
+        );
+        out.clear();
+        assert!(std::io::Read::read_to_end(&mut mutated, &mut out).is_err());
+
+        // End-to-end: file mutated between upload authorization and the S3 transfer aborts before
+        // sending or registering, and does not trip the unreachable-server breaker.
+        struct MutateOnAuth {
+            path: std::path::PathBuf,
+            uploaded: AtomicBool,
+            registered: AtomicBool,
+        }
+        impl HttpBackend for MutateOnAuth {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                let body_s = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+                if body_s.contains("upload=") {
+                    self.registered.store(true, Ordering::Relaxed);
+                    return Ok(HttpResponse { status: 204, headers: BTreeMap::new(), body: Vec::new() });
+                }
+                std::fs::write(&self.path, b"modified-after-auth-longer").unwrap();
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::to_vec(&json!({
+                        "url": "https://files.example/upload/MUT00001",
+                        "contentType": "application/octet-stream",
+                        "prefix": "",
+                        "suffix": "",
+                        "uploadKey": "UPMUT1"
+                    }))
+                    .unwrap(),
+                })
+            }
+
+            fn send_stream(
+                &self,
+                _req: HttpRequest,
+                _body: &mut dyn std::io::Read,
+                _content_length: u64,
+            ) -> CoreResult<HttpResponse> {
+                self.uploaded.store(true, Ordering::Relaxed);
+                Ok(HttpResponse { status: 201, headers: BTreeMap::new(), body: Vec::new() })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("zn-mut-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("storage/MUT00001");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("paper.txt");
+        std::fs::write(&file_path, b"initial").unwrap();
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let data = json!({
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "contentType": "text/plain",
+            "filename": "paper.txt",
+        });
+        zn_db::db::items::create_item(
+            &db,
+            data.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            zn_db::db::items::CreateItemOptions {
+                key: Some("MUT00001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE attachments SET path = ? WHERE item_key = 'MUT00001'",
+            &[SqlValue::Text(file_path.to_string_lossy().into_owned())],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO websync_versions(type, key, version) VALUES('item', 'MUT00001', 1)",
+            &[],
+        )
+        .unwrap();
+
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(Arc::new(MemoryKeyStore::new(Some("k".to_owned())))),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let http = MutateOnAuth {
+            path: file_path,
+            uploaded: AtomicBool::new(false),
+            registered: AtomicBool::new(false),
+        };
+        let report = upload_missing_with_report(&FilesContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &svc.client,
+            user_id: 42,
+            ref_lib: None,
+            storage_dir: svc.storage_dir(),
+            file_redirect: FileRedirect::Manual,
+            should_stop: None,
+            webdav: None,
+        })
+        .unwrap();
+        assert_eq!(report, UploadReport { uploaded: 0, failed: 1, stopped_reason: None });
+        assert!(!http.uploaded.load(Ordering::Relaxed));
+        assert!(!http.registered.load(Ordering::Relaxed));
+
+        // Mid-stream mutation inside send_stream (same size, altered byte) aborts before register.
+        struct MutateMidStream {
+            path: std::path::PathBuf,
+            registered: AtomicBool,
+        }
+        impl HttpBackend for MutateMidStream {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                let body_s = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+                if body_s.contains("upload=") {
+                    self.registered.store(true, Ordering::Relaxed);
+                    return Ok(HttpResponse { status: 204, headers: BTreeMap::new(), body: Vec::new() });
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::to_vec(&json!({
+                        "url": "https://files.example/upload/MUT00001",
+                        "contentType": "application/octet-stream",
+                        "prefix": "PRE",
+                        "suffix": "SUF",
+                        "uploadKey": "UPMUT2"
+                    }))
+                    .unwrap(),
+                })
+            }
+
+            fn send_stream(
+                &self,
+                _req: HttpRequest,
+                body: &mut dyn std::io::Read,
+                _content_length: u64,
+            ) -> CoreResult<HttpResponse> {
+                let mut first = [0u8; 4];
+                std::io::Read::read_exact(body, &mut first)
+                    .map_err(|e| CoreError::Io(e.to_string()))?;
+                // Overwrite remaining bytes in place while the upload stream is mid-flight.
+                std::fs::write(&self.path, b"initial_XX").unwrap();
+                let mut rest = Vec::new();
+                std::io::Read::read_to_end(body, &mut rest)
+                    .map_err(|e| CoreError::Io(e.to_string()))?;
+                Ok(HttpResponse { status: 201, headers: BTreeMap::new(), body: Vec::new() })
+            }
+        }
+
+        let mid_path = tmp.join("storage/MUT00001/paper.txt");
+        std::fs::write(&mid_path, b"initial_00").unwrap();
+        let mid_http = MutateMidStream {
+            path: mid_path,
+            registered: AtomicBool::new(false),
+        };
+        let mid_report = upload_missing_with_report(&FilesContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &mid_http,
+            client: &svc.client,
+            user_id: 42,
+            ref_lib: None,
+            storage_dir: svc.storage_dir(),
+            file_redirect: FileRedirect::Manual,
+            should_stop: None,
+            webdav: None,
+        })
+        .unwrap();
+        assert_eq!(mid_report, UploadReport { uploaded: 0, failed: 1, stopped_reason: None });
+        assert!(!mid_http.registered.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn streaming_download_writes_temp_file_verifies_and_replaces_without_buffering() {
+        struct StreamOnlyDownloadFs;
+        impl FsBackend for StreamOnlyDownloadFs {
+            fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+                panic!("streaming download must not buffer via read_bytes({path})");
+            }
+            fn write_bytes(&self, path: &str, _data: &[u8]) -> CoreResult<()> {
+                panic!("streaming download must not buffer via write_bytes({path})");
+            }
+            fn exists(&self, path: &str) -> bool {
+                NativeFs.exists(path)
+            }
+            fn remove_file(&self, path: &str) -> CoreResult<()> {
+                NativeFs.remove_file(path)
+            }
+            fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+                NativeFs.create_dir_all(path)
+            }
+            fn read_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+                NativeFs.read_dir(path)
+            }
+            fn file_size(&self, path: &str) -> CoreResult<u64> {
+                NativeFs.file_size(path)
+            }
+            fn open_read(&self, path: &str) -> Option<CoreResult<std::fs::File>> {
+                NativeFs.open_read(path)
+            }
+            fn open_write(&self, path: &str) -> Option<CoreResult<std::fs::File>> {
+                NativeFs.open_write(path)
+            }
+            fn rename_file(&self, from: &str, to: &str) -> Option<CoreResult<()>> {
+                NativeFs.rename_file(from, to)
+            }
+        }
+
+        struct StreamDownloadHttp {
+            payload: Mutex<Vec<u8>>,
+            fail_first_n: AtomicUsize,
+            attempts: AtomicUsize,
+        }
+        impl HttpBackend for StreamDownloadHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.url.contains("/blob/") {
+                    panic!("redirected download must use receive_stream, not send");
+                }
+                let mut h = BTreeMap::new();
+                h.insert("Location".into(), "https://files.example/blob/DSTRM001".into());
+                Ok(HttpResponse { status: 302, headers: h, body: Vec::new() })
+            }
+
+            fn receive_stream(
+                &self,
+                req: HttpRequest,
+                sink: &mut dyn std::io::Write,
+            ) -> CoreResult<HttpResponse> {
+                assert!(!req.headers.contains_key("Zotero-API-Key"));
+                let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt < self.fail_first_n.load(Ordering::Relaxed) {
+                    let _ = std::io::Write::write_all(sink, b"partial-");
+                    return Err(CoreError::Io("connection reset mid-stream".to_owned()));
+                }
+                std::io::Write::write_all(sink, &self.payload.lock().unwrap())
+                    .map_err(|e| CoreError::Io(e.to_string()))?;
+                Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: Vec::new() })
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("zn-stream-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let good = b"%PDF-1.7\n1 0 obj<<>>endobj\nstartxref\n9\n%%EOF\n";
+        let data = json!({
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "contentType": "application/pdf",
+            "filename": "paper.pdf",
+            "md5": md5_bytes(good),
+        });
+        zn_db::db::items::create_item(
+            &db,
+            data.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            zn_db::db::items::CreateItemOptions {
+                key: Some("DSTRM001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(Arc::new(MemoryKeyStore::new(Some("k".to_owned())))),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        fn ctx<'a>(
+            db: &'a RusqliteBackend,
+            svc: &'a WebSyncService,
+            http: &'a StreamDownloadHttp,
+        ) -> FilesContext<'a> {
+            FilesContext {
+                db,
+                fs: &StreamOnlyDownloadFs,
+                http,
+                client: &svc.client,
+                user_id: 42,
+                ref_lib: None,
+                storage_dir: svc.storage_dir(),
+                file_redirect: FileRedirect::Manual,
+                should_stop: None,
+                webdav: None,
+            }
+        }
+
+        // 1. Bad checksum fails, leaves no target and no leftover temp file.
+        let bad_http = StreamDownloadHttp {
+            payload: Mutex::new(b"corrupt".to_vec()),
+            fail_first_n: AtomicUsize::new(0),
+            attempts: AtomicUsize::new(0),
+        };
+        let mut job = FileJob::default();
+        download_missing(&ctx(&db, &svc, &bad_http), &mut job).unwrap();
+        assert_eq!((job.done, job.failed, job.stopped_reason.is_none()), (0, 1, true));
+        assert!(!tmp.join("storage/DSTRM001/paper.pdf").exists());
+        assert!(!tmp.join("storage/DSTRM001/paper.pdf.zn-part").exists());
+
+        // 2. Two mid-stream resets fail cleanly with no target or .zn-part left behind.
+        let dead_http = StreamDownloadHttp {
+            payload: Mutex::new(good.to_vec()),
+            fail_first_n: AtomicUsize::new(2),
+            attempts: AtomicUsize::new(0),
+        };
+        let mut job_dead = FileJob::default();
+        download_missing(&ctx(&db, &svc, &dead_http), &mut job_dead).unwrap();
+        assert_eq!((job_dead.done, job_dead.failed), (0, 1));
+        assert_eq!(dead_http.attempts.load(Ordering::Relaxed), 2);
+        assert!(!tmp.join("storage/DSTRM001/paper.pdf").exists());
+        assert!(!tmp.join("storage/DSTRM001/paper.pdf.zn-part").exists());
+
+        // 3. Single mid-stream reset retries once on a fresh .zn-part and succeeds cleanly.
+        let retry_http = StreamDownloadHttp {
+            payload: Mutex::new(good.to_vec()),
+            fail_first_n: AtomicUsize::new(1),
+            attempts: AtomicUsize::new(0),
+        };
+        let mut job2 = FileJob::default();
+        download_missing(&ctx(&db, &svc, &retry_http), &mut job2).unwrap();
+        assert_eq!((job2.done, job2.failed, job2.bytes), (1, 0, good.len() as u64));
+        assert_eq!(retry_http.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read(tmp.join("storage/DSTRM001/paper.pdf")).unwrap(), good);
+        assert!(!tmp.join("storage/DSTRM001/paper.pdf.zn-part").exists());
+
+        // 4. A damaged remote PDF does not replace the intact local PDF via keep_whole_pdf_file.
+        let damaged_pdf = b"%PDF-1.7 truncated";
+        db.execute(
+            "UPDATE items SET data = json_set(data, '$.md5', ?) WHERE key = 'DSTRM001'",
+            &[SqlValue::Text(md5_bytes(damaged_pdf))],
+        )
+        .unwrap();
+        let damaged_http = StreamDownloadHttp {
+            payload: Mutex::new(damaged_pdf.to_vec()),
+            fail_first_n: AtomicUsize::new(0),
+            attempts: AtomicUsize::new(0),
+        };
+        let rec = reconcile_files(&ctx(&db, &svc, &damaged_http), false).unwrap();
+        assert_eq!(rec.conflicts, 1);
+        assert_eq!(std::fs::read(tmp.join("storage/DSTRM001/paper.pdf")).unwrap(), good);
+        assert!(!tmp.join("storage/DSTRM001/paper.pdf.zn-part").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unreachable_uploads_stop_after_three_failures_while_downloads_and_next_sync_continue() {
+        struct FlakyUploadHttp {
+            uploads_down: AtomicBool,
+            upload_attempts: AtomicUsize,
+        }
+        impl HttpBackend for FlakyUploadHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.method == "POST" && req.url.ends_with("/file") {
+                    if self.uploads_down.load(Ordering::Relaxed) {
+                        self.upload_attempts.fetch_add(1, Ordering::Relaxed);
+                        return Err(CoreError::Io("connection refused".to_owned()));
+                    }
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({"exists": 1})).unwrap(),
+                    });
+                }
+                if req.method == "GET" && req.url.ends_with("/file") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: b"remote-file".to_vec(),
+                    });
+                }
+                panic!("unexpected request: {} {}", req.method, req.url);
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("zn-dir-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+
+        for i in 1..=6 {
+            let key = format!("UP00000{i}");
+            let dir = tmp.join("storage").join(&key);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("f.txt");
+            std::fs::write(&path, format!("local-{i}")).unwrap();
+            let data = json!({
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "contentType": "text/plain",
+                "filename": "f.txt",
+            });
+            zn_db::db::items::create_item(
+                &db,
+                data.as_object().unwrap(),
+                Some(USER_LIBRARY),
+                zn_db::db::items::CreateItemOptions {
+                    key: Some(key.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE attachments SET path = ? WHERE item_key = ?",
+                &[
+                    SqlValue::Text(path.to_string_lossy().into_owned()),
+                    SqlValue::Text(key.clone()),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO websync_versions(type, key, version) VALUES('item', ?, 1)",
+                &[SqlValue::Text(key)],
+            )
+            .unwrap();
+        }
+        let dl_data = json!({
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "contentType": "text/plain",
+            "filename": "r.txt",
+            "md5": md5_bytes(b"remote-file"),
+        });
+        zn_db::db::items::create_item(
+            &db,
+            dl_data.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            zn_db::db::items::CreateItemOptions {
+                key: Some("DL000001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(Arc::new(MemoryKeyStore::new(Some("k".to_owned())))),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let http = FlakyUploadHttp {
+            uploads_down: AtomicBool::new(true),
+            upload_attempts: AtomicUsize::new(0),
+        };
+        let ctx = FilesContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &svc.client,
+            user_id: 42,
+            ref_lib: None,
+            storage_dir: svc.storage_dir(),
+            file_redirect: FileRedirect::Manual,
+            should_stop: None,
+            webdav: None,
+        };
+
+        let up = upload_missing_with_report(&ctx).unwrap();
+        assert_eq!(up.uploaded, 0);
+        assert_eq!(up.failed, MAX_CONSECUTIVE_UNREACHABLE);
+        assert_eq!(http.upload_attempts.load(Ordering::Relaxed), MAX_CONSECUTIVE_UNREACHABLE);
+        let reason = up.stopped_reason.as_deref().expect("stopped reason reported");
+        assert!(reason.contains("zotero.org") && reason.contains("uploading"), "{reason}");
+
+        // Downloads are unaffected by the stopped upload direction.
+        let mut job = FileJob::default();
+        download_missing(&ctx, &mut job).unwrap();
+        assert_eq!((job.done, job.failed, job.stopped_reason), (1, 0, None));
+
+        // Next sync continues and uploads all 6 remaining files once the service recovers.
+        http.uploads_down.store(false, Ordering::Relaxed);
+        let up_next = upload_missing_with_report(&ctx).unwrap();
+        assert_eq!(up_next, UploadReport { uploaded: 6, failed: 0, stopped_reason: None });
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

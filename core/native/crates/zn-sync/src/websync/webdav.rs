@@ -236,6 +236,45 @@ impl WebDavStorage {
         }
     }
 
+    fn put_stream(
+        &self,
+        http: &dyn HttpBackend,
+        name: &str,
+        content_type: &str,
+        body: &mut dyn std::io::Read,
+        content_length: u64,
+    ) -> CoreResult<()> {
+        let timeout = MIN_UPLOAD_TIMEOUT_MS.max(content_length / SLOWEST_UPLOAD_BYTES_PER_MS);
+        let url = format!("{}{name}", self.root);
+        let mut all = BTreeMap::new();
+        all.insert("Content-Type".to_owned(), content_type.to_owned());
+        all.insert("Content-Length".to_owned(), content_length.to_string());
+        all.insert("Authorization".to_owned(), self.authorization.clone());
+        let res = http
+            .send_stream(
+                HttpRequest {
+                    method: "PUT".to_owned(),
+                    url,
+                    headers: all,
+                    body: None,
+                    timeout_ms: Some(timeout),
+                },
+                body,
+                content_length,
+            )
+            .map_err(|e| match e {
+                CoreError::Unsupported(_) => e,
+                _ => CoreError::Io(format!(
+                    "the WebDAV server could not be reached ({})",
+                    plain_message(&e)
+                )),
+            })?;
+        match res.status {
+            200 | 201 | 204 => Ok(()),
+            _ => Err(refused("PUT", &res)),
+        }
+    }
+
     /// Deletes a file; one that is not there counts as deleted.
     fn delete(&self, http: &dyn HttpBackend, name: &str) -> CoreResult<()> {
         let url = format!("{}{name}", self.root);
@@ -363,6 +402,22 @@ impl WebDavStorage {
         let prop = format!("{key}.prop");
         self.delete(http, &prop)?;
         self.put(http, &format!("{key}.zip"), "application/zip", zip)?;
+        self.put(http, &prop, "text/xml", properties.to_xml().into_bytes())
+    }
+
+    /// Like [`Self::upload`], streaming the ZIP archive from `zip` (`zip_len` bytes) without
+    /// buffering it in memory.
+    pub fn upload_stream(
+        &self,
+        http: &dyn HttpBackend,
+        key: &str,
+        zip: &mut dyn std::io::Read,
+        zip_len: u64,
+        properties: &FileProperties,
+    ) -> CoreResult<()> {
+        let prop = format!("{key}.prop");
+        self.delete(http, &prop)?;
+        self.put_stream(http, &format!("{key}.zip"), "application/zip", zip, zip_len)?;
         self.put(http, &prop, "text/xml", properties.to_xml().into_bytes())
     }
 }

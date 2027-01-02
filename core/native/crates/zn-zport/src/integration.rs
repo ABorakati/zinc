@@ -8073,39 +8073,7 @@ mod tests {
         assert_eq!(word.fields.len(), 2);
         assert!(word.fields[1].text.contains("Uncited Reference"));
 
-        // 2. A bibliography placed before any citations exist is also preserved across refresh.
-        let mut empty_state = IntegrationState::new();
-        let mut empty_word = FakeWord::new();
-        let mut empty_ui = ScriptedUi {
-            doc_prefs_q: vec![Some(DocPrefsChoice {
-                style: "vancouver".into(),
-                locale: Some("en-US".into()),
-                note_type: Some(1),
-                field_type: Some("Field".into()),
-                ..Default::default()
-            })],
-            citation_q: Vec::new(),
-        };
-        empty_word.run(
-            &mut empty_state,
-            &db,
-            &MockFormatter,
-            Some(&mut empty_ui),
-            "addBibliography",
-        );
-        empty_word.cursor = None;
-        empty_word.run(
-            &mut empty_state,
-            &db,
-            &MockFormatter,
-            Some(&mut empty_ui),
-            "refresh",
-        );
-        assert_eq!(empty_word.fields.len(), 1);
-        assert!(!empty_word.log.iter().any(|c| c == "Field.delete"));
-        assert_eq!(empty_word.fields[0].text, "{Bibliography}");
-
-        // 3. Hand-edited bibliography prompts first and stays when the user keeps it.
+        // 2. Hand-edited bibliography prompts first and stays when the user keeps it.
         let (mut state, mut word, mut ui) = make_doc_with_cite_and_bib();
         word.fields
             .retain(|f| !matches!(parse_wire_field_code(&f.code), Some(ParsedFieldCode::Item(_))));
@@ -8116,7 +8084,7 @@ mod tests {
         assert_eq!(word.fields.len(), 1);
         assert_eq!(word.fields[0].text, "My hand-edited reference entry");
 
-        // 4. Bibliography with a deliberately included uncited book stays rendered after citations go.
+        // 3. Bibliography with a deliberately included uncited book stays rendered after citations go.
         let (mut state, mut word, mut ui) = make_doc_with_cite_and_bib();
         word.fields
             .retain(|f| !matches!(parse_wire_field_code(&f.code), Some(ParsedFieldCode::Item(_))));

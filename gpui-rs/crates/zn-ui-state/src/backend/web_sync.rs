@@ -759,19 +759,21 @@ mod native {
                 format!("{error:#}"),
             )
         }
-    }
-
-    impl HttpBackend for ProgressHttp<'_> {
-        fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        fn run_tracked(
+            &self,
+            method: &str,
+            url: &str,
+            call: impl FnOnce() -> CoreResult<HttpResponse>,
+        ) -> CoreResult<HttpResponse> {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(CoreError::Io("sync was stopped".to_owned()));
             }
-            let phase = classify_request(&req.method, &req.url);
-            let to_zotero = req.url.starts_with(&zn_sync::websync::client::api_base());
+            let phase = classify_request(method, url);
+            let to_zotero = url.starts_with(&zn_sync::websync::client::api_base());
             self.requests.fetch_add(1, Ordering::Relaxed);
             self.announce(phase, false);
 
-            let result = self.inner.send(req);
+            let result = call();
             if to_zotero
                 && let Ok(resp) = &result
                 && let Some(ms) = requested_wait_ms(resp, default_now_ms())
@@ -803,6 +805,37 @@ mod native {
                 self.announce(phase, true);
             }
             result
+        }
+    }
+
+    impl HttpBackend for ProgressHttp<'_> {
+        fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+            let method = req.method.clone();
+            let url = req.url.clone();
+            self.run_tracked(&method, &url, || self.inner.send(req))
+        }
+
+        fn send_stream(
+            &self,
+            req: HttpRequest,
+            body: &mut dyn std::io::Read,
+            content_length: u64,
+        ) -> CoreResult<HttpResponse> {
+            let method = req.method.clone();
+            let url = req.url.clone();
+            self.run_tracked(&method, &url, || {
+                self.inner.send_stream(req, body, content_length)
+            })
+        }
+
+        fn receive_stream(
+            &self,
+            req: HttpRequest,
+            sink: &mut dyn std::io::Write,
+        ) -> CoreResult<HttpResponse> {
+            let method = req.method.clone();
+            let url = req.url.clone();
+            self.run_tracked(&method, &url, || self.inner.receive_stream(req, sink))
         }
 
         fn send_all(&self, reqs: Vec<HttpRequest>) -> Vec<CoreResult<HttpResponse>> {
@@ -917,10 +950,18 @@ mod native {
     /// The title and the reasons, when My Library was synced but something else was not.
     fn what_was_not_synced(summary: &FullSyncSummary) -> Option<(String, String)> {
         use zn_i18n::{Arg, MsgId};
-        let files = summary
-            .webdav_error
-            .as_ref()
-            .map(|e| zn_i18n::tf(MsgId::StateWebSyncMissingFilesPrefix, &[("err", Arg::Text(e))]));
+        let file_err = match (&summary.webdav_error, summary.attachment_errors.is_empty()) {
+            (Some(w), true) => Some(w.clone()),
+            (None, false) => Some(summary.attachment_errors.join("; ")),
+            (Some(w), false) => Some(format!("{w}; {}", summary.attachment_errors.join("; "))),
+            (None, true) => None,
+        };
+        let files = file_err.as_deref().map(|e| {
+            zn_i18n::tf(
+                MsgId::StateWebSyncMissingFilesPrefix,
+                &[("err", Arg::Text(e))],
+            )
+        });
         let groups = (!summary.group_errors.is_empty()).then(|| {
             let joined = summary.group_errors.join("; ");
             zn_i18n::tf(
@@ -1438,6 +1479,19 @@ mod native {
             let (title, why) = what_was_not_synced(&summary).unwrap();
             assert_eq!(title, "Library synced, but not all group libraries");
             assert_eq!(why, "Group libraries: Lab: no access; Club: no answer.");
+        }
+
+        #[test]
+        fn a_stopped_zotero_file_direction_names_zotero_org_in_the_partial_notice() {
+            let mut summary = FullSyncSummary::default();
+            summary.attachment_errors = vec![
+                "uploading to zotero.org stopped because zotero.org stopped answering, so the remaining uploads were left for the next sync"
+                    .to_owned(),
+            ];
+            let (title, why) = what_was_not_synced(&summary).unwrap();
+            assert_eq!(title, "Library synced, but not all attachment files");
+            assert!(why.contains("zotero.org"), "{why}");
+            assert!(why.contains("uploading"), "{why}");
         }
 
         #[test]
