@@ -1271,6 +1271,8 @@ impl SidebarView {
             with_alpha(theme.foreground, 0.9)
         };
 
+        // Several rows can be selected, but only one is where the keyboard is.
+        let active = selected && self.state.read(cx).view == target_view;
         let takes_copies = target_view == LibraryView::MyLibrary && self.state.read(cx).can_copy_to(1);
 
         let mut row = div()
@@ -1279,7 +1281,7 @@ impl SidebarView {
             .role(Role::TreeItem)
             .aria_label(label.clone())
             .aria_selected(selected)
-            .when(selected, |d| d.aria_active_descendant())
+            .when(active, |d| d.aria_active_descendant())
             .flex()
             .flex_row_dir(theme.dir)
             .min_h(px(28.))
@@ -1909,6 +1911,9 @@ impl SidebarView {
         let col = &row.col;
         let selected =
             snap.is_view_selected(snap.library_id, &LibraryView::Collection(col.key.clone()));
+        let active = selected
+            && !row.pinned_copy
+            && matches!(&snap.view, LibraryView::Collection(key) if *key == col.key);
         let expanded = !row.pinned_copy && snap.expanded_collections.contains(&col.key);
         let style = snap.collection_styles.style_of(&col.key);
         let is_pinned = snap.collection_styles.is_pinned(&col.key);
@@ -2085,7 +2090,7 @@ impl SidebarView {
             .aria_label(col.name.clone())
             .aria_selected(selected)
             .when(has_children, |d| d.aria_expanded(expanded))
-            .when(selected, |d| d.aria_active_descendant())
+            .when(active, |d| d.aria_active_descendant())
             .flex()
             .flex_row_dir(theme.dir)
             .min_h(px(28.))
