@@ -7,6 +7,7 @@ use gpui::Context;
 use serde_json::Value;
 use zn_db::db::attachments::get_attachment_with_base;
 use zn_db::db::items::{ChildSummary, ItemSummary, get_item_detail};
+use zn_db::files::zotmoov::attachment_keys_of;
 use zn_i18n::{Arg, MsgId};
 use zn_ui_theme::{is_web_snapshot_content_type, tf, tr};
 
@@ -221,6 +222,44 @@ impl AppState {
                 && super::attachment_files::attachment_files_writable(self.attachment_library_id(key))
                 && self.attachment_current_path(&[key.to_owned()]).is_some()
         }
+    }
+
+    /// The entries that rename the main file of `item`, or of all the papers in `keys` when several are selected. Only
+    /// their metadata can name several files. A file that is itself in the list is not called the main one.
+    pub fn rename_file_entries(&self, item: &ItemSummary, keys: &[String]) -> Vec<PopupMenuItem> {
+        if keys.len() > 1 {
+            let action = MenuAction::RenameAttachmentFromMetadata(keys.to_vec());
+            return vec![entry(tr(MsgId::ItemMenuRenameMainFilesFromMetadata), "file-pen", false, action)];
+        }
+        let (by_name, from_metadata) = if item.item_type == "attachment" {
+            (MsgId::ItemMenuRenameFile, MsgId::ItemMenuRenameFromMetadata)
+        } else {
+            (MsgId::ItemMenuRenameMainFile, MsgId::ItemMenuRenameMainFileFromMetadata)
+        };
+        let Some(file) = self.file_to_rename(&item.key) else {
+            return Vec::new();
+        };
+        let on_disk = self.resolve_attachment_path(&file).is_some_and(|path| Path::new(&path).exists());
+        let disabled = !on_disk || !self.can_change_file(&file);
+        vec![
+            entry(tr(by_name), "edit", disabled, MenuAction::RenameAttachmentFile(vec![file.clone()])),
+            entry(tr(from_metadata), "file-pen", disabled, MenuAction::RenameAttachmentFromMetadata(vec![file])),
+        ]
+    }
+
+    /// The main file of the item `key`. An item without one, such as a paper with a Word file, needs to have only one
+    /// file. An attachment is its own file.
+    pub(super) fn file_to_rename(&self, key: &str) -> Option<String> {
+        self.main_file_of(key).or_else(|| self.only_file_of(key))
+    }
+
+    fn only_file_of(&self, key: &str) -> Option<String> {
+        let mut files = attachment_keys_of(&*self.db, &[key.to_owned()]).unwrap_or_default();
+        files.retain(|key| {
+            get_attachment_with_base(&*self.db, key, None)
+                .is_ok_and(|found| found.is_some_and(|found| found.link_mode != "linked_url"))
+        });
+        files.pop().filter(|_| files.is_empty())
     }
 
     /// "Open in Zinc" and "Open in Default App" of `item`, for the file that its "Open PDF" opens.

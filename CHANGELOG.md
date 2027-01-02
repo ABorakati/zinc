@@ -40,6 +40,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **See at once that there are more plugins (#155, @alberti42):** **Tools > Plugins…** uses the height of the window, so it shows more plugins. When there are still more, a scroll bar beside the list is always visible.
 - **Advanced Search keeps what you typed (#152, @alberti42):** when you changed a condition, for example from **contains** to **is not**, or from **Title** to **Creator**, Zinc emptied the text field. Now the text stays when it fits the new field, and so does the condition.
 - **No wrong message after a change by an assistant (#147, @alberti42):** when the assistant in AI Chat, or another one that is connected to Zinc while it runs, changed your library with Zinc's tools, Zinc could say "Library updated externally".
+- **Rename Main File… changes one file only (#146, @alberti42):** with several papers selected, or one paper with several files, **Rename File…** gave the name you typed to all of them. The entry of a paper is now called **Rename Main File…**. It renames the file labelled **Main**, and is only there when one paper is selected. **Rename Main File from Metadata** also leaves the other files of the paper alone; before, a supplement got the name of the paper too. To rename another file, right-click that file.
 
 ## [0.10.2] - 2027-01-01
 

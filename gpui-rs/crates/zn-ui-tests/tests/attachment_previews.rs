@@ -5,6 +5,7 @@
 //! file, a saved web page and a PDF whose file is gone, all inside the test's temp folder.
 //! `data/library.sqlite` is never touched.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::time::Duration;
 
@@ -579,6 +580,26 @@ fn the_pages_of_a_pdf_are_still_drawn_after_its_file_is_renamed(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn the_metadata_of_a_paper_names_only_its_main_file(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let folder = r._fixture.dir.join("linked-files");
+    let names = || {
+        let files = fs::read_dir(&folder).expect("read the folder");
+        files.map(|file| file.expect("a file").file_name().to_string_lossy().into_owned()).collect::<BTreeSet<_>>()
+    };
+    let before = names();
+    assert!(before.len() > 3, "{before:?}");
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).main_file_of(PARENT)).as_deref(), Some(LONG));
+
+    r.state.update(r.cx, |s, cx| s.run_menu_action(MenuAction::RenameAttachmentFromMetadata(vec![PARENT.to_owned()]), cx));
+    r.settle_n(8);
+    let after = names();
+    assert_eq!(before.difference(&after).collect::<Vec<_>>(), ["long.pdf"]);
+    assert_eq!(after.len(), before.len());
+}
+
+#[gpui::test]
 fn the_pages_are_as_wide_as_the_pane(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
@@ -752,7 +773,7 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         // The files of this test are linked, the one of the fixture is stored.
         let linked = !key.starts_with("ATT0");
         let show = format!("Show in {}", zn_ui_theme::platform::file_manager_name());
-        let mut expected = vec!["Open", "Open in Default App", &show, "Copy Link", "Edit Title…", "Rename File…", "Rename from Metadata", "Move into Zinc", "Move to Trash"];
+        let mut expected = vec!["Open", "Open in Default App", &show, "Copy Link", "Edit Title…", "Rename File…", "Rename File from Metadata", "Move into Zinc", "Move to Trash"];
         if !linked {
             expected.remove(7);
         }
@@ -887,7 +908,7 @@ fn the_card_menu_hides_file_actions_in_trash_and_disables_them_in_readonly_libra
             ("Copy Link".to_owned(), false),
             ("Edit Title…".to_owned(), true),
             ("Rename File…".to_owned(), true),
-            ("Rename from Metadata".to_owned(), true),
+            ("Rename File from Metadata".to_owned(), true),
             ("Move into Zinc".to_owned(), true),
             ("Move to Trash".to_owned(), true),
         ]

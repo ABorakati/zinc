@@ -843,24 +843,7 @@ fn item_menu_entry_items(
                         MenuAction::EditAttachmentTitle(item.key.clone()),
                     ));
                 }
-                out.push(action_item(
-                    tr(MsgId::ItemMenuRenameFromParentMetadata),
-                    Some("file-pen"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::RenameAttachmentFromMetadata(keys.to_vec()),
-                ));
-                out.push(action_item(
-                    tr(MsgId::ItemMenuRenameFile),
-                    Some("edit"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::RenameAttachmentFile(keys.to_vec()),
-                ));
+                out.extend(st.rename_file_entries(item, keys));
                 out.push(action_item(
                     tr(MsgId::ItemMenuMoveFilesToFolder),
                     Some("folder-open"),

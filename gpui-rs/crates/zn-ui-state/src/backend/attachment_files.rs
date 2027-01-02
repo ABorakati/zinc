@@ -589,7 +589,8 @@ mod native {
             .detach();
         }
 
-        /// "Rename File from Parent Metadata": the configured pattern, else creator, year, title.
+        /// "Rename File from Metadata": the configured pattern, else creator, year, title. Of a paper, only the main file:
+        /// its supplements would get the same name.
         pub fn rename_attachments_from_metadata(
             &mut self,
             keys: Vec<String>,
@@ -602,6 +603,7 @@ mod native {
                 self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToRenameFiles).to_string(), None, ToastKind::Error, cx);
                 return;
             };
+            let keys: Vec<String> = keys.iter().filter_map(|key| self.file_to_rename(key)).collect();
             self.run_attachment_job(
                 "Renamed files".to_owned(),
                 None,

@@ -1491,8 +1491,10 @@
     },
     "item_menu.remove_star": "Remove Star",
     "item_menu.rename_file": "Rename File…",
-    "item_menu.rename_from_metadata": "Rename from Metadata",
-    "item_menu.rename_from_parent_metadata": "Rename File from Parent Metadata",
+    "item_menu.rename_from_metadata": "Rename File from Metadata",
+    "item_menu.rename_main_file": "Rename Main File…",
+    "item_menu.rename_main_file_from_metadata": "Rename Main File from Metadata",
+    "item_menu.rename_main_files_from_metadata": "Rename Main Files from Metadata",
     "item_menu.restore_from_trash": "Restore from Trash",
     "item_menu.restore_items": {
       "one": "Restore {count} Item",
