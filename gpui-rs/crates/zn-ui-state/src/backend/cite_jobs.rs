@@ -1583,6 +1583,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[gpui::test]
+    fn plugins_copy_in_the_chosen_style(cx: &mut gpui::TestAppContext) {
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).unwrap()));
+        state.update(cx, |st, cx| {
+            let of_plugins = |st: &AppState| {
+                let host = st.plugin_host.lock().unwrap();
+                host.host_context().unwrap().cite_runtime.quick_copy_style()
+            };
+            assert_eq!(of_plugins(st), st.cite_style);
+            assert_ne!(st.cite_style, "nature");
+            st.cite_style = "nature".into();
+            st.poll_service_events(cx);
+            assert_eq!(of_plugins(st), "nature");
+        });
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[gpui::test]
     fn copy_citations_reports_read_error_and_supersedes_older_job(cx: &mut gpui::TestAppContext) {
