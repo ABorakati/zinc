@@ -1490,6 +1490,8 @@ mod native_impl {
                     current_cmd = next;
                 }
                 Ok(StepOutput::WaitingForDialog(_)) => {
+                    // The window looked when this connection began, before the dialog was there.
+                    ui_selection.activity().tell();
                     let held = hold_for_dialog(&slot, u64::MAX, stop, |shared, now| {
                         tick_dialog(shared, db, &fmt, now);
                     });
@@ -2389,6 +2391,9 @@ mod native_impl {
                 }),
             );
 
+            let news = Arc::<zn_base::wake_signal::WakeSignal>::default();
+            ui.activity().tell_with(Arc::clone(&news));
+
             let mut srv = WordProcessorServerHandle::start_with_shared(
                 WordProcessorServerConfig {
                     port: 0,
@@ -2416,6 +2421,7 @@ mod native_impl {
                         && answer_wakes.load(Ordering::SeqCst) > 0
                     {
                         assert_eq!(dlg.kind, DialogKind::Citation);
+                        assert!(news.seen() >= 2, "the window hears of the connection, and of the dialog");
                         let db = RusqliteBackend::open_library(&answer_db_path)
                             .expect("open temp db in answerer");
                         let http = DisabledHttpBackend;

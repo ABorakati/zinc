@@ -311,6 +311,8 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
         }
     } // the lock is released: the hold below takes it only for each check
 
+    // The window may have looked when the request came in, before the dialog was there.
+    ctx.ui_selection.activity().tell();
     let never_stops = AtomicBool::new(false);
     let held = hold_for_dialog(&slot, HOLD_MS, &never_stops, |shared, now| {
         tick_dialog(shared, ctx.db, &fmt, now)
