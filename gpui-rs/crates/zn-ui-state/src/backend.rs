@@ -1385,6 +1385,26 @@ impl AppState {
         Self::open_library(db_path, false, true, false, &mut |_| {})
     }
 
+    /// [`Self::open_fast`] for an additional library window in the same process. Leaves local
+    /// background services and Zotero local sync off because the primary window already owns
+    /// them for the process.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_for_secondary_window(
+        db_path: Option<String>,
+        select_first: bool,
+    ) -> anyhow::Result<Self> {
+        let mut state = Self::open_library(db_path, false, true, false, &mut |_| {})?;
+        if select_first
+            && state.primary_selected.is_none()
+            && let Some(first) = state.items.first().map(|i| i.key.clone())
+        {
+            state.selected_keys = vec![first.clone()];
+            state.primary_selected = Some(first);
+            state.load_selected_detail_sync();
+        }
+        Ok(state)
+    }
+
     /// Fast first-paint startup for the desktop UI:
     /// synchronously loads only collections, saved searches, and the first 60 visible items
     /// (~15–25 ms), then hydrates the full 500-item page, group buckets, all tags, plugins,

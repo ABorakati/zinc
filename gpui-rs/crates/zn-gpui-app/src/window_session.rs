@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{App, Entity, EntityId, Global, Task, Window, WindowHandle, WindowId};
-use zn_ui_state::AppState;
+use zn_ui_state::{AppState, ServiceStatus};
 use zn_ui_state::backend::{
     SavedSession, SavedWindow, persist_sync_for_tests, record_closed_window, save_saved_session,
     save_saved_session_now,
@@ -15,7 +15,7 @@ use zn_ui_state::backend::{
 use zn_ui_theme::ThemeTokens;
 
 use crate::{
-    SecondaryWindowOptions, ZincApp, open_main_window_count, open_secondary_main_window_with,
+    SecondaryWindowSetup, ZincApp, open_main_window_count, open_secondary_main_window_with,
     window_frame,
 };
 
@@ -46,6 +46,9 @@ pub struct WindowSession {
     last_saved: Option<SavedSession>,
     /// Debounced persistence task; replaced on rapid state updates and cancelled on immediate quit/close saves.
     save_task: Option<Task<()>>,
+    /// Latest process-wide connector/Word/MCP status from the primary window so secondary windows
+    /// reflect the real state of the process instead of showing "Browser & Word unavailable".
+    process_service_status: Option<ServiceStatus>,
 }
 
 impl Global for WindowSession {}
@@ -108,6 +111,7 @@ pub fn init(
         windows: Vec::new(),
         last_saved: None,
         save_task: None,
+        process_service_status: None,
     });
     if !had_global {
         cx.on_app_quit(|cx| {
@@ -132,6 +136,50 @@ pub fn begin_restore(cx: &mut App) {
 pub fn explicit_quit_flag(cx: &App) -> Option<Arc<AtomicBool>> {
     cx.try_global::<WindowSession>()
         .and_then(|s| s.explicit_quit.clone())
+}
+
+/// Latest process-wide [`ServiceStatus`] published by the primary window, so newly opened
+/// secondary windows display accurate connector/Word status from their very first frame.
+pub fn current_service_status(cx: &App) -> Option<ServiceStatus> {
+    cx.try_global::<WindowSession>()
+        .and_then(|s| s.process_service_status.clone())
+}
+
+fn mirror_service_status_from_primary(state: &Entity<AppState>, cx: &mut App) {
+    let (is_secondary, next_status) = {
+        let st = state.read(cx);
+        (st.is_secondary_window, st.service_status.clone())
+    };
+    if is_secondary {
+        return;
+    }
+    let targets: Vec<Entity<AppState>> = {
+        let Some(session) = session_mut(cx) else {
+            return;
+        };
+        if session.process_service_status.as_ref() == Some(&next_status) {
+            return;
+        }
+        session.process_service_status = Some(next_status.clone());
+        session
+            .windows
+            .iter()
+            .filter(|w| w.state_id != state.entity_id())
+            .map(|w| w.state.clone())
+            .collect()
+    };
+    if !targets.is_empty() {
+        cx.defer(move |cx| {
+            for target in targets {
+                target.update(cx, |st, cx| {
+                    if st.is_secondary_window && st.service_status != next_status {
+                        st.service_status = next_status.clone();
+                        cx.notify();
+                    }
+                });
+            }
+        });
+    }
 }
 
 /// Registers an open library window with the session tracker, observes its tabs/state (and for
@@ -201,11 +249,25 @@ pub fn register_window(
         .detach();
     }
 
+    if is_secondary {
+        if let Some(status) = current_service_status(cx) {
+            state.update(cx, |st, cx| {
+                if st.service_status != status {
+                    st.service_status = status;
+                    cx.notify();
+                }
+            });
+        }
+    } else {
+        mirror_service_status_from_primary(&state, cx);
+    }
+
     save_cached_if_changed(cx);
     win_id
 }
 
 fn on_window_state_changed(win_id: u64, state: &Entity<AppState>, cx: &mut App) {
+    mirror_service_status_from_primary(state, cx);
     let (now_reopen, fp) = {
         let st = state.read(cx);
         (st.reopen_tabs, st.session_fingerprint())
@@ -630,7 +692,7 @@ pub fn restore_saved_session_now(
         .unwrap_or_else(|| primary_state.read(cx).build_theme_tokens());
     let db_opt = (!db_path.trim().is_empty() && db_path != ":memory:").then_some(db_path);
     for saved_win in secondary {
-        let options = SecondaryWindowOptions {
+        let options = SecondaryWindowSetup {
             db_path: db_opt.clone(),
             is_demo: false,
             theme_tokens: theme.clone(),
@@ -677,7 +739,7 @@ pub fn reopen_closed_window(
     cx: &mut App,
     then: impl FnOnce(anyhow::Result<WindowHandle<ZincApp>>, &mut App) + 'static,
 ) -> anyhow::Result<Task<()>> {
-    let options = SecondaryWindowOptions {
+    let options = SecondaryWindowSetup {
         db_path,
         is_demo,
         theme_tokens,

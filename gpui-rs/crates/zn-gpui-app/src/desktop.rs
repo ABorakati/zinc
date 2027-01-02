@@ -873,6 +873,11 @@ fn handoff_to_headless_daemon(state: &gpui::Entity<AppState>, db_path: &str, cx:
         return;
     }
     state.update(cx, |s, _| s.stop_services());
+    if let Some(primary) = cx.try_global::<MainWindow>().map(|m| m.setup.app_state.clone())
+        && primary.entity_id() != state.entity_id()
+    {
+        primary.update(cx, |s, _| s.stop_services());
+    }
     // The engine started here has the ports next, not the OS.
     zn_engine_ctl::zotero_compat::on_demand::keep_ports_after_exit();
     if let Ok(exe) = std::env::current_exe()
@@ -1721,6 +1726,11 @@ pub(crate) fn close_secondary_main_window_request(
     );
     if should_close && is_last && !crate::last_sync::is_waiting(cx) {
         state_close.update(cx, |st, _| st.stop_services());
+        if let Some(primary) = cx.try_global::<MainWindow>().map(|m| m.setup.app_state.clone())
+            && primary.entity_id() != state_close.entity_id()
+        {
+            primary.update(cx, |st, _| st.stop_services());
+        }
     }
     should_close
 }

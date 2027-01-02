@@ -874,3 +874,92 @@ fn partly_damaged_open_tabs_file_restores_intact_windows_and_tabs(cx: &mut TestA
         assert_eq!(st.pinned_tabs, [reader(key::ATT_LANCET_PDF)].into());
     });
 }
+
+#[gpui::test]
+fn secondary_window_mirrors_process_service_status_and_keeps_early_search_typing(
+    cx: &mut TestAppContext,
+) {
+    let fixture = TempLibraryFixture::seeded("windows-secondary-status-search").unwrap();
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let db_path = fixture.db_path_str().unwrap().to_owned();
+
+    let (st0, theme) = cx.update(|cx| {
+        let mut s0 = AppState::open(Some(db_path.clone()), false).unwrap();
+        s0.service_status.connector_running = true;
+        s0.service_status.connector_port = 23119;
+        s0.service_status.word_processor_running = true;
+        s0.service_status.word_processor_port = 23116;
+        let theme = s0.build_theme_tokens();
+        cx.set_global(theme.clone());
+        zn_gpui_app::window_session::init(db_path.clone(), true, None, cx);
+        (cx.new(|_| s0), theme)
+    });
+
+    let st0_view = st0.clone();
+    let win0 = cx.open_window(size(px(1000.), px(700.)), move |_, cx| {
+        ZincApp::new(st0_view, cx)
+    });
+    cx.update(|cx| {
+        zn_gpui_app::window_session::register_window(&win0, st0.clone(), false, cx);
+        zn_gpui_app::open_secondary_main_window(
+            Some(db_path.clone()),
+            false,
+            theme,
+            cx,
+            |opened, _| {
+                opened.expect("secondary window opens");
+            },
+        )
+        .expect("spawn secondary")
+        .detach();
+    });
+    cx.run_until_parked();
+
+    let win1 = cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<ZincApp>())
+            .find(|w| *w != win0)
+            .expect("secondary window")
+    });
+
+    // 1. Secondary window reflects the primary window's live process service status immediately.
+    let st1 = cx.update(|cx| {
+        win1.update(cx, |view, _, cx| {
+            let st1 = view.state_for_test().clone();
+            let s = st1.read(cx);
+            assert!(
+                s.service_status.connector_running,
+                "secondary window must show Browser & Word ready when primary provides it"
+            );
+            assert_eq!(s.service_status.connector_port, 23119);
+            assert!(s.service_status.word_processor_running);
+            st1
+        })
+        .unwrap()
+    });
+
+    // 2. Updates on the primary window propagate to secondary windows too.
+    st0.update(cx, |st, cx| {
+        st.service_status.mcp_enabled = true;
+        st.service_status.connector_port = 24119;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    st1.read_with(cx, |s, _| {
+        assert!(s.service_status.mcp_enabled);
+        assert_eq!(s.service_status.connector_port, 24119);
+    });
+
+    // 3. Typing into the secondary window's search box early cancels background hydration and
+    // keeps the typed query intact.
+    st1.update(cx, |st, cx| {
+        st.type_filter_query("radiology".into(), cx);
+        st.poll_secondary_window(cx);
+    });
+    cx.run_until_parked();
+    st1.read_with(cx, |s, _| {
+        assert_eq!(s.filter_query, "radiology");
+        assert!(!s.has_pending_secondary_hydration());
+    });
+}

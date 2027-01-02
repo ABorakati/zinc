@@ -544,7 +544,7 @@ impl X11WindowState {
                     visual.depth,
                     x_window,
                     visual_set.root,
-                    bounds.origin.x.0 + 2,
+                    bounds.origin.x.0,
                     bounds.origin.y.0,
                     bounds.size.width.0,
                     bounds.size.height.0
@@ -554,7 +554,7 @@ impl X11WindowState {
                 visual.depth,
                 x_window,
                 visual_set.root,
-                (bounds.origin.x.0 + 2) as i16,
+                bounds.origin.x.0 as i16,
                 bounds.origin.y.0 as i16,
                 bounds.size.width.0 as u16,
                 bounds.size.height.0 as u16,
@@ -1319,27 +1319,45 @@ impl X11WindowStatePtr {
         bounds.map(|b| b.scale(scale_factor))
     }
 
-    pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
-        let (is_resize, content_size, scale_factor) = {
+    pub fn set_bounds(&self, bounds: Bounds<i32>, synthetic: bool) -> anyhow::Result<()> {
+        let (is_move, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
-            let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
-
-            let is_resize = bounds.size.width != state.bounds.size.width
-                || bounds.size.height != state.bounds.size.height;
-
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
-            if is_resize {
-                state.bounds.size = bounds.size;
+            // Reparenting window managers send non-synthetic ConfigureNotify with (x, y) relative
+            // to their decoration frame (e.g. 1, 22), while synthetic events (ICCCM §4.1.5) carry
+            // root coordinates directly. Translate non-synthetic events to root coordinates so
+            // `state.bounds.origin` never reverts to frame-relative offsets.
+            let origin = if synthetic {
+                bounds.origin
             } else {
-                state.bounds = bounds;
-            }
+                match get_reply(
+                    || "X11 TranslateCoordinates failed.",
+                    self.xcb
+                        .translate_coordinates(self.x_window, state.x_root_window, 0, 0),
+                ) {
+                    Ok(reply) => Point {
+                        x: reply.dst_x as i32,
+                        y: reply.dst_y as i32,
+                    },
+                    Err(_) => bounds.origin,
+                }
+            };
+            let root_bounds = Bounds {
+                origin,
+                size: bounds.size,
+            };
+            let (next_bounds, _is_resize, is_move) = apply_configure_bounds(
+                state.bounds,
+                root_bounds,
+                state.scale_factor,
+                state.hidden,
+            );
+            state.bounds = next_bounds;
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
-            let result = (is_resize, state.content_size(), state.scale_factor);
+            let result = (is_move, state.content_size(), state.scale_factor);
             if let Some(value) = state.last_sync_counter.take() {
                 check_reply(
                     || "X11 sync SetCounter failed.",
@@ -1354,10 +1372,42 @@ impl X11WindowStatePtr {
             fun(content_size, scale_factor)
         }
 
-        if !is_resize && let Some(ref mut fun) = callbacks.moved {
+        if is_move && let Some(ref mut fun) = callbacks.moved {
             fun();
         }
 
+        Ok(())
+    }
+
+    /// Refreshes `state.bounds.origin` in root coordinates after the WM reparents this window.
+    pub fn refresh_root_origin(&self) -> anyhow::Result<()> {
+        let is_move = {
+            let mut state = self.state.borrow_mut();
+            if state.hidden {
+                return Ok(());
+            }
+            let reply = get_reply(
+                || "X11 TranslateCoordinates failed.",
+                self.xcb
+                    .translate_coordinates(self.x_window, state.x_root_window, 0, 0),
+            )?;
+            let next_origin = Point {
+                x: px(reply.dst_x as f32 / state.scale_factor),
+                y: px(reply.dst_y as f32 / state.scale_factor),
+            };
+            if next_origin != state.bounds.origin {
+                state.bounds.origin = next_origin;
+                true
+            } else {
+                false
+            }
+        };
+        if is_move {
+            let mut callbacks = self.callbacks.borrow_mut();
+            if let Some(ref mut fun) = callbacks.moved {
+                fun();
+            }
+        }
         Ok(())
     }
 
@@ -2094,6 +2144,25 @@ impl accesskit::ActionHandler for TrivialActionHandler {
     }
 }
 
+fn apply_configure_bounds(
+    current: Bounds<Pixels>,
+    root_bounds: Bounds<i32>,
+    scale_factor: f32,
+    hidden: bool,
+) -> (Bounds<Pixels>, bool, bool) {
+    let incoming = root_bounds.map(|f| px(f as f32 / scale_factor));
+    let is_resize = incoming.size != current.size;
+    let is_move = !hidden && incoming.origin != current.origin;
+    let mut next = current;
+    if is_resize {
+        next.size = incoming.size;
+    }
+    if is_move {
+        next.origin = incoming.origin;
+    }
+    (next, is_resize, is_move)
+}
+
 struct TrivialDeactivationHandler {
     callback: Box<dyn Fn() + Send + 'static>,
 }
@@ -2101,5 +2170,78 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+#[cfg(test)]
+mod configure_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn configure_updates_origin_on_move_and_top_left_resize_and_ignores_hidden_moves() {
+        let start = Bounds {
+            origin: Point {
+                x: px(120.0),
+                y: px(80.0),
+            },
+            size: Size {
+                width: px(900.0),
+                height: px(560.0),
+            },
+        };
+        let (moved, is_resize, is_move) = apply_configure_bounds(
+            start,
+            Bounds {
+                origin: Point { x: 430, y: 230 },
+                size: Size {
+                    width: 900,
+                    height: 560,
+                },
+            },
+            1.0,
+            false,
+        );
+        assert!(!is_resize);
+        assert!(is_move);
+        assert_eq!(moved.origin, Point { x: px(430.0), y: px(230.0) });
+
+        let (resized, is_resize, is_move) = apply_configure_bounds(
+            moved,
+            Bounds {
+                origin: Point { x: 380, y: 200 },
+                size: Size {
+                    width: 950,
+                    height: 590,
+                },
+            },
+            1.0,
+            false,
+        );
+        assert!(is_resize);
+        assert!(is_move);
+        assert_eq!(resized.origin, Point { x: px(380.0), y: px(200.0) });
+        assert_eq!(
+            resized.size,
+            Size {
+                width: px(950.0),
+                height: px(590.0),
+            }
+        );
+
+        let (while_hidden, is_resize, is_move) = apply_configure_bounds(
+            resized,
+            Bounds {
+                origin: Point { x: -10000, y: -10000 },
+                size: Size {
+                    width: 950,
+                    height: 590,
+                },
+            },
+            1.0,
+            true,
+        );
+        assert!(!is_resize);
+        assert!(!is_move);
+        assert_eq!(while_hidden.origin, resized.origin);
     }
 }

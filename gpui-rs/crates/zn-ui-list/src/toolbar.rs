@@ -262,32 +262,46 @@ pub fn render_toolbar(
                 .ms(theme.dir, px(if narrow_bar { 3. } else { 6. }))
                 .me(theme.dir, px(if narrow_bar { 6. } else { 10. })),
         )
-        .when(mode != ToolbarMode::UltraNarrow, |d| {
-            d.child(icon("search", 15., theme.muted_foreground))
-        })
-        .child(
+        .child({
+            let input_focus = search_input.clone();
             div()
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .items_center()
-                .ps(theme.dir, px(if mode == ToolbarMode::UltraNarrow {
-                    2.
-                } else if narrow_bar {
-                    6.
-                } else {
-                    8.
-                }))
-                .pe(theme.dir, px(if has_query {
-                    4.
-                } else if narrow_bar {
-                    8.
-                } else {
-                    12.
-                }))
-                .child(search_input.clone()),
-        );
+                .cursor_text()
+                .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                    let fh = gpui::Focusable::focus_handle(input_focus.read(cx), cx);
+                    window.focus(&fh, cx);
+                })
+                .when(mode != ToolbarMode::UltraNarrow, |d| {
+                    d.child(icon("search", 15., theme.muted_foreground))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .ps(theme.dir, px(if mode == ToolbarMode::UltraNarrow {
+                            2.
+                        } else if narrow_bar {
+                            6.
+                        } else {
+                            8.
+                        }))
+                        .pe(theme.dir, px(if has_query {
+                            4.
+                        } else if narrow_bar {
+                            8.
+                        } else {
+                            12.
+                        }))
+                        .child(search_input.clone()),
+                )
+        });
 
     if search_slow {
         search_box = search_box.child(

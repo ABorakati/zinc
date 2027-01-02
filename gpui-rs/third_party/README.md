@@ -62,7 +62,7 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
   happens while a window makes its swapchain. Both hold the lock of `crates/zn-gpu-lock`, which
   explains it. Debug builds do not name graphics objects unless `WGPU_DEBUG=1` is set.
 
-## `gpui_linux/src/linux/x11/client.rs`
+## `gpui_linux/src/linux/x11/client.rs` & `window.rs`
 
 - **A held key is marked as held (`is_held`).** X11 repeats the press of a held key and, unless
   asked not to, sends a release before each. Zinc asks for repeats without releases, and keeps
@@ -73,6 +73,14 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
 - **Frames at the rate of the screen that shows the window (`ScreenRefresh`).** Upstream takes the rate of the
   first screen once, so a window on a 120 Hz screen next to a 60 Hz one drew 60 frames a second. Covered by
   `a_window_follows_the_rate_of_the_screen_that_shows_most_of_it`.
+- **Root-space window bounds and multi-window focus on reparenting WMs.** Upstream overwrote
+  `state.bounds.origin` with parent-relative coordinates from non-synthetic `ConfigureNotify`
+  events (e.g. `(1, 22)` under Openbox), shifted new windows right by `+ 2` px in `create_window`,
+  and let a late `FocusOut` or pointer-only focus event clear `keyboard_focused_window` / IME for
+  another window. Zinc translates non-synthetic `ConfigureNotify` / `ReparentNotify` origins to
+  root coordinates, ignores hidden/minimized origin changes, drops the `+ 2` x offset, ignores
+  `NotifyDetail::POINTER` focus events, and clears global focus/IME on `FocusOut` only if that
+  window still holds focus. Covered by `configure_updates_origin_on_move_and_top_left_resize_and_ignores_hidden_moves`.
 
 ## `gpui_wgpu/src/cosmic_text_system.rs`
 

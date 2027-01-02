@@ -1090,16 +1090,24 @@ impl X11Client {
                         height: event.height.into(),
                     },
                 };
+                let synthetic = (event.response_type & 0x80) != 0;
                 let window = self.get_window(event.window)?;
                 window
-                    .set_bounds(bounds)
+                    .set_bounds(bounds, synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
                 // Only an event that the window manager sends gives the place on the desktop; the X server's own are
                 // relative to the frame around the window.
-                if event.response_type & 0x80 != 0 {
+                if synthetic {
                     self.0.borrow_mut().follow_screen(event.window, bounds);
                 }
+            }
+            Event::ReparentNotify(event) => {
+                let window = self.get_window(event.window)?;
+                window
+                    .refresh_root_origin()
+                    .context("X11: Failed to refresh root origin after reparent")
+                    .log_err();
             }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
@@ -1116,6 +1124,9 @@ impl X11Client {
                 self.0.borrow_mut().held_keys.clear();
             }
             Event::FocusIn(event) => {
+                if event.detail == xproto::NotifyDetail::POINTER {
+                    return Some(());
+                }
                 let window = self.get_window(event.event)?;
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
@@ -1127,20 +1138,31 @@ impl X11Client {
                 self.enable_ime();
             }
             Event::FocusOut(event) => {
+                if event.detail == xproto::NotifyDetail::POINTER {
+                    return Some(());
+                }
                 let window = self.get_window(event.event)?;
                 window.set_active(false);
                 let mut state = self.0.borrow_mut();
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
-                state.keyboard_focused_window = None;
-                state.held_keys.clear();
-                if let Some(compose_state) = state.compose_state.as_mut() {
-                    compose_state.reset();
+                // Only clear process-wide keyboard focus / IME if this window still holds it;
+                // switching between two Zinc windows can deliver the old window's FocusOut after
+                // the new window's FocusIn.
+                let was_focused = state.keyboard_focused_window == Some(event.event);
+                if was_focused {
+                    state.keyboard_focused_window = None;
+                    state.held_keys.clear();
+                    if let Some(compose_state) = state.compose_state.as_mut() {
+                        compose_state.reset();
+                    }
+                    state.pre_edit_text.take();
+                    state.restore_cursor_after_hide();
                 }
-                state.pre_edit_text.take();
-                state.restore_cursor_after_hide();
                 drop(state);
-                self.reset_ime();
+                if was_focused {
+                    self.reset_ime();
+                }
                 window.handle_ime_delete();
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {

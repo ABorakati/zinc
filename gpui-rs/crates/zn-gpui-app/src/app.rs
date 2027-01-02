@@ -866,7 +866,7 @@ pub fn open_main_window_count(cx: &App) -> usize {
 
 /// Options for opening an additional independent main library window.
 #[cfg(not(target_arch = "wasm32"))]
-pub struct SecondaryWindowOptions {
+pub struct SecondaryWindowSetup {
     pub db_path: Option<String>,
     pub is_demo: bool,
     pub theme_tokens: ThemeTokens,
@@ -892,7 +892,7 @@ pub fn open_secondary_main_window(
     then: impl FnOnce(anyhow::Result<gpui::WindowHandle<ZincApp>>, &mut App) + 'static,
 ) -> anyhow::Result<Task<()>> {
     open_secondary_main_window_with(
-        SecondaryWindowOptions {
+        SecondaryWindowSetup {
             db_path,
             is_demo,
             theme_tokens,
@@ -911,11 +911,11 @@ pub fn open_secondary_main_window(
 /// saved tabs/library state.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_secondary_main_window_with(
-    options: SecondaryWindowOptions,
+    options: SecondaryWindowSetup,
     cx: &mut App,
     then: impl FnOnce(anyhow::Result<gpui::WindowHandle<ZincApp>>, &mut App) + 'static,
 ) -> anyhow::Result<Task<()>> {
-    let SecondaryWindowOptions {
+    let SecondaryWindowSetup {
         db_path,
         is_demo,
         theme_tokens,
@@ -932,14 +932,18 @@ pub fn open_secondary_main_window_with(
     let initial_state = if use_sync_open {
         AppState::open(db_path, is_demo)?
     } else {
-        AppState::open_fast(db_path, false)?
+        AppState::open_for_secondary_window(db_path, saved_window.is_none())?
     };
     let (custom_titlebar, show_menubar) =
         (initial_state.custom_titlebar, initial_state.show_menubar);
     cx.set_global(theme_tokens);
     let new_state = cx.new(|_| initial_state);
+    let shared_service_status = crate::window_session::current_service_status(cx);
     new_state.update(cx, |s, cx| {
         s.is_secondary_window = true;
+        if let Some(status) = shared_service_status {
+            s.service_status = status;
+        }
         s.active_custom_titlebar = custom_titlebar;
         if let Some(frame) = saved_frame.as_ref() {
             s.window_frame = Some(frame.clone());
@@ -1116,7 +1120,9 @@ fn wire_secondary_main_window(
             });
         } else {
             let fh = view.focus_handle(cx);
-            window.focus(&fh, cx);
+            if !fh.contains_focused(window, cx) {
+                window.focus(&fh, cx);
+            }
             if focus {
                 window.activate_window();
                 state_obs_init.update(cx, |s, cx| s.note_window_activated(cx));
