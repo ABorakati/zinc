@@ -56,6 +56,8 @@ macro_rules! release_picture {
 /// The pictures of the releases in What's New. Remove those of a release that is no longer shown, but
 /// keep the files: the GitHub release page shows them from the repository.
 pub const RELEASE_PICTURES: &[ReleasePictureFile] = &[
+    release_picture!("0.10.3-sort-results.webp", 1080, 719),
+    release_picture!("0.10.3-new-tab.webp", 1080, 763),
     release_picture!("0.10.2-copy-to.webp", 1020, 745),
     release_picture!("0.10.2-customise.webp", 898, 1146),
     release_picture!("0.10.1-chat-tabs.webp", 1080, 752),

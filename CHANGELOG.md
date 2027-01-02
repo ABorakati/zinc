@@ -6,13 +6,20 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.10.3] - 2027-01-02
+
 ### Added
 
 - **Sort full-text and semantic results:** the button above the results sorts them by year, title or another field. The best match is still first unless you choose something else.
 
+  ![The menu that sorts the results of a full-text search](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.10.3-sort-results.webp)
+
 ### Changed
 
 - **The New Tab page uses the list of the library:** its cards look and work like those of the library. You can select papers there, use the keyboard and the same menus, and open the files and notes below a paper. A click still opens a paper in the place of the page.
+
+  ![The New Tab page with the list of the library](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.10.3-new-tab.webp)
+
 - **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers. Long lists of full-text and semantic results no longer make it pause either.
 - **The status bar says which sync is running:** the sync with zotero.org (and your WebDAV server) and the one with Zotero on this computer each have their own place, also for a problem. They show only while they work. **Sync Status** lists both too.
 - **No message after every change when you sync with Zotero on this computer:** Zinc showed "Synced with Zotero" each time it wrote a change into Zotero or read one. Now it syncs quietly and tells you only when something goes wrong, or when you choose **Sync Now**.
@@ -47,6 +54,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Rename Main File… changes one file only (#146, @alberti42):** with several papers selected, or one paper with several files, **Rename File…** gave the name you typed to all of them. The entry of a paper is now called **Rename Main File…**. It renames the file labelled **Main**, and is only there when one paper is selected. **Rename Main File from Metadata** also leaves the other files of the paper alone; before, a supplement got the name of the paper too. To rename another file, right-click that file.
 - **Save from the Zotero Connector into a group (#153, @alberti42):** papers always went into **My Library**, even with a group open in Zinc. Now they go into the group or its collection that is open. In the window of the Connector, you can also pick another library or collection after saving. The Zinc Web extension still saves into **My Library**.
 - **Search for authors (#151, @alberti42):** the search mode **Title, Creator, Year** now finds a paper by any of its authors. Before, it searched only the names that the Creator column shows, such as "Smith et al.". Words in quotation marks now stay together in every mode except **Semantic & Hybrid**: `"John Smith"` finds a paper by John Smith, but not one by John Oliver and Jane Smith.
+
+### Contributors
+
+- **Andrea Alberti (@alberti42):** a question before a paper goes to the Trash (#154), the last changes sent before Zinc quits (#156), saving from the Zotero Connector into a group (#153), Copy Reference (#148), search by any author (#151), renaming only the main file (#146), Advanced Search that keeps the text (#152), a taller list of plugins (#155), the code font on a Mac (#157), and no wrong message after a change by an assistant (#147). He also wrote tests for copying papers to another library (#143) and repaired an automatic check (#160).
 
 ## [0.10.2] - 2027-01-01
 
@@ -1460,7 +1471,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.2...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.3...HEAD
+[0.10.3]: https://github.com/ABorakati/zinc/compare/v0.10.2...v0.10.3
 [0.10.2]: https://github.com/ABorakati/zinc/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/ABorakati/zinc/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ABorakati/zinc/compare/v0.9.7...v0.10.0
