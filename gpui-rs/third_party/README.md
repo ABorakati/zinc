@@ -84,6 +84,11 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
   (`CoreText`) perform native paragraph-level bidi and font fallback without `compute_run_spans`
   and were checked by code inspection only (not tested live on Windows or macOS).
 
+## `gpui_linux/src/linux/x11/window.rs`
+
+- **Windows open where they were asked to.** Upstream does not put the requested position in
+  `WM_NORMAL_HINTS`, so window managers place every window themselves and a saved position is lost.
+
 ## `gpui_linux/src/linux/wayland/scroll.rs` & `client.rs`
 
 - **Touchpad scroll scale & `AxisSource` buffering.** Upstream `gpui_linux` multiplies Wayland
