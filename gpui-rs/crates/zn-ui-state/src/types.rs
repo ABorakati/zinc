@@ -1385,6 +1385,8 @@ pub enum ActiveDialog {
         keys: Vec<String>,
         target_dir: String,
         is_copy: bool,
+        /// Whether to copy the agent files of the papers too. `None`: there is nothing to ask.
+        agent_files: Option<bool>,
         summary: String,
     },
     /// Cross-platform in-app confirmation modal before converting linked files to stored files.

@@ -1470,16 +1470,8 @@ impl OverlayHostView {
                 });
                 true
             }
-            Some(ActiveDialog::ConfirmMoveAttachments {
-                keys,
-                target_dir,
-                is_copy,
-                ..
-            }) => {
-                self.state.update(cx, |st, cx| {
-                    st.open_dialog = None;
-                    st.execute_move_attachment_files(keys, target_dir, is_copy, cx);
-                });
+            Some(ActiveDialog::ConfirmMoveAttachments { .. }) => {
+                self.state.update(cx, |st, cx| st.confirm_move_attachments(cx));
                 true
             }
             Some(ActiveDialog::ConfirmConvertToStored { keys, .. }) => {
@@ -2720,13 +2712,11 @@ impl OverlayHostView {
                     .into_any_element()
             }
             ActiveDialog::ConfirmMoveAttachments {
-                keys,
-                target_dir,
                 is_copy,
+                agent_files,
                 summary,
+                ..
             } => {
-                let keys = keys.clone();
-                let target_dir = target_dir.clone();
                 let is_copy = *is_copy;
                 let title = tr(if is_copy {
                     MsgId::DialogA11yCopyFiles
@@ -2738,19 +2728,42 @@ impl OverlayHostView {
                 } else {
                     MsgId::SecurityMove
                 });
+                let option = agent_files.map(|ticked| {
+                    let label = tr(if is_copy { MsgId::DialogOrganizeCopyAiNotes } else { MsgId::DialogOrganizeMoveAiNotes });
+                    let toggle = |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                        this.state.update(cx, |st, cx| st.toggle_agent_files(cx));
+                    };
+                    div()
+                        .flex()
+                        .flex_row_dir(theme.dir)
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            zn_ui_theme::list_checkbox("dialog-include-ai-notes", ticked, false, theme)
+                                .aria_label(label.clone())
+                                .debug_selector(|| "dialog-include-ai-notes".into())
+                                .on_click(cx.listener(toggle)),
+                        )
+                        .child(
+                            div()
+                                .id("dialog-include-ai-notes-label")
+                                .cursor_pointer()
+                                .text_size(px(13. * theme.scale))
+                                .text_color(theme.popover_foreground)
+                                .on_click(cx.listener(toggle))
+                                .child(label),
+                        )
+                        .into_any_element()
+                });
                 self.render_attachment_confirm_dialog(
                     "dialog-confirm-move-attachments",
                     title.as_ref(),
                     summary.clone(),
+                    option,
                     confirm_label.as_ref(),
                     theme,
-                    cx.listener(move |this, _, _, cx| {
-                        let keys = keys.clone();
-                        let target_dir = target_dir.clone();
-                        this.state.update(cx, |st, cx| {
-                            st.open_dialog = None;
-                            st.execute_move_attachment_files(keys, target_dir, is_copy, cx);
-                        });
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |st, cx| st.confirm_move_attachments(cx));
                     }),
                     cx,
                 )
@@ -2764,6 +2777,7 @@ impl OverlayHostView {
                     "dialog-confirm-convert-to-stored",
                     title.as_ref(),
                     summary.clone(),
+                    None,
                     confirm_label.as_ref(),
                     theme,
                     cx.listener(move |this, _, _, cx| {
@@ -3679,6 +3693,7 @@ impl OverlayHostView {
         selector: &'static str,
         title: &str,
         body: String,
+        option: Option<AnyElement>,
         confirm_label: &str,
         theme: &ThemeTokens,
         on_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -3692,6 +3707,7 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title(title, theme))
             .child(dialog_description(&body, theme))
+            .children(option)
             .child(
                 div()
                     .mt(px(4.))

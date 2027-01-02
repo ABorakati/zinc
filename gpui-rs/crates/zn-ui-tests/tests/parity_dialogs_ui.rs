@@ -287,6 +287,128 @@ fn edit_title_changes_the_title_and_not_the_file(cx: &mut TestAppContext) {
     assert_ne!(title(vcx), "new.pdf");
 }
 
+/// The folder for the agent files of the paper.
+const PAPER_FOLDER: &str = "AGENTS Lovelace 2026 Cross-Platform Reference Parity";
+
+fn add_agent_file(fixture: &TempLibraryFixture) -> PathBuf {
+    let path = fixture.dir.join("storage/AGENTS01/AGENTS.md");
+    fs::create_dir_all(path.parent().unwrap()).expect("create storage dir");
+    fs::write(&path, "notes").expect("write agent file");
+    let db = fixture.open_db().expect("open fixture db");
+    db.execute(
+        "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, library_id)
+         VALUES('AGENTS01', 'attachment', ?, 'AI notes', '{}', '', '', 1)",
+        &[SqlValue::Text(PARENT.to_owned())],
+    )
+    .expect("insert agent file");
+    db.execute(
+        "INSERT INTO attachments(item_key, link_mode, content_type, path)
+         VALUES('AGENTS01', 'imported_file', 'text/markdown', ?)",
+        &[SqlValue::Text(path.to_string_lossy().into_owned())],
+    )
+    .expect("insert agent file row");
+    path
+}
+
+/// The names of the files in this folder.
+fn names_in(dir: &Path) -> Vec<String> {
+    let files = fs::read_dir(dir).expect("read the folder");
+    let mut names: Vec<_> = files.map(|file| file.expect("file").file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[gpui::test]
+fn a_copy_or_move_to_a_folder_asks_about_the_agent_files(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("copy-agent-files").expect("fixture");
+    let original = seed_parent_and_attachment(&fixture, "paper.pdf");
+    let agent_file = add_agent_file(&fixture);
+    let (state, _env) = open_state_with_fixture(cx, &fixture);
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+
+    let summary = |vcx: &VisualTestContext| {
+        vcx.read(|cx| match &state.read(cx).open_dialog {
+            Some(ActiveDialog::ConfirmMoveAttachments { summary, .. }) => summary.clone(),
+            other => panic!("expected ConfirmMoveAttachments modal, got {other:?}"),
+        })
+    };
+    // Not ticked, ticked, ticked and unticked again.
+    for (clicks, expected) in [(0, vec!["paper.pdf"]), (1, vec![PAPER_FOLDER, "paper.pdf"]), (2, vec!["paper.pdf"])] {
+        let target = fixture.dir.join(format!("export-{clicks}"));
+        fs::create_dir_all(&target).expect("create folder");
+        let dir = target.to_string_lossy().into_owned();
+        state.update(vcx, |s, cx| s.move_attachment_files(vec![PARENT.to_owned()], true, Some(dir), cx));
+        draw_view(vcx, &overlay, 1024., 760.);
+        assert!(summary(vcx).contains("Copy 1 file "), "{}", summary(vcx));
+        for _ in 0..clicks {
+            click_selector(vcx, &overlay, "dialog-include-ai-notes", 1024., 760.);
+        }
+        let said = if clicks == 1 { "Copy 2 files " } else { "Copy 1 file " };
+        assert!(summary(vcx).contains(said), "{}", summary(vcx));
+        click_selector(vcx, &overlay, "dialog-attachment-confirm-btn", 1024., 760.);
+        vcx.run_until_parked();
+        assert_eq!(names_in(&target), expected);
+    }
+    assert_eq!(names_in(&fixture.dir.join("export-1").join(PAPER_FOLDER)), ["AGENTS.md"]);
+    assert!(original.exists(), "a copy leaves the original in place");
+    assert!(agent_file.exists(), "a copy leaves the original in place");
+
+    // The user chose the agent file too, so there is nothing to ask.
+    let target = fixture.dir.join("export-0");
+    let dir = target.to_string_lossy().into_owned();
+    state.update(vcx, |s, cx| {
+        s.move_attachment_files(vec![PARENT.to_owned(), "AGENTS01".to_owned()], true, Some(dir.clone()), cx);
+    });
+    draw_view(vcx, &overlay, 1024., 760.);
+    assert!(vcx.debug_bounds("dialog-include-ai-notes").is_none(), "the agent file was chosen by itself");
+
+    // A move takes the agent file along unless the user unticks it.
+    let target = fixture.dir.join("moved");
+    fs::create_dir_all(&target).expect("create folder");
+    let dir = target.to_string_lossy().into_owned();
+    state.update(vcx, |s, cx| s.move_attachment_files(vec![PARENT.to_owned()], false, Some(dir), cx));
+    draw_view(vcx, &overlay, 1024., 760.);
+    for said in ["Move 2 files ", "Move 1 file ", "Move 2 files "] {
+        assert!(summary(vcx).contains(said), "{}", summary(vcx));
+        click_selector(vcx, &overlay, "dialog-include-ai-notes", 1024., 760.);
+    }
+    click_selector(vcx, &overlay, "dialog-include-ai-notes", 1024., 760.);
+    click_selector(vcx, &overlay, "dialog-attachment-confirm-btn", 1024., 760.);
+    vcx.run_until_parked();
+    let moved = target.join(PAPER_FOLDER).join("AGENTS.md");
+    assert!(moved.exists() && target.join("paper.pdf").exists() && !original.exists() && !agent_file.exists());
+    assert_eq!(attachment_row(&fixture, "AGENTS01"), ("linked_file".to_owned(), moved.to_string_lossy().into_owned()));
+
+    // The PDF is missing: the agent file can still be copied.
+    fs::remove_file(target.join("paper.pdf")).expect("remove the PDF");
+    let dir = fixture.dir.join("export-0").to_string_lossy().into_owned();
+    state.update(vcx, |s, cx| s.move_attachment_files(vec![PARENT.to_owned()], true, Some(dir), cx));
+    draw_view(vcx, &overlay, 1024., 760.);
+    assert!(summary(vcx).contains("Copy 0 files "), "{}", summary(vcx));
+    assert!(vcx.debug_bounds("dialog-include-ai-notes").is_some());
+}
+
+#[gpui::test]
+fn a_paper_with_only_agent_files_can_be_copied_to_a_folder(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("copy-only-agent-files").expect("fixture");
+    seed_parent_and_attachment(&fixture, "paper.pdf");
+    add_agent_file(&fixture);
+    fixture.open_db().expect("db").execute("UPDATE items SET deleted = 1 WHERE key = ?", &[SqlValue::Text(ATT.to_owned())]).expect("trash");
+    let target = fixture.dir.join("export");
+    fs::create_dir_all(&target).expect("create folder");
+    let (state, _env) = open_state_with_fixture(cx, &fixture);
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+    let dir = target.to_string_lossy().into_owned();
+    state.update(vcx, |s, cx| s.move_attachment_files(vec![PARENT.to_owned()], true, Some(dir), cx));
+    draw_view(vcx, &overlay, 1024., 760.);
+    assert!(vcx.debug_bounds("dialog-include-ai-notes").is_none(), "there is nothing to choose");
+    click_selector(vcx, &overlay, "dialog-attachment-confirm-btn", 1024., 760.);
+    vcx.run_until_parked();
+    assert_eq!(names_in(&target), [PAPER_FOLDER]);
+}
+
 #[gpui::test]
 fn zotmoov_move_and_convert_confirmation_modals_work_via_overlay_host(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("parity-move-convert-modal").expect("fixture");

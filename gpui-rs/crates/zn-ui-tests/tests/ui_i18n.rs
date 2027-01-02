@@ -2748,12 +2748,14 @@ fn qps_ploc_renders_translated_surfaces_without_english_leaks(cx: &mut TestAppCo
             keys: vec!["ATT1".into()],
             target_dir: "/tmp/archive".into(),
             is_copy: false,
+            agent_files: Some(false),
             summary: tr(MsgId::DialogA11yMoveFiles).to_string(),
         },
         ActiveDialog::ConfirmMoveAttachments {
             keys: vec!["ATT1".into()],
             target_dir: "/tmp/archive".into(),
             is_copy: true,
+            agent_files: Some(true),
             summary: tr(MsgId::DialogA11yCopyFiles).to_string(),
         },
         ActiveDialog::ConfirmConvertToStored {

@@ -955,7 +955,7 @@ pub struct OrganizeRequest {
 }
 
 /// The attachment keys behind a selection: an attachment is itself, any other item stands for
-/// its (not trashed) attachments. Agent files are left out there: they must keep their name and place.
+/// its (not trashed) attachments. Agent files are left out there: they must keep their name.
 pub fn attachment_keys_of(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Vec<String>> {
     let mut seen_in = HashSet::new();
     let mut out = Vec::new();
@@ -995,6 +995,24 @@ pub fn attachment_keys_of(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Ve
     Ok(out)
 }
 
+/// The agent files that [`attachment_keys_of`] leaves out for these keys.
+pub fn agent_files_left_out(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Vec<String>> {
+    let mut out = Vec::new();
+    for key in keys {
+        let children = db.query_rows(
+            &format!(
+                "SELECT i.key, {FILE_NAME_COLUMN} FROM items i LEFT JOIN attachments a ON a.item_key = i.key
+                 WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0 ORDER BY i.date_added, i.key"
+            ),
+            &[SqlValue::Text(key.clone())],
+        )?;
+        for child in children.iter().filter(|child| is_agent_file(row_file_name(child))) {
+            out.extend(child.get_str("key").map(str::to_owned).filter(|child| !keys.contains(child)));
+        }
+    }
+    Ok(out)
+}
+
 /// Portable organize planner over `FsBackend`.
 pub fn plan_organize_with(
     db: &dyn SqlBackend,
@@ -1007,7 +1025,16 @@ pub fn plan_organize_with(
     is_online_only: &dyn Fn(&str) -> bool,
     file_size: &dyn Fn(&str) -> u64,
 ) -> CoreResult<MovePlan> {
-    let keys = attachment_keys_of(db, &req.keys)?;
+    let mut keys = attachment_keys_of(db, &req.keys)?;
+    if req.action == OrganizeAction::ToStored {
+        // The way back for agent files that were moved out.
+        for key in agent_files_left_out(db, &req.keys)? {
+            let linked = "SELECT 1 FROM attachments WHERE item_key = ? AND link_mode = 'linked_file'";
+            if !db.query_rows(linked, &[SqlValue::Text(key.clone())])?.is_empty() {
+                keys.push(key);
+            }
+        }
+    }
     if keys.is_empty() {
         return Err(CoreError::http(
             400,
@@ -1905,6 +1932,165 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn agent_files_go_into_a_folder_for_each_paper() {
+        use crate::files::storage::{StoragePatch, set_storage};
+        use std::path::PathBuf;
+
+        let dir = std::env::temp_dir().join(format!("zn-agent-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("lib.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_file).unwrap();
+        let own = PathBuf::from(own_storage_dir(Some(&db_file)).unwrap());
+        let insert = "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, data, date_added, date_modified)
+                      VALUES(?1, ?2, ?3, ?4, '', ?5, ?6, ?1, '')";
+        // Two papers with the same authors, year and title, and one about which nothing is known.
+        for (paper, title, year) in [("PAPERAA2", "Quiet rooms", 2020), ("PAPERAA3", "Quiet rooms", 2020), ("PAPERAA4", "", 0)] {
+            let text = |text: &str| SqlValue::Text(text.to_owned());
+            let creators = r#"{"creators": [{"creatorType": "author", "firstName": "Ada", "lastName": "Quarles"}]}"#;
+            let (year, data) = if year == 0 { (SqlValue::Null, "{}") } else { (SqlValue::Integer(year), creators) };
+            let values = [text(paper), text("journalArticle"), SqlValue::Null, text(title), year, text(data)];
+            db.execute(insert, &values).unwrap();
+            for (prefix, name) in [("NOTES", "AGENTS.md"), ("OTHER", "AGENTS-methods.md")] {
+                let key = format!("{prefix}{}", &paper[5..]);
+                let file = own.join(&key).join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, format!("{name} of {paper}{}", "!".repeat(paper[7..].parse().unwrap()))).unwrap();
+                let values = [text(&key), text("attachment"), text(paper), text("AI notes"), SqlValue::Null, text("{}")];
+                db.execute(insert, &values).unwrap();
+                db.execute(
+                    "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'imported_file', 'text/markdown', ?)",
+                    &[text(&key), text(&file.to_string_lossy())],
+                )
+                .unwrap();
+            }
+        }
+        let run = |action: OrganizeAction, to: &str, keys: &[&str]| {
+            let keys = keys.iter().map(|key| key.to_string()).collect();
+            let to = (action != OrganizeAction::ToStored).then(|| dir.join(to).to_string_lossy().into_owned());
+            run_organize(&db, Some(&db_file), None, &OrganizeRequest { action, keys, dir: to, collection_key: None }).unwrap()
+        };
+        let all = ["NOTESAA2", "OTHERAA2", "NOTESAA3", "OTHERAA3", "NOTESAA4", "OTHERAA4"];
+        let check = |to: &str, folders: [&str; 3]| {
+            for (folder, paper) in [(folders[0], 2), (folders[1], 3), (folders[2], 4)] {
+                for name in ["AGENTS.md", "AGENTS-methods.md"] {
+                    let text = std::fs::read_to_string(dir.join(to).join(folder).join(name)).unwrap();
+                    assert_eq!(text, format!("{name} of PAPERAA{paper}{}", "!".repeat(paper)), "{to}/{folder}");
+                }
+            }
+            assert_eq!(std::fs::read_dir(dir.join(to)).unwrap().count(), 3, "{to}");
+        };
+
+        let folders = [
+            "AGENTS Quarles 2020 Quiet rooms",
+            "AGENTS Quarles 2020 Quiet rooms (2)",
+            "AGENTS Unknown author undated Untitled",
+        ];
+
+        // They keep their name also when Zinc renames files after the paper.
+        for rename in [false, true] {
+            set_storage(Some(&db_file), &StoragePatch { rename: Some(rename), ..Default::default() }).unwrap();
+            let to = format!("copy-{rename}");
+            assert_eq!(run(OrganizeAction::Copy, &to, &all).copied, 6);
+            check(&to, folders);
+        }
+        // Another pattern, without a word that is the same for every paper: the last one has nothing to fill in.
+        let set = |pattern: &str| set_storage(Some(&db_file), &StoragePatch { agent_folder: Some(pattern.to_owned()), ..Default::default() });
+        set("{%y - }{%t}").unwrap();
+        assert_eq!(run(OrganizeAction::Copy, "own", &all).copied, 6);
+        check("own", ["2020 - Quiet rooms", "2020 - Quiet rooms (2)", "Untitled"]);
+        set("{%b}").unwrap();
+        assert_eq!(run(OrganizeAction::Copy, "keys", &all).copied, 6);
+        check("keys", ["PAPERAA2", "PAPERAA3", "PAPERAA4"]);
+        // An empty pattern is the usual one again.
+        set("").unwrap();
+        assert_eq!(run(OrganizeAction::Move, "moved", &all).moved, 6);
+        check("moved", folders);
+        assert_eq!(run(OrganizeAction::Move, "moved", &all).moved, 0, "they are there already");
+        check("moved", folders);
+        let papers = ["PAPERAA2".to_owned()];
+        assert_eq!(agent_files_left_out(&db, &papers).unwrap(), ["NOTESAA2", "OTHERAA2"], "still agent files");
+
+        // Another paper with the same text, moved later. A new file of a paper goes to the others.
+        set("{%t}").unwrap();
+        let moved = |key: &str| {
+            let rows = db.query_rows("SELECT path FROM attachments WHERE item_key = ?", &[SqlValue::Text(key.to_owned())]);
+            let path = PathBuf::from(rows.unwrap()[0].get_str("path").unwrap());
+            assert!(path.exists());
+            path.strip_prefix(dir.join("later")).unwrap().to_string_lossy().replace('\\', "/")
+        };
+        assert_eq!(run(OrganizeAction::ToStored, "", &["PAPERAA2", "PAPERAA3"]).moved, 4);
+        for (key, name) in [("NOTESAA2", "AGENTS.md"), ("NOTESAA3", "AGENTS.md"), ("OTHERAA3", "AGENTS-methods.md")] {
+            std::fs::write(own.join(key).join(name), "the same").unwrap();
+        }
+        for (keys, folders) in [
+            (["OTHERAA2"].as_slice(), ["Quiet rooms/AGENTS-methods.md"].as_slice()),
+            (&["NOTESAA3"], &["Quiet rooms (2)/AGENTS.md"]),
+            (&["NOTESAA2", "OTHERAA3"], &["Quiet rooms/AGENTS.md", "Quiet rooms (2)/AGENTS-methods.md"]),
+        ] {
+            assert_eq!(run(OrganizeAction::Move, "later", keys).moved, keys.len());
+            assert_eq!(keys.iter().map(|key| moved(key)).collect::<Vec<_>>(), folders);
+        }
+        // Also when the two papers have files with different names.
+        assert_eq!(run(OrganizeAction::Copy, "names", &["NOTESAA2", "OTHERAA3"]).copied, 2);
+        assert_eq!(std::fs::read_dir(dir.join("names")).unwrap().count(), 2);
+        // The same again makes no second copy; with a changed file, all files go into a new folder.
+        for folders in [2, 2, 3] {
+            run(OrganizeAction::Copy, "again", &["NOTESAA2", "OTHERAA2", "NOTESAA3", "OTHERAA3"]);
+            assert_eq!(std::fs::read_dir(dir.join("again")).unwrap().count(), folders);
+            if std::fs::metadata(dir.join("once")).is_ok() {
+                std::fs::write(dir.join("later/Quiet rooms/AGENTS.md"), "changed").unwrap();
+            }
+            std::fs::write(dir.join("once"), "").unwrap();
+        }
+
+        // "Convert to stored" on the paper takes them back, and leaves no empty folder.
+        assert_eq!(run(OrganizeAction::ToStored, "", &["PAPERAA2"]).moved, 2);
+        assert_eq!(std::fs::read_to_string(own.join("NOTESAA2/AGENTS.md")).unwrap(), "changed");
+        assert!(!dir.join("later/Quiet rooms").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_moved_file_takes_its_new_name_as_title_only_when_the_settings_say_so() {
+        use crate::files::storage::{StoragePatch, set_storage};
+
+        let dir = std::env::temp_dir().join(format!("zn-move-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("lib.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_file).unwrap();
+        let file = dir.join("scan.pdf");
+        std::fs::write(&file, "pdf").unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO items(key, item_type, title, creators_summary, year, data, date_added, date_modified)
+               VALUES('PAPERAA2', 'journalArticle', 'Quiet rooms', 'Quarles', 2020, '{{}}', '', '');
+             INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified)
+               VALUES('SCANAAA2', 'attachment', 'PAPERAA2', 'PDF', '{{}}', '', '');
+             INSERT INTO attachments(item_key, link_mode, content_type, path)
+               VALUES('SCANAAA2', 'linked_file', 'application/pdf', '{}');",
+            file.to_string_lossy()
+        ))
+        .unwrap();
+        for (action, rename, rename_title, follows) in [
+            (OrganizeAction::Move, true, true, true),
+            (OrganizeAction::Move, true, false, false),
+            (OrganizeAction::Move, false, true, false),
+            (OrganizeAction::Copy, true, true, false),
+        ] {
+            let patch = StoragePatch { rename: Some(rename), rename_title: Some(rename_title), ..Default::default() };
+            set_storage(Some(&db_file), &patch).unwrap();
+            let to = Some(dir.join("papers").to_string_lossy().into_owned());
+            let request = OrganizeRequest { action, keys: vec!["SCANAAA2".to_owned()], dir: to, collection_key: None };
+            let plan = plan_organize(&db, Some(&db_file), None, &request).unwrap();
+            let name = if rename { "Quarles - 2020 - Quiet rooms.pdf" } else { "scan.pdf" };
+            assert_eq!(crate::files::storage::path_basename(&plan.items[0].to), name);
+            assert_eq!(plan.items[0].title.as_deref(), follows.then_some(name), "{rename} {rename_title}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_requested_name_fits_into_a_file_name() {
         let long = "\u{6f22}".repeat(150);
         let name = requested_file_name(&long, ".pdf").unwrap();
@@ -1938,6 +2124,9 @@ mod tests {
         }
         assert_eq!(attachment_keys_of(&db, &["PAPERAA2".to_owned()]).unwrap(), ["FILEAAA4", "FILEAAA5", "FILEAAA6"]);
         assert_eq!(attachment_keys_of(&db, &["FILEAAA2".to_owned()]).unwrap(), ["FILEAAA2"], "chosen by itself");
+        let left_out = |keys: [&str; 2]| agent_files_left_out(&db, &keys.map(str::to_owned)).unwrap();
+        assert_eq!(left_out(["PAPERAA2", "FILEAAA6"]), ["FILEAAA2", "FILEAAA3"].map(str::to_owned));
+        assert_eq!(left_out(["PAPERAA2", "FILEAAA2"]), ["FILEAAA3"], "the other one is chosen by itself");
     }
 
     #[test]

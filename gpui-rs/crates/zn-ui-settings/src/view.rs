@@ -1041,6 +1041,8 @@ pub struct SettingsView {
     folder_pattern_input: Entity<ZnTextInput>,
     #[cfg(not(target_arch = "wasm32"))]
     name_pattern_input: Entity<ZnTextInput>,
+    #[cfg(not(target_arch = "wasm32"))]
+    agent_folder_input: Entity<ZnTextInput>,
     shortcuts_filter_input: Entity<ZnTextInput>,
     /// The zotero.org API key field in Settings > Sync (empty once a key is sent).
     pub(crate) zotero_key_input: Entity<ZnTextInput>,
@@ -1188,10 +1190,10 @@ impl SettingsView {
             .with_font_size(12.5)
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let (folder_pattern_input, name_pattern_input, folder_pattern_sub, name_pattern_sub) = {
-            let (initial_folder_pattern, initial_name_pattern) = {
+        let (folder_pattern_input, name_pattern_input, agent_folder_input, folder_pattern_sub, name_pattern_sub, agent_folder_sub) = {
+            let (initial_folder_pattern, initial_name_pattern, initial_agent_folder) = {
                 let view = state.read(cx).attachment_storage();
-                (view.subfolder, view.file_pattern)
+                (view.subfolder, view.file_pattern, view.agent_folder)
             };
             let folder_pattern_input = cx.new(|cx| {
                 ZnTextInput::new("{%a}/{%y}", cx)
@@ -1202,6 +1204,12 @@ impl SettingsView {
             let name_pattern_input = cx.new(|cx| {
                 ZnTextInput::new("{%a - }{%y}{ - %t}", cx)
                     .with_value(initial_name_pattern)
+                    .with_bordered()
+                    .with_font_size(12.5)
+            });
+            let agent_folder_input = cx.new(|cx| {
+                ZnTextInput::new(zn_ui_state::DEFAULT_AGENT_FOLDER, cx)
+                    .with_value(initial_agent_folder)
                     .with_bordered()
                     .with_font_size(12.5)
             });
@@ -1242,7 +1250,25 @@ impl SettingsView {
                     _ => cx.notify(),
                 }),
             );
-            (folder_pattern_input, name_pattern_input, folder_pattern_sub, name_pattern_sub)
+            let agent_folder_sub = cx.subscribe(
+                &agent_folder_input,
+                |this, _, event: &TextInputEvent, cx| hot_call(|| match event {
+                    TextInputEvent::Submit(text) => {
+                        let value = text.clone();
+                        this.state.update(cx, |s, cx| {
+                            s.save_attachment_storage(
+                                StoragePatch {
+                                    agent_folder: Some(value),
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    _ => cx.notify(),
+                }),
+            );
+            (folder_pattern_input, name_pattern_input, agent_folder_input, folder_pattern_sub, name_pattern_sub, agent_folder_sub)
         };
 
         let state_obs = cx.observe(&state, |this, state, cx| hot_call(|| {
@@ -1552,6 +1578,8 @@ impl SettingsView {
             folder_pattern_input,
             #[cfg(not(target_arch = "wasm32"))]
             name_pattern_input,
+            #[cfg(not(target_arch = "wasm32"))]
+            agent_folder_input,
             proxy_input,
             csl_list_scroll: ScrollHandle::new(),
             body_scroll: ScrollHandle::new(),
@@ -1591,6 +1619,8 @@ impl SettingsView {
                 folder_pattern_sub,
                 #[cfg(not(target_arch = "wasm32"))]
                 name_pattern_sub,
+                #[cfg(not(target_arch = "wasm32"))]
+                agent_folder_sub,
             ],
         }
     }
