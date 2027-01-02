@@ -75,7 +75,7 @@ How the library's panes and Folio Split item cards are arranged. See [Layouts](l
 | Show selection checkboxes | Display checkboxes on the item list for quick multi-selection. The one at the top selects all items, or deselects them when any is selected. | On |
 | Reset layout (button: **Reset**) | Puts every pane, card badge and panel width back where the default layout has it. | |
 
-For finer per-card controls — including venue/publication, abstract snippet, DOI, citation key, unread dots, more fields such as volume, issue and pages, fields from plugins, and individual action button toggles (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**) — click the **Customise List View** icon in the item list (or choose **Tools > Customise List View**).
+For finer per-card controls — including venue/publication, abstract snippet, DOI, citation key, unread dots, more fields such as volume, issue and pages, fields from plugins, and individual action button toggles (**Open / Find PDF**, **Open webpage**, **Copy Reference**, **Quick Copy**) — click the **Customise List View** icon in the item list (or choose **Tools > Customise List View**).
 
 ## General
 
@@ -210,7 +210,7 @@ Formatting mode, Quick Copy and citation style defaults. Changes save immediatel
 | Setting | What it does | Default / options |
 | --- | --- | --- |
 | Formatting mode | Which formatter writes your citations and reference lists, as three cards. **Recommended** (citeproc-rs, badge Default) is built into Zinc in Rust, fast, and gives the same result as Zotero for almost every style across Desktop, Word, and browser WASM. **Zotero's formatter** (citeproc-js, optional) is not bundled in Zinc's Apache-2.0 release; click **Download citeproc-js** right below the cards (or **Remove** / **Open Folder**) on Windows, macOS, or Linux to download, SHA-256 verify, and activate the standalone Static Hermes `zinc-citeproc-worker` automatically with zero restart (or supply `zinc-citeproc-worker[.exe]` in `<data_dir>/vendor/` or via `ZN_CITEPROC_WORKER`). There is no citeproc-js download for ARM64 Windows or ARM64 Linux yet. Zinc uses its built-in formatter there. **Quick preview** (Hayagriva, badge Basic) is the fastest but handles fewer style details. **How do these differ?** opens a longer description. Word, the browser connector and the MCP formatting tools use this choice too. With Quick preview, documents (Word, the browser connector and `format_document`) use Recommended, so they still match Zotero's. See [Formatting mode](citations.md#formatting-mode). | **Recommended** |
-| Quick Copy style | Citation style for Copy Citation (Ctrl+Shift+A) and Copy Bibliography (Ctrl+Shift+C). **Browse all styles...** opens the full style picker. | **Vancouver**; other installed styles are listed |
+| Quick Copy style | Citation style for Copy Citation (Ctrl+Shift+A) and Copy Reference (Ctrl+Shift+C). **Browse all styles...** opens the full style picker. | **Vancouver**; other installed styles are listed |
 | Language | Locale for citations. Empty uses the style's own. | **Style default**, English (US), English (UK), and others (Deutsch, Francais, Espanol, Italiano, Nederlands, Portugues (Brasil), Svenska, Polski, Russian, Chinese (Simplified), Japanese) |
 | Quick Copy output | Preselected in the Create Bibliography dialog. | **Bibliography**, Citations |
 | Quick Copy format | Preselected in the Create Bibliography dialog. | **HTML**, Plain text, Rich Text (RTF) |

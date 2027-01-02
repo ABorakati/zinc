@@ -4,9 +4,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui::{
+    AppContext as _, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, point, px, size,
+};
+use zn_ui_itempane::ItemPaneView;
+use zn_ui_list::ItemsPaneView;
 use zn_ui_settings::SettingsView;
-use zn_ui_state::{AppState, CiteEngine, CitePreviewResult};
+use zn_ui_state::{AppState, CiteEngine, CitePreviewResult, ExtraAction, GroupBy, MenuAction, ViewMode};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 
 struct Rig {
@@ -221,4 +225,57 @@ fn copy_citation_writes_the_clipboard_once_formatting_finishes(cx: &mut TestAppC
         .expect("clipboard text");
     assert!(copied.contains("Patel"), "{copied}");
     assert!(cx.read(|cx| r.state.read(cx).toasts.is_empty()), "copying says nothing");
+}
+
+/// Draws `view`, clicks `button` and gives the text on the clipboard.
+fn copied_by<V: Render>(cx: &mut VisualTestContext, view: &Entity<V>, button: &'static str) -> String {
+    let area = size(px(900.), px(900.));
+    cx.simulate_resize(area);
+    // The list measures its rows first and draws them after that.
+    for _ in 0..3 {
+        cx.run_until_parked();
+        let drawn = view.clone();
+        cx.draw(point(px(0.), px(0.)), area, move |_, _| drawn.into_element());
+    }
+    let place = cx.debug_bounds(button).unwrap_or_else(|| panic!("no {button}")).center();
+    cx.simulate_click(place, Modifiers::default());
+    cx.run_until_parked();
+    cx.read_from_clipboard().and_then(|c| c.text()).expect("clipboard text")
+}
+
+#[gpui::test]
+fn copy_reference_buttons_copy_the_full_reference(cx: &mut TestAppContext) {
+    let r = rig(cx, false);
+    let title = r.state.update(cx, |s, _| {
+        // In a numbered style, the short form of one paper is always "1".
+        s.cite_style = "vancouver".into();
+        s.view_mode = ViewMode::Cards;
+        s.group_by = GroupBy::None;
+        s.items.retain(|item| item.key == seed_keys::ITEM_LANCET);
+        s.items[0].title.clone()
+    });
+    select(cx, &r.state, seed_keys::ITEM_LANCET);
+    let start = title.split(' ').take(2).collect::<Vec<_>>().join(" ");
+
+    let state = r.state.clone();
+    let (list, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(state, cx));
+    let copied = copied_by(vcx, &list, "card-cite-0");
+    assert!(copied.contains("Patel") && copied.contains(&start), "{copied}");
+    assert!(!copied.starts_with('1'), "a single reference has no number: {copied}");
+
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+    let state = r.state.clone();
+    let (pane, vcx) = cx.add_window_view(move |_, cx| ItemPaneView::new(state, cx));
+    let copied = copied_by(vcx, &pane, "ip-action-cite");
+    assert!(copied.contains("Patel") && copied.contains(&start), "{copied}");
+    assert!(!copied.starts_with('1'), "a single reference has no number: {copied}");
+
+    // "Create Bibliography from Items…" makes a list, so it keeps the numbers of the style.
+    r.state.update(vcx, |s, cx| {
+        let keys = vec![seed_keys::ITEM_LANCET.to_owned()];
+        s.run_menu_action(MenuAction::Extra(ExtraAction::CreateBibliography(keys)), cx);
+    });
+    vcx.run_until_parked();
+    let list = vcx.read_from_clipboard().and_then(|c| c.text()).expect("clipboard text");
+    assert!(list.starts_with('1') && list.ends_with(&copied), "{list}");
 }

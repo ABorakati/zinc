@@ -1124,7 +1124,7 @@ fn default_item_menu_has_exactly_zotero_s_groups_and_a_more_submenu(cx: &mut Tes
                 "Duplicate Item",
                 "-",
                 "Copy Citation",
-                "Copy Bibliography",
+                "Copy Reference",
                 "Create Bibliography from Items…",
                 "Export Item…",
                 "-",
@@ -1160,7 +1160,7 @@ fn everything_the_old_menu_offered_is_still_reachable(cx: &mut TestAppContext) {
             "Locate ›",
             "References…",
             "Copy Citation",
-            "Copy Bibliography",
+            "Copy Reference",
             "Drag / Quick Copy Citation",
             "Copy DOI",
             "Copy Link",
@@ -1360,7 +1360,7 @@ fn hiding_and_reordering_entries_changes_the_menu_and_is_saved(cx: &mut TestAppC
         let default_shape = menu_shape(&h, cx);
 
         h.state.update(cx, |st, cx| {
-            // Copy Bibliography goes into More, Mark as Read / Unread comes out, and Export
+            // Copy Reference goes into More, Mark as Read / Unread comes out, and Export
             // moves above Create Bibliography.
             st.set_item_menu_entry_shown(ItemMenuEntry::CopyBibliography, false, cx);
             st.set_item_menu_entry_shown(ItemMenuEntry::MarkRead, true, cx);
@@ -1396,7 +1396,7 @@ fn hiding_and_reordering_entries_changes_the_menu_and_is_saved(cx: &mut TestAppC
         );
         click(&h, cx, "More ›");
         assert!(
-            menu_labels(&h, cx).contains(&"Copy Bibliography".to_owned()),
+            menu_labels(&h, cx).contains(&"Copy Reference".to_owned()),
             "a hidden entry is inside More"
         );
         assert!(

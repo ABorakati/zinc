@@ -155,7 +155,7 @@ fn toolbar_and_sort_bar_modes_collapse_progressively_with_width_and_scale() {
 
 #[test]
 fn card_actions_collapse_secondary_labels_before_dropping_buttons() {
-    let labels = ["Open PDF", "Open webpage", "Cite", "Quick Copy"];
+    let labels = ["Open PDF", "Open webpage", "Copy Reference", "Quick Copy"];
     let full: Vec<f32> = labels
         .iter()
         .map(|l| card_action_button_width(l, true, false, 1.0))

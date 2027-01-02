@@ -12,7 +12,7 @@ The toolbar above the list has a search box, a view switch (**List** and **Class
 
 | View | What it shows |
 |---|---|
-| **List** | One **Folio Split** card per item with variable per-item height (no blank rows when abstracts, DOIs or tags are absent): title, coloured tag badges, creators, venue/publication, aligned tabular publication year, an optional PDF page-1 thumbnail or website icon, and always-visible action buttons (**Open PDF** or **Find PDF**, **Open webpage**, **Cite**, **Quick Copy**, note count, and paperclip count). The paperclip count is the number of attachments beyond the one the open button uses; click it to list them. |
+| **List** | One **Folio Split** card per item with variable per-item height (no blank rows when abstracts, DOIs or tags are absent): title, coloured tag badges, creators, venue/publication, aligned tabular publication year, an optional PDF page-1 thumbnail or website icon, and always-visible action buttons (**Open PDF** or **Find PDF**, **Open webpage**, **Copy Reference**, **Quick Copy**, note count, and paperclip count). The paperclip count is the number of attachments beyond the one the open button uses; click it to list them. |
 | **Classic** | A table, one row per item, with sortable columns. |
 
 Choose the view the library opens in under **Settings > General > Default view** (the setting calls the two views "Cards" and "Table").
@@ -40,7 +40,7 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
 - **Fetch website favicons** (`card_fetch_site_icons`): on by default; turn off if you do not want Zinc to fetch favicons from websites in your library.
 - **Fields**: toggle the star button, tag badges, venue/publication, abstract snippet, DOI, citation key, item type & attachment icons, unread dots, and selection checkboxes. When any item is selected, clicking the box at the top of the list deselects everything first.
 - **More fields**: volume, issue, pages, series, place, ISBN, call number and more. What you choose appears in a line of its own on the card, for example "Volume 12 · Pages 3-9". Fields that plugins add are listed too, under **From plugins**.
-- **Action buttons**: choose which ones a card has (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**).
+- **Action buttons**: choose which ones a card has (**Open / Find PDF**, **Open webpage**, **Copy Reference**, **Quick Copy**).
 
 **Reset Defaults** restores the defaults.
 
@@ -148,7 +148,7 @@ Right-click an item (or a selection) for the menu — nested entries such as **A
 - **Mark as Read** and **Mark as Unread**;
 - **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**, **Copy Link** (see [Links to papers](#links-to-papers));
 - **Show in My Publications** or **Remove from My Publications**;
-- entries for adding notes and attachments, **Duplicate Item**, [**Copy to…**](#copy-items-to-another-library), **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename Main File…** (for one paper), **Rename Main File from Metadata** (also for several papers: each main file gets the name of its own paper) and **Edit Title…** (for a file that lies directly in a collection) where they apply;
+- entries for adding notes and attachments, **Duplicate Item**, [**Copy to…**](#copy-items-to-another-library), **Merge Items…** (with two or more items selected), **Copy Reference**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename Main File…** (for one paper), **Rename Main File from Metadata** (also for several papers: each main file gets the name of its own paper) and **Edit Title…** (for a file that lies directly in a collection) where they apply;
 - **Move to Trash**.
 
 ### Links to papers
@@ -190,7 +190,7 @@ The defaults are Zotero's. Press `Ctrl+/` (or choose **Tools > Keyboard Shortcut
 | `Ctrl+Shift+O` | New standalone note |
 | `Ctrl+Shift+I` | Import |
 | `Cmd+Option+Shift+I` (Mac only) | Import from Clipboard. On Windows and Linux it has no key by default; you can set one in Settings |
-| `Ctrl+Shift+C` | Copy bibliography of the selected items |
+| `Ctrl+Shift+C` | Copy references of the selected items |
 | `Ctrl+Shift+A` | Copy citation of the selected items |
 | `Ctrl+Shift+K` or `Ctrl+F` | Quick search (the search box above the list) |
 | `Ctrl+Shift+F` | Advanced Search |
@@ -333,7 +333,7 @@ Give the search a name and click **Save** to keep it. Saved searches appear in t
 
 ## The item pane
 
-Selecting an item shows its details on the right. At the top is a resizable header containing the item type, title, creators, publication, date, an inline preview, and action buttons (**Open PDF**, **Open EPUB**, or **Open snapshot**, **Cite**, **Find full text** when there is no PDF yet, and a **⋯** menu with **Locate**, **Copy bibliography**, **Copy DOI**, and **Find full text again**).
+Selecting an item shows its details on the right. At the top is a resizable header containing the item type, title, creators, publication, date, an inline preview, and action buttons (**Open PDF**, **Open EPUB**, or **Open snapshot**, **Copy Reference**, **Find full text** when there is no PDF yet, and a **⋯** menu with **Locate**, **Copy Reference**, **Copy DOI**, and **Find full text again**).
 
 - **Inline live preview:** PDFs and images show a scrollable preview stage with `< 1 / N >` page navigation and an expand/collapse toggle; web snapshots and items with a DOI or URL show compact favicon and source preview cards that expand cleanly without clipping long author or venue lines.
 - **Resizable split:** drag the hover-glow horizontal splitter between the top preview and the section tab row to resize anywhere from a minimal title header to a full-width preview stage. Double-click the splitter to reset the height.

@@ -187,6 +187,8 @@ pub struct CitePreviewResult {
 pub struct CitationCopy {
     pub keys: Vec<String>,
     pub bibliography: bool,
+    /// Keep the numbers that a numbered style gives the references of a list, such as "[1]".
+    pub numbers: bool,
     /// Title of the message shown when another formatter than the chosen one made the text.
     pub toast_title: String,
     /// Also hand the formatted text (plain and HTML) to the quick-copy drag.
@@ -473,11 +475,14 @@ fn format_copy_payload(
     style: &str,
     items: &[Value],
     bibliography: bool,
+    numbers: bool,
     want_html: bool,
 ) -> Result<CopiedText, String> {
+    // A citation can consist of the number only.
+    let numbers = numbers || !bibliography;
     let run = |engine, output| {
         runtime
-            .format_items(engine, style, items, output)
+            .format_references(engine, style, items, output, numbers)
             .map_err(|e| format!("{e:#}"))
     };
     let pick = |f: zn_cite_runtime::FormattedCitation| {
@@ -699,8 +704,9 @@ impl AppState {
             CitationCopy {
                 keys: vec![key.to_owned()],
                 bibliography,
+                numbers: false,
                 toast_title: if bibliography {
-                    "Copied bibliography"
+                    "Copied reference"
                 } else {
                     "Copied citation"
                 }
@@ -734,6 +740,7 @@ impl AppState {
             self.cite_runtime_engine(),
             &self.cite_style,
             &items,
+            true,
             true,
             true,
         ) {
@@ -800,7 +807,7 @@ impl AppState {
         let runtime = Arc::clone(&self.cite_runtime);
         let engine = runtime_engine(self.cite_engine);
         let style = self.cite_style.clone();
-        let bibliography = request.bibliography;
+        let (bibliography, numbers) = (request.bibliography, request.numbers);
         let job = cx.background_spawn(async move {
             let (found, items, citekeys) = match read_source {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -829,7 +836,7 @@ impl AppState {
                 return Ok(None);
             }
             let mut copied =
-                format_copy_payload(&runtime, engine, &style, &items, bibliography, want_html)?;
+                format_copy_payload(&runtime, engine, &style, &items, bibliography, numbers, want_html)?;
             let linked: Vec<UniversalCiteItem> = if let Some(citekeys) = citekeys {
                 found
                     .into_iter()
@@ -970,6 +977,7 @@ impl AppState {
                 &style,
                 std::slice::from_ref(&item),
                 false,
+                true,
                 false,
             )
             .map(|copied| {
@@ -1308,6 +1316,7 @@ mod tests {
                 style,
                 &items,
                 bibliography,
+                true,
                 false,
             )
         };
@@ -1325,7 +1334,7 @@ mod tests {
         ));
         let items = [sample_preview_item()];
         let copy = |engine| {
-            format_copy_payload(&runtime, engine, "apa", &items, false, true)
+            format_copy_payload(&runtime, engine, "apa", &items, false, true, true)
                 .expect("APA formats the sample item")
         };
         let chosen_js = copy(CiteRuntimeEngine::CiteprocJs);
@@ -1335,6 +1344,24 @@ mod tests {
             (chosen_js.plain, chosen_js.html),
             (built_in.plain, built_in.html)
         );
+    }
+
+    #[test]
+    fn a_copied_citation_keeps_its_number_and_a_copied_reference_does_not() {
+        let runtime = CiteRuntime::new();
+        // The number of both comes from one macro.
+        let style = r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info><title>Test</title><id>http://example.org/test</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+  <macro name="number"><text variable="citation-number"/></macro>
+  <citation><layout prefix="[" suffix="]"><text macro="number"/></layout></citation>
+  <bibliography><layout><text macro="number" suffix=". "/><text variable="title"/></layout></bibliography>
+</style>"#;
+        let copy = |bibliography| {
+            format_copy_payload(&runtime, CiteRuntimeEngine::CiteprocRs, style, &[item()], bibliography, false, true).unwrap()
+        };
+        let (citation, reference) = (copy(false), copy(true));
+        assert_eq!((citation.plain.as_str(), citation.html.contains('1')), ("[1]", true));
+        assert!(reference.plain.starts_with(|c: char| c.is_alphabetic()), "{}", reference.plain);
     }
 
     #[test]
@@ -1493,7 +1520,7 @@ mod tests {
         for style in ["apa", "vancouver"] {
             let text_ref = rt.format_items(CiteRuntimeEngine::CiteprocRs, style, &items, CiteOutputFormat::Text).unwrap();
             let html_ref = rt.format_items(CiteRuntimeEngine::CiteprocRs, style, &items, CiteOutputFormat::Html).unwrap();
-            let fast = format_copy_payload(&rt, CiteRuntimeEngine::CiteprocRs, style, &items, false, true).unwrap();
+            let fast = format_copy_payload(&rt, CiteRuntimeEngine::CiteprocRs, style, &items, false, true, true).unwrap();
             assert_eq!((fast.plain, fast.html), (text_ref.citation, html_ref.citation));
         }
     }
@@ -1536,7 +1563,7 @@ mod tests {
                 }));
             });
             state.update(cx, |st, cx| {
-                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: false, toast_title: "Copied".into(), start_drag: true }, cx);
+                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: false, numbers: true, toast_title: "Copied".into(), start_drag: true }, cx);
             });
             cx.run_until_parked();
             assert_eq!(captured.lock().unwrap().take(), Some((exp_cit_p.clone(), exp_cit_h.clone())));
@@ -1545,7 +1572,7 @@ mod tests {
                 assert!(zn_services::bbt_service::key_info(&*st.db, "KEY_B2").unwrap().is_some());
             });
             state.update(cx, |st, cx| {
-                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: true, toast_title: "Copied bib".into(), start_drag: false }, cx);
+                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: true, numbers: true, toast_title: "Copied bib".into(), start_drag: false }, cx);
             });
             cx.run_until_parked();
             assert_eq!(captured.lock().unwrap().take(), Some((exp_bib_p.clone(), exp_bib_h.clone())));
@@ -1575,7 +1602,7 @@ mod tests {
             st.db_path = missing;
             assert!(st.background_reads_ok());
             st.cite_engine = CiteEngine::CiteprocRs;
-            st.copy_citations(CitationCopy { keys: vec!["K1".into()], bibliography: false, toast_title: "Copied".into(), start_drag: false }, cx);
+            st.copy_citations(CitationCopy { keys: vec!["K1".into()], bibliography: false, numbers: true, toast_title: "Copied".into(), start_drag: false }, cx);
         });
         cx.run_until_parked();
         state.read_with(cx, |st, _| {
@@ -1588,9 +1615,9 @@ mod tests {
         let many = vec![key; LARGE_COPY_THRESHOLD];
         demo.update(cx, |st, cx| {
             st.cite_engine = CiteEngine::CiteprocRs;
-            st.copy_citations(CitationCopy { keys: many.clone(), bibliography: false, toast_title: "First".into(), start_drag: false }, cx);
+            st.copy_citations(CitationCopy { keys: many.clone(), bibliography: false, numbers: true, toast_title: "First".into(), start_drag: false }, cx);
             let (g1, t1) = (st.cite_rt.copy_generation, st.cite_rt.copy_progress_toast.expect("toast 1"));
-            st.copy_citations(CitationCopy { keys: many, bibliography: false, toast_title: "Second".into(), start_drag: false }, cx);
+            st.copy_citations(CitationCopy { keys: many, bibliography: false, numbers: true, toast_title: "Second".into(), start_drag: false }, cx);
             assert!(st.cite_rt.copy_generation > g1);
             assert!(!st.toasts.iter().any(|t| t.id == t1), "older progress toast must close");
         });
