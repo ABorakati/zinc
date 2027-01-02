@@ -1522,7 +1522,15 @@ fn parse_quick_query_to_group(input: &str) -> Option<DraftGroup> {
 
 // ------------------------------------------------------------------ row / group mutations
 
-/// Choose a field for a row: keep a valid default operator, clear the value and update the hint.
+/// Whether both fields take the same values: any text, a date, or an entry of the same list.
+fn takes_the_same_values(a: saved_search_full::FieldKind, b: saved_search_full::FieldKind) -> bool {
+    use saved_search_full::FieldKind::*;
+    let text = |kind| matches!(kind, Text | Creator | Tag | Any | Note | Fulltext | AnnotationAuthor);
+    let date = |kind| matches!(kind, Date | Datetime | AttachmentLastRead);
+    a == b || (text(a) && text(b)) || (date(a) && date(b))
+}
+
+/// Choose a field for a row. The value and the operator stay when the new field can have them.
 fn pick_field(
     this: &mut OverlayHostView,
     row_id: u64,
@@ -1530,17 +1538,21 @@ fn pick_field(
     cx: &mut Context<OverlayHostView>,
 ) {
     let kind = saved_search_full::field_kind(&field);
-    let operator = saved_search_full::operators_for(&field)
-        .first()
-        .copied()
-        .unwrap_or(saved_search_full::Operator::Contains);
-    let hint = saved_search_full::value_placeholder(kind, operator);
+    let operators = saved_search_full::operators_for(&field);
     if let Some(row) = this.advanced_search.root_group.find_row_mut(row_id) {
+        let keep = takes_the_same_values(saved_search_full::field_kind(&row.field), kind);
+        let operator = saved_search_full::canonical_operator(&row.operator)
+            .filter(|operator| keep && operators.contains(operator))
+            .or_else(|| operators.first().copied())
+            .unwrap_or(saved_search_full::Operator::Contains);
+        let hint = saved_search_full::value_placeholder(kind, operator);
         row.field = field;
         row.operator = operator.as_str().to_owned();
         row.input.update(cx, |input, cx| {
             input.set_placeholder(hint.to_string(), cx);
-            input.set_text("", cx);
+            if !keep {
+                input.set_text("", cx);
+            }
         });
     }
     this.advanced_search.expanded_picker = None;
@@ -1548,6 +1560,7 @@ fn pick_field(
     cx.notify();
 }
 
+/// Choose an operator for a row. The value stays: the user may only have picked the wrong operator first.
 fn pick_operator(
     this: &mut OverlayHostView,
     row_id: u64,
@@ -1568,10 +1581,7 @@ fn pick_operator(
         .unwrap_or(fallback_ph);
     if let Some(row) = this.advanced_search.root_group.find_row_mut(row_id) {
         row.operator = operator.as_str().to_owned();
-        row.input.update(cx, |input, cx| {
-            input.set_placeholder(hint.to_string(), cx);
-            input.set_text("", cx);
-        });
+        row.input.update(cx, |input, cx| input.set_placeholder(hint.to_string(), cx));
     }
     this.advanced_search.expanded_picker = None;
     this.advanced_search.refresh_preview(&this.state, cx);
@@ -3429,6 +3439,68 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{TestAppContext, point, size};
+
+    /// Opens Advanced Search with one condition on the title.
+    fn with_one_condition(
+        cx: &mut TestAppContext,
+        test: impl FnOnce(&mut OverlayHostView, u64, Entity<ZnTextInput>, &mut Context<OverlayHostView>),
+    ) {
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let state = cx.new(|_| AppState::open(None, true).expect("demo library"));
+        let (overlay, vcx) = cx.add_window_view(|_, cx| OverlayHostView::new(state.clone(), cx));
+        state.update(vcx, |st, cx| {
+            st.open_dialog = Some(zn_ui_state::ActiveDialog::SavedSearchBuilder);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let view = overlay.clone();
+        vcx.draw(point(px(0.), px(0.)), size(px(1200.), px(860.)), move |_, _| view.into_element());
+        overlay.update(vcx, |this, cx| {
+            let row = this.advanced_search.root_group.first_row().expect("the first condition");
+            let (id, input) = (row.id, row.input.clone());
+            test(this, id, input, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn another_operator_keeps_the_value(cx: &mut TestAppContext) {
+        with_one_condition(cx, |this, id, input, cx| {
+            input.update(cx, |input, cx| input.set_text("quiet rooms", cx));
+            for (operator, searched) in [
+                (saved_search_full::Operator::Is, "quiet rooms"),
+                (saved_search_full::Operator::IsNot, "quiet rooms"),
+                (saved_search_full::Operator::IsEmpty, ""),
+                (saved_search_full::Operator::Contains, "quiet rooms"),
+            ] {
+                pick_operator(this, id, operator, cx);
+                let expected = leaf("title", operator.as_str(), searched);
+                assert_eq!(this.advanced_search.draft_tree(cx).children, [expected]);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn another_field_keeps_the_operator_and_the_value_when_they_fit(cx: &mut TestAppContext) {
+        with_one_condition(cx, |this, id, input, cx| {
+            for (typed, operator, field, expected) in [
+                ("quiet rooms", "doesNotContain", "creator", ("doesNotContain", "quiet rooms")),
+                ("quiet rooms", "beginsWith", "note", ("contains", "quiet rooms")),
+                ("quiet rooms", "contains", "itemType", ("is", "")),
+                ("book", "contains", "dateAdded", ("is", "")),
+                ("2026-12-31", "isAfter", "dateModified", ("isAfter", "2026-12-31")),
+                ("2026-12-31", "isAfter", "date", ("isAfter", "2026-12-31")),
+                ("2026-12-31", "isAfter", "title", ("is", "")),
+            ] {
+                let row = this.advanced_search.root_group.find_row_mut(id).expect("the condition");
+                row.operator = operator.to_owned();
+                input.update(cx, |input, cx| input.set_text(typed, cx));
+                pick_field(this, id, field.to_owned(), cx);
+                let (operator, value) = expected;
+                assert_eq!(this.advanced_search.draft_tree(cx).children, [leaf(field, operator, value)]);
+            }
+        });
+    }
 
     fn leaf(field: &str, operator: &str, value: &str) -> DraftNode {
         DraftNode::Leaf(DraftCondition {
