@@ -25,7 +25,7 @@ use zn_ui_chrome::{
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
     ActiveDialog, AppState, CiteEngine, CitePreviewSample, DocWatchMode, EDGE_CITE_SIDEBAR_MAX_W,
-    EDGE_CITE_SIDEBAR_MIN_W, ItemSummary, MenuAction, ScanDocumentKind, UNIVERSAL_CITE_DIALOG_KIND,
+    EDGE_CITE_SIDEBAR_MIN_W, MenuAction, ScanDocumentKind, UNIVERSAL_CITE_DIALOG_KIND,
     UniversalCiteFormat, default_scanned_output_path,
 };
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, read_watched_note};
@@ -2240,36 +2240,23 @@ fn pinned_edge_sidebar_rapid_sequential_citations_and_cache_coherence(cx: &mut T
         "no item should match `quasar2026cache` before library mutation"
     );
 
-    // Mutate `AppState.items` + bump items revision and redraw: cached match list must invalidate
-    // immediately and surface the newly added item.
-    let mut fields = serde_json::Map::new();
-    fields.insert(
-        "citationKey".to_owned(),
-        serde_json::Value::String("quasar2026cache".to_owned()),
-    );
+    // A paper that is added to the library shows up in the results that are on screen.
     state.update(vcx, |s, cx| {
-        s.items.push(ItemSummary {
-            key: "ITEMCACHE1".to_owned(),
-            item_type: "journalArticle".to_owned(),
-            title: "Quasar cache invalidation in pinned citation sidebars".to_owned(),
-            creators_summary: "Ada Lovelace".to_owned(),
-            year: Some(2026),
-            publication: Some("Journal of Interactive Systems".to_owned()),
-            date_added: "2026-12-13".to_owned(),
-            primary_attachment: None,
-            attachment_count: 0,
-            note_count: 0,
-            fields: Some(fields),
-            creators: None,
-            tags: None,
-        });
+        s.db()
+            .execute_batch(
+                r#"INSERT INTO items(key, item_type, title, creators_summary, year, data,
+                date_added, date_modified) VALUES('ITEMCACHE1', 'journalArticle',
+                'Quasar cache invalidation in pinned citation sidebars', 'Lovelace', 2026,
+                '{"citationKey":"quasar2026cache"}', '2026-12-13', '2026-12-13');"#,
+            )
+            .unwrap();
         s.bump_items_revision();
         cx.notify();
     });
     draw_view(vcx, &sidebar, EDGE_CITE_SIDEBAR_W, 720.);
     assert!(
         vcx.debug_bounds("edge-cite-item-0").is_some(),
-        "cached match list must immediately invalidate and show newly added item"
+        "the new paper must be found"
     );
 
     // Copying the newly surfaced item succeeds immediately with the new citation key.

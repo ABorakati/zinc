@@ -960,7 +960,8 @@
       "other": "{count} items in cluster"
     },
     "cite.copied_paste": "Copied ({count}) · Ctrl+V",
-    "cite.empty.lib_view": "No items in the current library view.",
+    "cite.empty.lib_view": "There are no items in your library yet.",
+    "cite.reading_library": "Reading your library…",
     "cite.empty.matching": "No matching items found.",
     "cite.engine.quick": "Quick",
     "cite.engine.recommended": "Recommended",

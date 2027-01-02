@@ -11,10 +11,11 @@ use std::hash::{Hash, Hasher};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use zn_ui_state::{
-    ActiveDialog, AppState, CitationTab, CiteEngine, CitePreviewSample, ItemSummary,
+    ActiveDialog, AppState, CitationTab, CiteEngine, CiteMatch, CitePreviewSample, CiteQuery,
+    CiteSearch, ItemSummary, Library, SqlBackend,
     UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat, UniversalCiteItem, format_key_cluster,
     format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
 };
@@ -558,6 +559,9 @@ impl IntegrationDialogView {
                 if !is_open && !was_open {
                     return;
                 }
+                if !is_open {
+                    this.integration_dialog.release(cx);
+                }
 
                 if let Some(ActiveDialog::IntegrationDialog(pending_dlg)) =
                     state_entity.read(cx).open_dialog.clone()
@@ -1015,15 +1019,10 @@ impl Render for IntegrationDialogView {
                                     .read(cx)
                                     .text()
                                     .to_owned();
-                                let next_match = {
-                                    let st = this.state.read(cx);
-                                    filter_library_items(&st.items, &query, false)
-                                        .first()
-                                        .copied()
-                                        .cloned()
-                                };
+                                let state = this.state.clone();
+                                let next_match =
+                                    this.integration_dialog.top_cite_match(&query, &state, cx);
                                 if let Some(item) = next_match {
-                                    let state = this.state.clone();
                                     this.integration_dialog
                                         .add_library_item_with_state(&item, &state, cx);
                                 }
@@ -1079,35 +1078,29 @@ pub(crate) struct IntegrationDialogState {
     /// Annotations mode cache and selected annotation chips (`#6037`).
     pub annotations_cache: Vec<AnnotationEntry>,
     pub annotations_loaded: bool,
+    annotations_loading: Option<Task<()>>,
     pub selected_annotations: Vec<AnnotationEntry>,
     /// Library ranking & Library browser mode state (`#5925`).
     pub ranked_libraries: Vec<LibraryRankEntry>,
-    pub item_library_map: HashMap<String, i64>,
+    /// Finds papers in all libraries, for as long as the dialog is open.
+    search: Entity<CiteSearch>,
     pub library_rank_loaded: bool,
     pub selected_browser_library_id: i64,
     pub selected_browser_collection_key: Option<String>,
     pub browser_collections: Vec<BrowserCollectionRow>,
-    pub browser_items: Vec<ItemSummary>,
+    browser_item_count: usize,
     pub browser_collection_members: HashMap<String, HashSet<String>>,
     pub browser_loaded_library_id: Option<i64>,
-    /// Monotonic revisions bumped whenever library rank or browser items change.
+    /// Goes up when the order of the libraries changes.
     library_rank_rev: u64,
-    browser_items_rev: u64,
     /// Cached filtered citation picker matches (`render_integration_citation`).
-    cached_cite_query: String,
-    cached_cite_items_rev: u64,
-    cached_cite_items_len: usize,
-    cached_cite_notes_only: bool,
-    cached_cite_rank_rev: u64,
-    cached_cite_matches: Vec<ItemSummary>,
+    cached_cite_for: Option<(u64, u64, String)>,
+    cached_cite_matches: Vec<CiteMatch>,
     /// Cached filtered library browser matches (`PickerMode::Library`).
-    cached_browser_query: String,
-    cached_browser_items_rev: u64,
-    cached_browser_items_len: usize,
-    cached_browser_library_id: Option<i64>,
-    cached_browser_col_key: Option<String>,
-    cached_browser_notes_only: bool,
-    cached_browser_matches: Vec<ItemSummary>,
+    cached_browser_for: Option<(u64, i64, Option<String>, String)>,
+    cached_browser_matches: Vec<CiteMatch>,
+    cached_annotations_for: Option<String>,
+    cached_annotations: Vec<AnnotationEntry>,
     /// Cached live formatted citation preview (`#5916`).
     pub preview_signature: Option<String>,
     pub preview_text: Option<String>,
@@ -1138,6 +1131,8 @@ pub(crate) struct IntegrationDialogState {
 impl IntegrationDialogState {
     /// Create the dialog state and wire its input subscriptions on `IntegrationDialogView`.
     pub(crate) fn new(cx: &mut Context<IntegrationDialogView>) -> Self {
+        let search = cx.new(|_| CiteSearch::default());
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let search_input =
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
         let locator_input = cx.new(|cx| {
@@ -1214,39 +1209,8 @@ impl IntegrationDialogState {
                                     || this.integration_dialog.cluster.is_empty()
                                 {
                                     let state = this.state.clone();
-                                    this.integration_dialog
-                                        .ensure_library_browser_loaded(&state, cx);
-                                    let col_filter = this
-                                        .integration_dialog
-                                        .selected_browser_collection_key
-                                        .as_deref()
-                                        .and_then(|k| {
-                                            this.integration_dialog
-                                                .browser_collection_members
-                                                .get(k)
-                                        });
-                                    let scoped_items: Vec<ItemSummary> = this
-                                        .integration_dialog
-                                        .browser_items
-                                        .iter()
-                                        .filter(|item| {
-                                            col_filter.is_none_or(|m| m.contains(&item.key))
-                                        })
-                                        .cloned()
-                                        .collect();
-                                    let notes_only = this.integration_dialog.is_note;
-                                    let filtered =
-                                        filter_library_items(&scoped_items, &query, notes_only);
-                                    let next_match = filtered
-                                        .iter()
-                                        .find(|item| {
-                                            !this.integration_dialog.cluster.iter().any(|c| {
-                                                c.key.as_deref() == Some(item.key.as_str())
-                                            })
-                                        })
-                                        .or_else(|| filtered.first())
-                                        .copied()
-                                        .cloned();
+                                    let next_match =
+                                        this.integration_dialog.top_browser_match(&query, &state, cx);
                                     if let Some(item) = next_match {
                                         this.integration_dialog
                                             .add_library_item_with_state(&item, &state, cx);
@@ -1272,30 +1236,9 @@ impl IntegrationDialogState {
                                 if !query.trim().is_empty()
                                     || this.integration_dialog.cluster.is_empty()
                                 {
-                                    let notes_only = this.integration_dialog.is_note;
                                     let state = this.state.clone();
-                                    this.integration_dialog
-                                        .ensure_library_rank_loaded(&state, cx);
-                                    let next_match = {
-                                        let st = this.state.read(cx);
-                                        let filtered =
-                                            filter_library_items(&st.items, &query, notes_only);
-                                        let ranked = prioritize_items_by_library_rank(
-                                            &filtered,
-                                            &this.integration_dialog.ranked_libraries,
-                                            &this.integration_dialog.item_library_map,
-                                        );
-                                        ranked
-                                            .iter()
-                                            .find(|item| {
-                                                !this.integration_dialog.cluster.iter().any(|c| {
-                                                    c.key.as_deref() == Some(item.key.as_str())
-                                                })
-                                            })
-                                            .or_else(|| ranked.first())
-                                            .copied()
-                                            .cloned()
-                                    };
+                                    let next_match =
+                                        this.integration_dialog.top_cite_match(&query, &state, cx);
                                     if let Some(item) = next_match {
                                         this.integration_dialog
                                             .add_library_item_with_state(&item, &state, cx);
@@ -1379,31 +1322,24 @@ impl IntegrationDialogState {
             cited_keys_from_doc: Vec::new(),
             annotations_cache: Vec::new(),
             annotations_loaded: false,
+            annotations_loading: None,
             selected_annotations: Vec::new(),
             ranked_libraries: Vec::new(),
-            item_library_map: HashMap::new(),
+            search,
             library_rank_loaded: false,
             selected_browser_library_id: 1,
             selected_browser_collection_key: None,
             browser_collections: Vec::new(),
-            browser_items: Vec::new(),
+            browser_item_count: 0,
             browser_collection_members: HashMap::new(),
             browser_loaded_library_id: None,
             library_rank_rev: 0,
-            browser_items_rev: 0,
-            cached_cite_query: String::new(),
-            cached_cite_items_rev: u64::MAX,
-            cached_cite_items_len: usize::MAX,
-            cached_cite_notes_only: false,
-            cached_cite_rank_rev: u64::MAX,
+            cached_cite_for: None,
             cached_cite_matches: Vec::new(),
-            cached_browser_query: String::new(),
-            cached_browser_items_rev: u64::MAX,
-            cached_browser_items_len: usize::MAX,
-            cached_browser_library_id: None,
-            cached_browser_col_key: None,
-            cached_browser_notes_only: false,
+            cached_browser_for: None,
             cached_browser_matches: Vec::new(),
+            cached_annotations_for: None,
+            cached_annotations: Vec::new(),
             preview_signature: None,
             preview_text: None,
             locator_input,
@@ -1511,23 +1447,20 @@ impl IntegrationDialogState {
                 self.cited_keys_from_doc = parsed.cited_keys;
                 self.annotations_cache.clear();
                 self.annotations_loaded = false;
+                self.annotations_loading = None;
+                self.cached_annotations_for = None;
                 self.selected_annotations.clear();
                 self.ranked_libraries.clear();
-                self.item_library_map.clear();
                 self.library_rank_loaded = false;
                 self.browser_collections.clear();
-                self.browser_items.clear();
                 self.browser_collection_members.clear();
                 self.browser_loaded_library_id = None;
                 self.selected_browser_collection_key = None;
                 self.library_rank_rev = self.library_rank_rev.wrapping_add(1);
-                self.browser_items_rev = self.browser_items_rev.wrapping_add(1);
-                self.cached_cite_items_rev = u64::MAX;
-                self.cached_cite_items_len = usize::MAX;
-                self.cached_cite_matches.clear();
-                self.cached_browser_items_rev = u64::MAX;
-                self.cached_browser_items_len = usize::MAX;
-                self.cached_browser_matches.clear();
+                self.cached_cite_for = None;
+                self.cached_browser_for = None;
+                let notes = self.is_note;
+                self.search.update(cx, |search, cx| search.keep_ready(state, notes, cx));
                 self.preview_signature = None;
                 self.preview_text = None;
                 {
@@ -1824,54 +1757,155 @@ impl IntegrationDialogState {
         }
     }
 
-    fn ensure_annotations_loaded(&mut self, state: &Entity<AppState>, cx: &App) {
-        if self.annotations_loaded {
+    fn ensure_annotations_loaded(
+        &mut self,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
+        if self.annotations_loaded || self.annotations_loading.is_some() {
             return;
         }
-        self.annotations_loaded = true;
+        match state.read(cx).read_in_background(query_library_annotations, cx) {
+            Err(found) => {
+                self.annotations_cache = found;
+                self.annotations_loaded = true;
+            }
+            Ok(reading) => {
+                self.annotations_loading = Some(cx.spawn(async move |this, cx| {
+                    let found = reading.await.unwrap_or_default();
+                    let _ = this.update(cx, |this, cx| {
+                        let dialog = &mut this.integration_dialog;
+                        dialog.annotations_cache = found;
+                        dialog.annotations_loaded = true;
+                        dialog.annotations_loading = None;
+                        dialog.cached_annotations_for = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+    }
+
+    fn refresh_annotation_matches(&mut self, query: &str) {
+        if self.cached_annotations_for.as_deref() != Some(query) {
+            self.cached_annotations = filter_annotations(&self.annotations_cache, query)
+                .into_iter()
+                .cloned()
+                .collect();
+            self.cached_annotations_for = Some(query.to_owned());
+        }
+    }
+
+    /// Give back what was read from the library.
+    fn release(&mut self, cx: &mut Context<IntegrationDialogView>) {
+        self.search.update(cx, |search, _| search.release());
+        self.annotations_cache = Vec::new();
+        self.annotations_loaded = false;
+        self.annotations_loading = None;
+        self.cached_annotations_for = None;
+        self.cached_annotations = Vec::new();
+    }
+
+    /// Bring the papers of the Citations tab up to date with what is typed.
+    fn refresh_cite_matches(
+        &mut self,
+        query: &str,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
+        self.ensure_library_rank_loaded(state, cx);
+        let notes = self.is_note;
+        self.search.update(cx, |search, cx| search.keep_ready(state, notes, cx));
+        let search = self.search.read(cx);
+        let (revision, rank) = (search.revision(), self.library_rank_rev);
+        if self.cached_cite_for.as_ref().is_some_and(|(of, by, typed)| {
+            (*of, *by, typed.as_str()) == (revision, rank, query)
+        }) {
+            return;
+        }
+        let cited: Vec<i64> = self
+            .ranked_libraries
+            .iter()
+            .filter(|library| library.cited_count > 0)
+            .map(|library| library.library_id)
+            .collect();
         let st = state.read(cx);
-        self.annotations_cache = query_library_annotations(st);
+        self.cached_cite_matches = search.find(&CiteQuery {
+            text: query,
+            cited_libraries: &cited,
+            open_library: st.library_id,
+            selected: st.keys_to_cite(),
+            limit: MAX_CITATION_RESULTS,
+            ..Default::default()
+        });
+        self.cached_cite_for = Some((revision, rank, query.to_owned()));
+    }
+
+    /// Bring the papers of the Library tab up to date with what is typed and chosen.
+    fn refresh_browser_matches(
+        &mut self,
+        query: &str,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
+        self.ensure_library_browser_loaded(state, cx);
+        let notes = self.is_note;
+        self.search.update(cx, |search, cx| search.keep_ready(state, notes, cx));
+        let search = self.search.read(cx);
+        let revision = search.revision();
+        let library = self.selected_browser_library_id;
+        let collection = &self.selected_browser_collection_key;
+        if self.cached_browser_for.as_ref().is_some_and(|(of, lib, col, typed)| {
+            *of == revision && *lib == library && col == collection && typed == query
+        }) {
+            return;
+        }
+        let nothing = HashSet::new();
+        self.cached_browser_matches = search.find(&CiteQuery {
+            text: query,
+            library: Some(library),
+            members: collection
+                .as_ref()
+                .map(|key| self.browser_collection_members.get(key).unwrap_or(&nothing)),
+            by_title: true,
+            limit: MAX_LIBRARY_BROWSER_ITEMS,
+            ..Default::default()
+        });
+        self.browser_item_count = search.count_in(library);
+        self.cached_browser_for = Some((revision, library, collection.clone(), query.to_owned()));
+    }
+
+    /// The paper that Enter adds: the best one that is not in the citation yet.
+    fn top_cite_match(
+        &mut self,
+        query: &str,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) -> Option<ItemSummary> {
+        self.refresh_cite_matches(query, state, cx);
+        first_new_match(&self.cached_cite_matches, &self.cluster)
+    }
+
+    fn top_browser_match(
+        &mut self,
+        query: &str,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) -> Option<ItemSummary> {
+        self.refresh_browser_matches(query, state, cx);
+        first_new_match(&self.cached_browser_matches, &self.cluster)
     }
 
     fn ensure_library_rank_loaded(&mut self, state: &Entity<AppState>, cx: &App) {
-        if self.library_rank_loaded {
-            return;
+        if !self.library_rank_loaded {
+            self.refresh_library_rank_counts(state, cx);
         }
-        self.library_rank_loaded = true;
-        let st = state.read(cx);
-        let mut map = HashMap::new();
-        if let Ok(rows) = st.db().query_rows(
-            "SELECT key, library_id FROM items WHERE parent_key IS NULL AND deleted = 0",
-            &[],
-        ) {
-            for r in rows {
-                if let (Some(k), Some(lib_id)) = (r.get_str("key"), r.get_i64("library_id")) {
-                    map.insert(k.to_owned(), lib_id);
-                }
-            }
-        }
-        self.item_library_map = map;
-        self.ranked_libraries = compute_ranked_libraries(
-            st,
-            &self.item_library_map,
-            &self.cited_keys_from_doc,
-            &self.cluster,
-        );
-        self.library_rank_rev = self.library_rank_rev.wrapping_add(1);
     }
 
     fn refresh_library_rank_counts(&mut self, state: &Entity<AppState>, cx: &App) {
-        if !self.library_rank_loaded {
-            self.ensure_library_rank_loaded(state, cx);
-            return;
-        }
-        let st = state.read(cx);
-        self.ranked_libraries = compute_ranked_libraries(
-            st,
-            &self.item_library_map,
-            &self.cited_keys_from_doc,
-            &self.cluster,
-        );
+        self.library_rank_loaded = true;
+        self.ranked_libraries =
+            compute_ranked_libraries(state.read(cx), &self.cited_keys_from_doc, &self.cluster);
         self.library_rank_rev = self.library_rank_rev.wrapping_add(1);
     }
 
@@ -1882,12 +1916,10 @@ impl IntegrationDialogState {
         }
         self.browser_loaded_library_id = Some(lib_id);
         let st = state.read(cx);
-        let (collections, members, items) =
-            query_library_browser_data(st, lib_id, self.is_note);
+        let (collections, members) = query_library_browser_data(st, lib_id);
         self.browser_collections = collections;
         self.browser_collection_members = members;
-        self.browser_items = items;
-        self.browser_items_rev = self.browser_items_rev.wrapping_add(1);
+        self.cached_browser_for = None;
     }
 
     fn remove_cluster_item(&mut self, idx: usize, cx: &mut Context<IntegrationDialogView>) {
@@ -2426,48 +2458,28 @@ impl IntegrationDialogView {
             .text()
             .to_owned();
         let state_ref = self.state.clone();
-        self.integration_dialog
-            .ensure_library_rank_loaded(&state_ref, cx);
         let mode = self.integration_dialog.picker_mode;
         match mode {
             PickerMode::Annotations => {
                 self.integration_dialog
                     .ensure_annotations_loaded(&state_ref, cx);
+                self.integration_dialog.refresh_annotation_matches(&query);
             }
             PickerMode::Library => {
                 self.integration_dialog
-                    .ensure_library_browser_loaded(&state_ref, cx);
+                    .ensure_library_rank_loaded(&state_ref, cx);
+                self.integration_dialog
+                    .refresh_browser_matches(&query, &state_ref, cx);
             }
-            PickerMode::Citations => {}
-        }
-        let notes_only = self.integration_dialog.is_note;
-        if mode == PickerMode::Citations {
-            let st = self.state.read(cx);
-            let items_rev = st.list_rows_revision();
-            let items_len = st.items.len();
-            let rank_rev = self.integration_dialog.library_rank_rev;
-            if self.integration_dialog.cached_cite_items_rev != items_rev
-                || self.integration_dialog.cached_cite_items_len != items_len
-                || self.integration_dialog.cached_cite_notes_only != notes_only
-                || self.integration_dialog.cached_cite_rank_rev != rank_rev
-                || self.integration_dialog.cached_cite_query != query
-            {
-                let filtered = filter_library_items(&st.items, &query, notes_only);
-                self.integration_dialog.cached_cite_matches = prioritize_items_by_library_rank(
-                    &filtered,
-                    &self.integration_dialog.ranked_libraries,
-                    &self.integration_dialog.item_library_map,
-                )
-                .into_iter()
-                .cloned()
-                .collect();
-                self.integration_dialog.cached_cite_query.clone_from(&query);
-                self.integration_dialog.cached_cite_items_rev = items_rev;
-                self.integration_dialog.cached_cite_items_len = items_len;
-                self.integration_dialog.cached_cite_notes_only = notes_only;
-                self.integration_dialog.cached_cite_rank_rev = rank_rev;
+            PickerMode::Citations => {
+                self.integration_dialog
+                    .refresh_cite_matches(&query, &state_ref, cx);
             }
         }
+        let is_loading = match mode {
+            PickerMode::Annotations => !self.integration_dialog.annotations_loaded,
+            _ => self.integration_dialog.search.read(cx).is_loading(),
+        };
 
         let subtitle = if self.integration_dialog.citation_style_label.is_empty() {
             zn_ui_theme::tr(zn_i18n::MsgId::IntSubtitleClickAdd).to_string()
@@ -2993,19 +3005,22 @@ impl IntegrationDialogView {
                             .py(px(18.))
                             .text_size(px(12.5 * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child(if query.trim().is_empty() {
+                            .child(if is_loading {
+                                zn_ui_theme::tr(zn_i18n::MsgId::CiteReadingLibrary)
+                            } else if query.trim().is_empty() {
                                 zn_ui_theme::tr(zn_i18n::MsgId::CiteEmptyLibView)
                             } else {
                                 zn_ui_theme::tr(zn_i18n::MsgId::CiteEmptyMatching)
                             }),
                     );
                 } else {
-                    for (idx, item) in self
+                    for (idx, found) in self
                         .integration_dialog
                         .cached_cite_matches
                         .iter()
                         .enumerate()
                     {
+                        let item = &found.item;
                         let already_added = self
                             .integration_dialog
                             .cluster
@@ -3021,6 +3036,7 @@ impl IntegrationDialogView {
                         if let Some(ck) = item_citation_key(item) {
                             meta_parts.push(format!("@{ck}"));
                         }
+                        meta_parts.extend(other_library_name(self.state.read(cx), found.library_id));
                         let meta_line = meta_parts.join(" · ");
                         let item_clone = item.clone();
                         let row_title = if item.title.trim().is_empty() {
@@ -3110,11 +3126,7 @@ impl IntegrationDialogView {
                 col = col.child(list_wrap);
             }
             PickerMode::Annotations => {
-                let filtered_anns: Vec<AnnotationEntry> =
-                    filter_annotations(&self.integration_dialog.annotations_cache, &query)
-                        .into_iter()
-                        .cloned()
-                        .collect();
+                let filtered_anns = &self.integration_dialog.cached_annotations;
                 let mut list = div()
                     .id("integration-annotation-results")
                     .occlude()
@@ -3143,7 +3155,9 @@ impl IntegrationDialogView {
                             .py(px(18.))
                             .text_size(px(12.5 * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child(if query.trim().is_empty() {
+                            .child(if is_loading {
+                                zn_ui_theme::tr(zn_i18n::MsgId::CiteReadingLibrary)
+                            } else if query.trim().is_empty() {
                                 zn_ui_theme::tr(zn_i18n::MsgId::IntEmptyNoPdfAnnots)
                             } else {
                                 zn_ui_theme::tr(zn_i18n::MsgId::IntEmptyNoMatchAnnots)
@@ -3431,7 +3445,7 @@ impl IntegrationDialogView {
                                 .text_size(px(10. * theme.scale))
                                 .text_color(theme.muted_foreground)
                                 .child(SharedString::from(
-                                    self.integration_dialog.browser_items.len().to_string(),
+                                    self.integration_dialog.browser_item_count.to_string(),
                                 )),
                         ),
                 );
@@ -3511,42 +3525,6 @@ impl IntegrationDialogView {
                 }
 
                 // Right column: items in the selected library / collection (cached across frames)
-                let browser_items_rev = self.integration_dialog.browser_items_rev;
-                let browser_items_len = self.integration_dialog.browser_items.len();
-                let browser_lib_id = self.integration_dialog.browser_loaded_library_id;
-                if self.integration_dialog.cached_browser_items_rev != browser_items_rev
-                    || self.integration_dialog.cached_browser_items_len != browser_items_len
-                    || self.integration_dialog.cached_browser_library_id != browser_lib_id
-                    || self.integration_dialog.cached_browser_col_key != selected_col_key
-                    || self.integration_dialog.cached_browser_notes_only != notes_only
-                    || self.integration_dialog.cached_browser_query != query
-                {
-                    let member_set = selected_col_key.as_deref().and_then(|k| {
-                        self.integration_dialog
-                            .browser_collection_members
-                            .get(k)
-                    });
-                    self.integration_dialog.cached_browser_matches = filter_library_items_scoped(
-                        &self.integration_dialog.browser_items,
-                        &query,
-                        notes_only,
-                        member_set,
-                    )
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                    self.integration_dialog
-                        .cached_browser_query
-                        .clone_from(&query);
-                    self.integration_dialog.cached_browser_items_rev = browser_items_rev;
-                    self.integration_dialog.cached_browser_items_len = browser_items_len;
-                    self.integration_dialog.cached_browser_library_id = browser_lib_id;
-                    self.integration_dialog
-                        .cached_browser_col_key
-                        .clone_from(&selected_col_key);
-                    self.integration_dialog.cached_browser_notes_only = notes_only;
-                }
-
                 let mut right_col = div()
                     .id("integration-library-browser-right")
                     .occlude()
@@ -3575,19 +3553,22 @@ impl IntegrationDialogView {
                             .py(px(18.))
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child(if query.trim().is_empty() {
+                            .child(if is_loading {
+                                zn_ui_theme::tr(zn_i18n::MsgId::CiteReadingLibrary)
+                            } else if query.trim().is_empty() {
                                 zn_ui_theme::tr(zn_i18n::MsgId::IntEmptyNoColItems)
                             } else {
                                 zn_ui_theme::tr(zn_i18n::MsgId::IntEmptyNoMatchSel)
                             }),
                     );
                 } else {
-                    for (idx, item) in self
+                    for (idx, found) in self
                         .integration_dialog
                         .cached_browser_matches
                         .iter()
                         .enumerate()
                     {
+                        let item = &found.item;
                         let already_added = self
                             .integration_dialog
                             .cluster
@@ -4957,7 +4938,6 @@ pub(crate) fn sort_libraries_by_cited_count(
 
 fn compute_ranked_libraries(
     st: &AppState,
-    item_library_map: &HashMap<String, i64>,
     cited_keys_from_doc: &[String],
     cluster: &[ClusterItem],
 ) -> Vec<LibraryRankEntry> {
@@ -4978,7 +4958,7 @@ fn compute_ranked_libraries(
     }
     let mut counts: HashMap<i64, usize> = HashMap::new();
     for k in cited_keys {
-        if let Some(&lib_id) = item_library_map.get(k) {
+        if let Ok(Some(lib_id)) = st.library_of_item(k) {
             *counts.entry(lib_id).or_insert(0) += 1;
         }
     }
@@ -4988,19 +4968,7 @@ fn compute_ranked_libraries(
         .filter(|lib| !lib.removed)
         .map(|lib| LibraryRankEntry {
             library_id: lib.id,
-            name: if lib.name.trim().is_empty() {
-                if lib.id == 1 {
-                    zn_ui_theme::tr(zn_i18n::MsgId::SidebarMyLibrary).to_string()
-                } else {
-                    zn_ui_theme::tf(
-                        zn_i18n::MsgId::IntGroupN,
-                        &[("id", zn_i18n::Arg::Int(lib.id))],
-                    )
-                    .to_string()
-                }
-            } else {
-                lib.name.clone()
-            },
+            name: library_name(lib),
             cited_count: counts.get(&lib.id).copied().unwrap_or(0),
         })
         .collect();
@@ -5014,30 +4982,42 @@ fn compute_ranked_libraries(
     sort_libraries_by_cited_count(&entries)
 }
 
-/// Stably reorder filtered citation search results so items from libraries with more citations
-/// in the current document appear first (`#5925`). No-op when no library has cited items.
-pub(crate) fn prioritize_items_by_library_rank<'a>(
-    items: &[&'a ItemSummary],
-    ranked_libraries: &[LibraryRankEntry],
-    item_library_map: &HashMap<String, i64>,
-) -> Vec<&'a ItemSummary> {
-    let mut out: Vec<&'a ItemSummary> = items.to_vec();
-    if !ranked_libraries.iter().any(|l| l.cited_count > 0) {
-        return out;
+fn library_name(library: &Library) -> String {
+    if !library.name.trim().is_empty() {
+        library.name.clone()
+    } else if library.id == 1 {
+        zn_ui_theme::tr(zn_i18n::MsgId::SidebarMyLibrary).to_string()
+    } else {
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::IntGroupN,
+            &[("id", zn_i18n::Arg::Int(library.id))],
+        )
+        .to_string()
     }
-    let rank_pos: HashMap<i64, usize> = ranked_libraries
+}
+
+/// The name to show with a paper that is not in the library that is open.
+pub(crate) fn other_library_name(st: &AppState, library_id: i64) -> Option<String> {
+    (library_id != st.library_id)
+        .then(|| st.libraries.iter().find(|library| library.id == library_id))
+        .flatten()
+        .map(library_name)
+}
+
+/// The first paper that is not in `cluster` yet, or just the first one.
+pub(crate) fn first_new_match(
+    matches: &[CiteMatch],
+    cluster: &[ClusterItem],
+) -> Option<ItemSummary> {
+    matches
         .iter()
-        .enumerate()
-        .map(|(idx, l)| (l.library_id, idx))
-        .collect();
-    let fallback = ranked_libraries.len();
-    out.sort_by_key(|item| {
-        item_library_map
-            .get(&item.key)
-            .and_then(|lib_id| rank_pos.get(lib_id).copied())
-            .unwrap_or(fallback)
-    });
-    out
+        .find(|found| {
+            !cluster
+                .iter()
+                .any(|cited| cited.key.as_deref() == Some(found.item.key.as_str()))
+        })
+        .or_else(|| matches.first())
+        .map(|found| found.item.clone())
 }
 
 /// Flatten `(key, name, parent_key, item_count)` collection rows into indented tree order.
@@ -5096,7 +5076,7 @@ pub(crate) fn build_collection_tree_rows(
     out
 }
 
-fn query_library_annotations(st: &AppState) -> Vec<AnnotationEntry> {
+fn query_library_annotations(db: &dyn SqlBackend) -> Vec<AnnotationEntry> {
     const SQL: &str = "SELECT \
         a.key AS ann_key, \
         a.attachment_key AS att_key, \
@@ -5111,9 +5091,8 @@ fn query_library_annotations(st: &AppState) -> Vec<AnnotationEntry> {
         JOIN items att ON att.key = a.attachment_key \
         LEFT JOIN items p ON p.key = att.parent_key \
         WHERE att.deleted = 0 AND (p.key IS NULL OR p.deleted = 0) \
-        ORDER BY a.date_modified DESC, a.key ASC \
-        LIMIT 400";
-    let Ok(rows) = st.db().query_rows(SQL, &[]) else {
+        ORDER BY a.date_modified DESC, a.key ASC";
+    let Ok(rows) = db.query_rows(SQL, &[]) else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(rows.len());
@@ -5200,12 +5179,7 @@ fn query_library_annotations(st: &AppState) -> Vec<AnnotationEntry> {
 fn query_library_browser_data(
     st: &AppState,
     library_id: i64,
-    notes_only: bool,
-) -> (
-    Vec<BrowserCollectionRow>,
-    HashMap<String, HashSet<String>>,
-    Vec<ItemSummary>,
-) {
+) -> (Vec<BrowserCollectionRow>, HashMap<String, HashSet<String>>) {
     let col_sql = format!(
         "SELECT c.key, c.name, c.parent_key, \
          (SELECT count(*) FROM collection_items ci JOIN items i ON i.key = ci.item_key \
@@ -5246,55 +5220,7 @@ fn query_library_browser_data(
         }
     }
 
-    let type_filter = if notes_only {
-        "i.item_type = 'note'"
-    } else {
-        "i.item_type NOT IN ('attachment', 'note', 'annotation')"
-    };
-    let items_sql = format!(
-        "SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added, \
-         (SELECT k.key FROM bbt_keys k WHERE k.item_key = i.key LIMIT 1) AS citekey \
-         FROM items i \
-         WHERE i.parent_key IS NULL AND i.deleted = 0 AND {type_filter} AND i.library_id = {library_id} \
-         ORDER BY i.title COLLATE NOCASE, i.key \
-         LIMIT {MAX_LIBRARY_BROWSER_ITEMS}"
-    );
-    let mut items = Vec::new();
-    if let Ok(rows) = st.db().query_rows(&items_sql, &[]) {
-        for r in rows {
-            let Some(key) = r.get_str("key").map(str::to_owned) else {
-                continue;
-            };
-            let citekey = r
-                .get_str("citekey")
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let fields = citekey.map(|ck| {
-                let mut m = serde_json::Map::new();
-                m.insert(
-                    "citationKey".to_owned(),
-                    serde_json::Value::String(ck.to_owned()),
-                );
-                m
-            });
-            items.push(ItemSummary {
-                key,
-                item_type: r.get_str("item_type").unwrap_or("journalArticle").to_owned(),
-                title: r.get_str("title").unwrap_or("").to_owned(),
-                creators_summary: r.get_str("creators_summary").unwrap_or("").to_owned(),
-                year: r.get_i64("year"),
-                publication: r.get_str("publication").map(str::to_owned),
-                date_added: r.get_str("date_added").unwrap_or("").to_owned(),
-                primary_attachment: None,
-                attachment_count: 0,
-                note_count: 0,
-                fields,
-                creators: None,
-                tags: None,
-            });
-        }
-    }
-    (collections, members, items)
+    (collections, members)
 }
 
 /// Deterministic cache signature covering style and every field affecting live preview text.
@@ -5450,77 +5376,6 @@ pub(crate) fn format_live_citation_preview(items: &[ClusterItem], style: &str) -
     } else {
         format!("({joined})")
     }
-}
-
-pub(crate) fn filter_library_items<'a>(
-    items: &'a [ItemSummary],
-    query: &str,
-    notes_only: bool,
-) -> Vec<&'a ItemSummary> {
-    filter_library_items_scoped(items, query, notes_only, None)
-}
-
-fn filter_library_items_scoped<'a>(
-    items: &'a [ItemSummary],
-    query: &str,
-    notes_only: bool,
-    member_set: Option<&HashSet<String>>,
-) -> Vec<&'a ItemSummary> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    let mut out = Vec::new();
-    for item in items {
-        if let Some(m) = member_set
-            && !m.contains(&item.key)
-        {
-            continue;
-        }
-        let ty = item.item_type.as_str();
-        if notes_only {
-            if ty != "note" {
-                continue;
-            }
-        } else if matches!(ty, "attachment" | "note" | "annotation") {
-            continue;
-        }
-
-        if !tokens.is_empty() {
-            let title_lc = item.title.to_ascii_lowercase();
-            let creators_lc = item.creators_summary.to_ascii_lowercase();
-            let year_str = item.year.map(|y| y.to_string()).unwrap_or_default();
-            let key_lc = item.key.to_ascii_lowercase();
-            let citekey_lc = item_citation_key(item)
-                .map(|c| c.to_ascii_lowercase())
-                .unwrap_or_default();
-            let pub_lc = item
-                .publication
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            let matched = tokens.iter().all(|tok| {
-                title_lc.contains(tok)
-                    || creators_lc.contains(tok)
-                    || year_str.contains(tok)
-                    || key_lc.contains(tok)
-                    || citekey_lc.contains(tok)
-                    || pub_lc.contains(tok)
-            });
-            if !matched {
-                continue;
-            }
-        }
-
-        out.push(item);
-        if out.len() >= MAX_CITATION_RESULTS {
-            break;
-        }
-    }
-    out
 }
 
 pub(crate) fn normalize_style_id(raw: &str) -> String {
@@ -6281,41 +6136,6 @@ mod tests {
     }
 
     #[test]
-    fn library_search_matches_title_author_year_and_citekey_and_caps_at_40() {
-        let mut items = vec![
-            sample_item("K1", "journalArticle", "Attention Is All You Need", "Vaswani et al.", Some(2017), Some("vaswani2017")),
-            sample_item("K2", "book", "The Art of Computer Programming", "Knuth", Some(1968), Some("knuth1968")),
-            sample_item("A1", "attachment", "vaswani2017.pdf", "", None, None),
-            sample_item("N1", "note", "Note on Vaswani", "", None, None),
-        ];
-        for i in 0..50 {
-            items.push(sample_item(
-                &format!("B{i:02}"),
-                "journalArticle",
-                &format!("Paper {i}"),
-                "Author",
-                Some(2025),
-                None,
-            ));
-        }
-
-        let by_citekey = filter_library_items(&items, "vaswani2017", false);
-        assert_eq!(by_citekey.len(), 1);
-        assert_eq!(by_citekey[0].key, "K1");
-
-        let by_year_and_author = filter_library_items(&items, "knuth 1968", false);
-        assert_eq!(by_year_and_author.len(), 1);
-        assert_eq!(by_year_and_author[0].key, "K2");
-
-        let notes = filter_library_items(&items, "vaswani", true);
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].key, "N1");
-
-        let all = filter_library_items(&items, "", false);
-        assert_eq!(all.len(), MAX_CITATION_RESULTS);
-    }
-
-    #[test]
     fn floating_dialog_window_specs_match_kind_and_prefix() {
         let (add_t, add_w, add_h) = integration_dialog_window_spec("citation", false, false);
         assert_eq!(add_t, "Zinc — Add Citation");
@@ -6436,18 +6256,6 @@ mod tests {
         // 5 cited first -> 2; then 3-way tie at 2 (alpha id=3, alpha id=4, zeta id=5);
         // then 2-way tie at 0 (My Library id=1 before Archive id=6).
         assert_eq!(ids, vec![2, 3, 4, 5, 1, 6]);
-
-        // Items prioritize according to ranked libraries while keeping relative order within a library.
-        let i_a = sample_item("KA", "journalArticle", "A", "Author", Some(2024), None);
-        let i_b = sample_item("KB", "journalArticle", "B", "Author", Some(2024), None);
-        let i_c = sample_item("KC", "journalArticle", "C", "Author", Some(2024), None);
-        let mut item_lib_map = HashMap::new();
-        item_lib_map.insert("KA".into(), 6);
-        item_lib_map.insert("KB".into(), 2);
-        item_lib_map.insert("KC".into(), 3);
-        let prioritized = prioritize_items_by_library_rank(&[&i_a, &i_b, &i_c], &sorted, &item_lib_map);
-        let keys: Vec<&str> = prioritized.iter().map(|i| i.key.as_str()).collect();
-        assert_eq!(keys, vec!["KB", "KC", "KA"]);
     }
 
     #[test]

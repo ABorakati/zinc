@@ -3126,7 +3126,8 @@
       "other": "{count} عنصر في المجموعة"
     },
     "cite.copied_paste": "تم النسخ ({count}) · Ctrl+V",
-    "cite.empty.lib_view": "لا توجد عناصر في عرض المكتبة الحالي.",
+    "cite.empty.lib_view": "لا توجد عناصر في مكتبتك بعد.",
+    "cite.reading_library": "جارٍ قراءة مكتبتك…",
     "cite.empty.matching": "لم يتم العثور على عناصر مطابقة.",
     "cite.selected_confirm": "تم تحديد {count} · Ctrl+Enter",
     "cite.top_match": "أفضل تطابق: {title}",

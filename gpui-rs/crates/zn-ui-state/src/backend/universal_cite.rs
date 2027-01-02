@@ -104,6 +104,17 @@ fn is_zinc_in_front(cx: &gpui::App) -> bool {
     cx.active_window().is_some()
 }
 
+/// Add the items of other libraries whose keys are in `texts`. Only those: a marker that names
+/// just author and year must not become ambiguous by a copy of the paper in a group.
+fn add_mentioned(items: &mut Vec<Value>, others: Vec<Value>, texts: &[&str]) {
+    items.extend(others.into_iter().filter(|item| {
+        ["key", "citationKey"]
+            .iter()
+            .filter_map(|field| item.get(*field).and_then(Value::as_str))
+            .any(|key| !key.is_empty() && texts.iter().any(|text| text.contains(key)))
+    }));
+}
+
 /// An item for [`AppState::open_cite_picker_with`].
 pub(super) fn picker_item(key: &str, data: &serde_json::Map<String, Value>, page: &str) -> Value {
     let cols = zn_db::db::keys::derive_columns(data);
@@ -736,7 +747,12 @@ impl AppState {
             kind: None,
             include_bibliography: true,
         };
-        let library_items = self.load_all_library_items_json();
+        let mut library_items = self.load_all_library_items_json();
+        add_mentioned(
+            &mut library_items,
+            self.items_of_other_libraries(),
+            &[&plain_in, html_in.unwrap_or_default()],
+        );
         let result = runtime_refresh_clipboard(
             &plain_in,
             html_in,
@@ -804,7 +820,8 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .unwrap_or(self.cite_style.as_str())
             .to_owned();
-        let library_items = self.load_all_library_items_json();
+        let mut library_items = self.load_all_library_items_json();
+        let others = self.items_of_other_libraries();
         let runtime = Arc::clone(&self.cite_runtime);
 
         cx.spawn(async move |this, cx| {
@@ -822,6 +839,11 @@ impl AppState {
                     {
                         return Ok(None);
                     }
+                    add_mentioned(
+                        &mut library_items,
+                        others,
+                        &[&plain_in, html_in.unwrap_or_default()],
+                    );
                     let opts = ScanDocumentOptions {
                         style_id,
                         locale: None,
@@ -902,15 +924,27 @@ impl AppState {
 
     /// Load all active library items as CSL-ready JSON objects with their citation keys attached.
     pub fn load_all_library_items_json(&self) -> Vec<Value> {
+        self.library_items_json(self.library_id)
+            .unwrap_or_default()
+    }
+
+    fn items_of_other_libraries(&self) -> Vec<Value> {
+        self.libraries
+            .iter()
+            .filter(|library| library.id != self.library_id)
+            .filter_map(|library| self.library_items_json(library.id))
+            .flatten()
+            .collect()
+    }
+
+    fn library_items_json(&self, library: i64) -> Option<Vec<Value>> {
         let mut opts = ListOptions {
-            library: Some(self.library_id),
+            library: Some(library),
             // Generated keys are not in an item's own data; without them `[@key]` finds nothing.
             fields: vec!["citationKey".to_owned()],
             ..Default::default()
         };
-        let summaries = super::list_all_items(&*self.db, &mut opts)
-            .map(|(items, _)| items)
-            .unwrap_or_else(|| self.items.clone());
+        let (summaries, _) = super::list_all_items(&*self.db, &mut opts)?;
 
         let mut out = Vec::with_capacity(summaries.len());
         for summary in summaries {
@@ -935,7 +969,7 @@ impl AppState {
                 out.push(Value::Object(map));
             }
         }
-        out
+        Some(out)
     }
 
     /// Preview citations detected in a Markdown or RTF document string against this library.

@@ -13,8 +13,8 @@ use gpui::{
     Styled, Window, div, px,
 };
 use zn_ui_state::{
-    AppState, CiteEngine, CitePreviewSample, ItemSummary, ToastKind, UniversalCiteFormat,
-    UniversalCiteItem, format_key_cluster, format_latex_cluster, format_pandoc_cluster,
+    AppState, CiteEngine, CiteMatch, CitePreviewSample, CiteQuery, CiteSearch, ItemSummary,
+    ToastKind, UniversalCiteFormat, UniversalCiteItem, format_key_cluster, format_latex_cluster, format_pandoc_cluster,
     format_scannable_cluster,
 };
 use zn_ui_theme::{
@@ -27,7 +27,8 @@ use super::cite_menus::{
     render_menu_row, render_style_list,
 };
 use super::integration_dialog::{
-    ClusterItem, filter_library_items, first_creator_short, item_citation_key, truncate_chars,
+    ClusterItem, first_creator_short, first_new_match, item_citation_key, other_library_name,
+    truncate_chars,
 };
 
 /// Width (logical px) of the slim right-edge pull tab handle.
@@ -784,10 +785,10 @@ pub struct EdgeCiteSidebarView {
     needs_settings_focus: bool,
     settings_open: bool,
     was_open: bool,
-    cached_query: String,
-    cached_items_rev: u64,
-    cached_items_len: usize,
-    cached_matches: Vec<ItemSummary>,
+    /// Finds papers in all libraries, for as long as the sidebar is open.
+    search: Entity<CiteSearch>,
+    cached_for: Option<(u64, String)>,
+    cached_matches: Vec<CiteMatch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -872,6 +873,9 @@ impl EdgeCiteSidebarObserveSnapshot {
     }
 }
 
+/// Papers in the list at once.
+const MAX_RESULTS: usize = 60;
+
 impl EdgeCiteSidebarView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -881,6 +885,8 @@ impl EdgeCiteSidebarView {
                 .with_font_size(12.5)
         });
         let menus = CiteMenus::new(cx);
+        let search = cx.new(|_| CiteSearch::default());
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
 
         let (initial_format, initial_open, initial_focus_on_open) = {
             let st = state.read(cx);
@@ -908,6 +914,9 @@ impl EdgeCiteSidebarView {
                     this.needs_input_focus = next.focus_on_open;
                     this.copied_flash = None;
                 }
+                if this.was_open && !next.is_open {
+                    this.search.update(cx, |search, _| search.release());
+                }
                 this.was_open = next.is_open;
                 if next != last_snapshot {
                     let should_notify = next.is_open || last_snapshot.is_open;
@@ -927,21 +936,7 @@ impl EdgeCiteSidebarView {
                 TextInputEvent::Submit(_) => {
                     let query = this.search_input.read(cx).text().to_owned();
                     if !query.trim().is_empty() || this.cluster.is_empty() {
-                        let next_match = {
-                            let st = this.state.read(cx);
-                            let filtered = filter_library_items(&st.items, &query, false);
-                            filtered
-                                .iter()
-                                .find(|item| {
-                                    !this
-                                        .cluster
-                                        .iter()
-                                        .any(|c| c.key.as_deref() == Some(item.key.as_str()))
-                                })
-                                .or_else(|| filtered.first())
-                                .copied()
-                                .cloned()
-                        };
+                        let next_match = this.top_match(&query, cx);
                         if let Some(item) = next_match {
                             this.add_library_item(&item, cx);
                             this.search_input.update(cx, |inp, cx| inp.set_text("", cx));
@@ -975,9 +970,8 @@ impl EdgeCiteSidebarView {
             needs_settings_focus: false,
             settings_open: false,
             was_open: initial_open,
-            cached_query: String::new(),
-            cached_items_rev: u64::MAX,
-            cached_items_len: usize::MAX,
+            search,
+            cached_for: None,
             cached_matches: Vec::new(),
         }
     }
@@ -1357,6 +1351,36 @@ impl EdgeCiteSidebarView {
         })
     }
 
+    /// Bring the papers of the list up to date with what is typed.
+    fn refresh_matches(&mut self, query: &str, cx: &mut Context<Self>) {
+        let state = &self.state;
+        self.search.update(cx, |search, cx| search.keep_ready(state, false, cx));
+        let search = self.search.read(cx);
+        let revision = search.revision();
+        if self
+            .cached_for
+            .as_ref()
+            .is_some_and(|(of, typed)| *of == revision && typed == query)
+        {
+            return;
+        }
+        let st = state.read(cx);
+        self.cached_matches = search.find(&CiteQuery {
+            text: query,
+            open_library: st.library_id,
+            selected: st.keys_to_cite(),
+            limit: MAX_RESULTS,
+            ..Default::default()
+        });
+        self.cached_for = Some((revision, query.to_owned()));
+    }
+
+    /// The paper that Enter adds: the best one that is not in the citation yet.
+    fn top_match(&mut self, query: &str, cx: &mut Context<Self>) -> Option<ItemSummary> {
+        self.refresh_matches(query, cx);
+        first_new_match(&self.cached_matches, &self.cluster)
+    }
+
     fn insert_cluster_or_top_match(&mut self, cx: &mut Context<Self>) {
         if !self.cluster.is_empty() {
             let items = self.cluster_universal_items();
@@ -1364,7 +1388,7 @@ impl EdgeCiteSidebarView {
             return;
         }
         if let Some(first) = self.cached_matches.first().cloned() {
-            self.insert_single_item(&first, cx);
+            self.insert_single_item(&first.item, cx);
         }
     }
 
@@ -1442,7 +1466,7 @@ impl EdgeCiteSidebarView {
             return;
         }
         if let Some(first) = self.cached_matches.first().cloned() {
-            self.copy_single_item(&first, cx);
+            self.copy_single_item(&first.item, cx);
         }
     }
 
@@ -1620,23 +1644,9 @@ impl Render for EdgeCiteSidebarView {
                 )
             } else {
                 let query = self.search_input.read(cx).text().to_owned();
+                self.refresh_matches(&query, cx);
                 let (pinned, cite_style, latex_cmd) = {
                     let st = self.state.read(cx);
-                    let items_rev = st.list_rows_revision();
-                    let items_len = st.items.len();
-                    if self.cached_items_rev != items_rev
-                        || self.cached_items_len != items_len
-                        || self.cached_query != query
-                    {
-                        self.cached_matches = filter_library_items(&st.items, &query, false)
-                            .into_iter()
-                            .take(60)
-                            .cloned()
-                            .collect();
-                        self.cached_query.clone_from(&query);
-                        self.cached_items_rev = items_rev;
-                        self.cached_items_len = items_len;
-                    }
                     (
                         st.universal_picker_pinned,
                         st.cite_style.clone(),
@@ -2194,7 +2204,9 @@ impl Render for EdgeCiteSidebarView {
                         .py(px(18.))
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(if query.trim().is_empty() {
+                        .child(if self.search.read(cx).is_loading() {
+                            zn_ui_theme::tr(zn_i18n::MsgId::CiteReadingLibrary)
+                        } else if query.trim().is_empty() {
                             zn_ui_theme::tr(zn_i18n::MsgId::CiteEmptyLibView)
                         } else {
                             zn_ui_theme::tr(zn_i18n::MsgId::CiteEmptyMatching)
@@ -2203,7 +2215,8 @@ impl Render for EdgeCiteSidebarView {
             } else {
                 let quick_hover_bg = theme.primary_soft;
                 let quick_hover_border = theme.primary_line;
-                for (idx, item) in self.cached_matches.iter().enumerate() {
+                for (idx, found) in self.cached_matches.iter().enumerate() {
+                    let item = &found.item;
                     let already_added = self
                         .cluster
                         .iter()
@@ -2218,6 +2231,7 @@ impl Render for EdgeCiteSidebarView {
                     if let Some(ck) = item_citation_key(item) {
                         meta_parts.push(format!("@{ck}"));
                     }
+                    meta_parts.extend(other_library_name(self.state.read(cx), found.library_id));
                     let meta_line = meta_parts.join(" · ");
                     let venue = item
                         .publication
@@ -2407,7 +2421,7 @@ impl Render for EdgeCiteSidebarView {
                     &[("count", zn_i18n::Arg::Int(self.cluster.len() as i64))],
                 ))
             } else if let Some(top) = self.cached_matches.first() {
-                let top_t = truncate_chars(&top.title, 24);
+                let top_t = truncate_chars(&top.item.title, 24);
                 zn_ui_theme::tf(
                     zn_i18n::MsgId::CiteTopMatch,
                     &[("title", zn_i18n::Arg::Text(&top_t))],
@@ -2501,13 +2515,7 @@ impl Render for EdgeCiteSidebarView {
                     {
                         if this.cluster.is_empty() {
                             let query = this.search_input.read(cx).text().to_owned();
-                            let next_match = {
-                                let st = this.state.read(cx);
-                                filter_library_items(&st.items, &query, false)
-                                    .first()
-                                    .copied()
-                                    .cloned()
-                            };
+                            let next_match = this.top_match(&query, cx);
                             if let Some(item) = next_match {
                                 this.add_library_item(&item, cx);
                             }

@@ -21,6 +21,8 @@ pub mod window_frame;
 pub use zn_engine_ctl::integrations::{ConnectorSetupNotice, IntegrationsStatus};
 pub use zn_services::{WatchedFileAction, WatchedFolderConfig, WatchedFoldersSettings};
 pub use zn_engine_ctl::zotero_compat::ZoteroPortState;
+pub use zn_base::traits::SqlBackend;
+pub use backend::cite_search::{CiteMatch, CiteQuery, CiteSearch};
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::{LibraryCopyRow, size_in_mb};
 pub use backend::{ChatInfo, ChatPlace, Chats};

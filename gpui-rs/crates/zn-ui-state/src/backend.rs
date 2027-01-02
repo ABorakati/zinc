@@ -92,6 +92,7 @@ use crate::types::*;
 pub mod chats;
 pub use chats::{ChatInfo, ChatPlace, Chats};
 mod cite_jobs;
+pub mod cite_search;
 mod collections_ops;
 mod filter_query;
 pub use filter_query::FILTER_QUERY_DEBOUNCE;
@@ -2114,7 +2115,8 @@ impl AppState {
         if fast_boot && !is_demo {
             state.reload_fast_first_paint_sync();
             state.init_semantic_index();
-            if let Some(first) = state.items.first().map(|i| i.key.clone()) {
+            // The citation picker on its own has no list in which somebody selected a paper.
+            if with_services && let Some(first) = state.items.first().map(|i| i.key.clone()) {
                 state.selected_keys = vec![first.clone()];
                 state.primary_selected = Some(first.clone());
                 let _span = TraceSpan::start("initial_selected_detail", "")

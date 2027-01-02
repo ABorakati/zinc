@@ -73,6 +73,8 @@ The shortcuts and the right-click commands always use the Quick Copy style and l
 
 The Citation Manager is a small search box that opens over the app you are writing in. It works with Zinc closed. Search, press `Enter` to choose one or more items, then press **Insert** to paste into your document or **Copy** (`Ctrl+Enter`) to put the citation on the clipboard. The box closes itself, and what you copied stays on the clipboard until you copy something else.
 
+The search covers My Library and your group libraries, whatever the main window shows, but not the Trash. Papers of the library that is open come first, and papers of another library show its name. Every word you type must occur in the title, the authors, the year, the citation key or the journal. Accents do not matter.
+
 If Zinc is running, press `Ctrl+Alt+K` (`Cmd+Shift+Y` on Mac), or click **Citation Manager** at the top of the Zinc window. Another click closes it. The arrow beside the button has more:
 
 - **Open with the selected papers** puts the papers you selected in the list into the Citation Manager and copies their citation.
