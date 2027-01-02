@@ -20,6 +20,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Highlights in the PDF reader (#166, @alberti42):** in some PDFs, a highlight covered the text under it when the page was small, and single letters at its edge on a larger page. Now the text stays readable.
 - **Ranges and approximate dates:** importing from CSL JSON kept only the first year of "2019–2021" and dropped "circa". Both stay now, also in citations, and so do years BC.
 - **Every date field of Zotero 11:** the original date of a reprint and the dates of patents and laws are read and written the way Zotero 11 stores them.
 - **References for other programs:** a program that asks Zinc for a reference in a style that is missing now gets a clear error, and not an empty text. The references no longer contain "(Version 0)". The colours of tags that a program sets are now the colours you see in Zinc.

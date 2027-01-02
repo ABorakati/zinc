@@ -216,7 +216,8 @@ mod native {
     /// non-isolated blended draws (such as PDF Multiply highlights) can peel and reopen them.
     enum Open {
         Clip(Fill, Affine, BezPath),
-        Group,
+        /// `layers` of the scene belong to the group. The `peeled` clips around it are closed until it ends.
+        Group { layers: usize, peeled: usize },
     }
 
     struct Encoder<'a> {
@@ -309,25 +310,7 @@ mod native {
             // PDF Multiply highlights to render as opaque fills over text). Peel contiguous
             // top clip layers, open the blended layer clipped by the outermost of them, replay
             // the remaining clips inside it, draw, then restore the peeled clips.
-            let n = self
-                .open
-                .iter()
-                .rev()
-                .take_while(|o| matches!(o, Open::Clip(..)))
-                .count();
-            let clips: Vec<(Fill, Affine, BezPath)> = self.open[self.open.len() - n..]
-                .iter()
-                .filter_map(|o| {
-                    if let Open::Clip(f, ct, p) = o {
-                        Some((*f, *ct, p.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for _ in 0..n {
-                self.scene.pop_layer();
-            }
+            let clips = self.peel_clips();
             match clips.first() {
                 Some((f, ct, p)) => self.scene.push_layer(*f, self.blend, 1.0, *ct, p),
                 None => {
@@ -351,7 +334,30 @@ mod native {
             for _ in 0..clips.len().max(1) {
                 self.scene.pop_layer();
             }
-            for (f, ct, p) in &clips {
+            self.reopen_clips(&clips);
+        }
+
+        /// The clips that are open directly around the next draw, the outermost first.
+        fn clips_around(&self, count: usize) -> Vec<(Fill, Affine, BezPath)> {
+            self.open[self.open.len() - count..]
+                .iter()
+                .filter_map(|o| match o {
+                    Open::Clip(f, ct, p) => Some((*f, *ct, p.clone())),
+                    Open::Group { .. } => None,
+                })
+                .collect()
+        }
+
+        fn peel_clips(&mut self) -> Vec<(Fill, Affine, BezPath)> {
+            let n = self.open.iter().rev().take_while(|o| matches!(o, Open::Clip(..))).count();
+            for _ in 0..n {
+                self.scene.pop_layer();
+            }
+            self.clips_around(n)
+        }
+
+        fn reopen_clips(&mut self, clips: &[(Fill, Affine, BezPath)]) {
+            for (f, ct, p) in clips {
                 self.scene.push_clip_layer(*f, *ct, p);
             }
         }
@@ -372,8 +378,8 @@ mod native {
         }
 
         fn close_remaining_layers(&mut self) {
-            while self.open.pop().is_some() {
-                self.scene.pop_layer();
+            while !self.open.is_empty() {
+                GpuSceneSink::pop_layer(self);
             }
         }
     }
@@ -461,21 +467,35 @@ mod native {
         ) {
             let blend = blend.unwrap_or_default();
             let alpha = opacity.unwrap_or(1.0);
-            match clip {
-                Some(c) => self
-                    .scene
-                    .push_layer(self.fill, blend, alpha, self.transform, c),
-                None => self
-                    .scene
-                    .push_layer(Fill::NonZero, blend, alpha, Affine::IDENTITY, &self.bounds),
+            // As in `draw`: inside a clip, a group with a blend mode would be mixed with an empty layer.
+            let mut clips = if blend == BlendMode::default() { Vec::new() } else { self.peel_clips() };
+            let peeled = clips.len();
+            clips.extend(clip.map(|c| (self.fill, self.transform, c.clone())));
+            match clips.first() {
+                Some((f, ct, p)) => self.scene.push_layer(*f, blend, alpha, *ct, p),
+                None => self.scene.push_layer(Fill::NonZero, blend, alpha, Affine::IDENTITY, &self.bounds),
             }
-            self.open.push(Open::Group);
+            let mut layers = 1;
+            if clips.len() > 1 {
+                self.reopen_clips(&clips[1..]);
+                // What is blended inside the group must not be mixed with the empty layer of one of these clips.
+                self.scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, Affine::IDENTITY, &self.bounds);
+                layers = clips.len() + 1;
+            }
+            self.open.push(Open::Group { layers, peeled });
         }
 
         fn pop_layer(&mut self) {
-            if self.open.pop().is_some() {
+            let (layers, peeled) = match self.open.pop() {
+                Some(Open::Group { layers, peeled }) => (layers, peeled),
+                Some(Open::Clip(..)) => (1, 0),
+                None => return,
+            };
+            for _ in 0..layers {
                 self.scene.pop_layer();
             }
+            let clips = self.clips_around(peeled);
+            self.reopen_clips(&clips);
         }
 
         fn mark_requires_cpu_fallback(&mut self, reason: &'static str) {
@@ -1373,6 +1393,84 @@ mod native {
         let ctx = guard.as_ref()?;
         (!ctx.stalled).then(|| ctx.adapter_summary.clone())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The layers of the scene in their order: `c` a clip, `n` a normal one, `m` a multiplied one, `.` the end of one.
+        fn layers(record: impl FnOnce(&mut dyn GpuSceneSink)) -> String {
+            let scene = GpuPageScene::build(64.0, 64.0, 1.0, [255; 4], [0, 0, 0, 255], record).scene;
+            let (encoding, mut at) = (scene.encoding(), 0);
+            let mut layers = String::new();
+            for tag in &encoding.draw_tags {
+                match tag.0 {
+                    0x49 => layers.push(match encoding.draw_data[at] {
+                        0x8003 => 'c',
+                        0x0003 => 'n',
+                        0x0103 => 'm',
+                        other => panic!("blend mode {other:#x}"),
+                    }),
+                    0x21 => layers.push('.'),
+                    _ => {}
+                }
+                at += (tag.0 >> 2 & 7) as usize;
+            }
+            layers
+        }
+
+        /// A multiplied layer must never be directly in a clip, because it would be mixed with the clip's empty layer.
+        #[test]
+        fn a_multiplied_group_closes_the_clips_around_it() {
+            let multiply = Some(BlendMode::new(Mix::Multiply, Compose::SrcOver));
+            let clip = |sink: &mut dyn GpuSceneSink, at: f64| sink.push_clip_rect(&Rect::new(at, at, 60.0, 60.0));
+            let draw = |sink: &mut dyn GpuSceneSink| sink.fill_rect(&Rect::new(0.0, 0.0, 64.0, 64.0));
+
+            let no_clip = layers(|sink| {
+                sink.push_layer(None, multiply, None);
+                draw(sink);
+                sink.pop_layer();
+            });
+            assert_eq!(no_clip, "m.");
+            let one_clip = layers(|sink| {
+                clip(sink, 10.0);
+                sink.push_layer(None, multiply, Some(0.5));
+                draw(sink);
+                sink.pop_layer();
+                sink.pop_clip();
+            });
+            assert_eq!(one_clip, "c.m.c.");
+            let blended_inside = layers(|sink| {
+                clip(sink, 10.0);
+                clip(sink, 20.0);
+                sink.push_layer(None, multiply, None);
+                draw(sink);
+                sink.set_blend_mode(multiply.unwrap());
+                draw(sink);
+                sink.pop_layer();
+                sink.pop_clip();
+                sink.pop_clip();
+            });
+            assert_eq!(blended_inside, "cc..mcnm....cc..");
+            let inside_a_normal_group = layers(|sink| {
+                clip(sink, 10.0);
+                sink.push_layer(None, None, None);
+                clip(sink, 20.0);
+                sink.push_layer(None, multiply, None);
+                sink.pop_layer();
+                sink.pop_clip();
+                sink.pop_layer();
+                sink.pop_clip();
+            });
+            assert_eq!(inside_a_normal_group, "cnc.m.c...");
+            let never_closed = layers(|sink| {
+                clip(sink, 10.0);
+                clip(sink, 20.0);
+                sink.push_layer(None, multiply, None);
+            });
+            assert_eq!(never_closed, "cc..mcn...cc..");
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1569,6 +1667,56 @@ mod tests {
         #[cfg(not(target_arch = "wasm32"))]
         assert_eq!(scene.fallback_reason(), Some("soft mask"));
         assert!(render_scene_region_bgra(&scene, 1.0, 0, 0, 128, 128).is_none());
+    }
+
+    /// The highlight is a group that is multiplied with the page, inside two clips, as some PDF programs write it.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[ignore = "opens the graphics card"]
+    fn text_stays_readable_under_a_highlight_in_a_clip() {
+        allow_pdf_gpu();
+        prewarm_pdf_gpu_renderer();
+        let start = std::time::Instant::now();
+        while !is_pdf_gpu_ready() {
+            assert!(start.elapsed().as_secs() < 60, "no graphics card that Zinc can use");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let scene = GpuPageScene::build(128.0, 128.0, 1.0, [255, 255, 255, 255], [0, 0, 0, 255], |sink| {
+            let solid = |r, g, b| PaintType::Solid(peniko::Color::from_rgba8(r, g, b, 255));
+            sink.set_paint(&solid(0, 0, 0));
+            sink.fill_rect(&Rect::new(0.0, 60.0, 128.0, 68.0)); // the text
+            sink.push_clip_rect(&Rect::new(10.0, 50.0, 118.0, 78.0));
+            sink.push_clip_rect(&Rect::new(20.0, 40.0, 128.0, 88.0));
+            let multiply = peniko::BlendMode::new(peniko::Mix::Multiply, peniko::Compose::SrcOver);
+            sink.push_layer(None, Some(multiply), None);
+            sink.set_paint(&solid(255, 255, 0));
+            sink.fill_rect(&Rect::new(0.0, 0.0, 128.0, 128.0));
+            // Multiplied inside the group: yellow and cyan are green.
+            sink.set_blend_mode(multiply);
+            sink.set_paint(&solid(0, 255, 255));
+            sink.fill_rect(&Rect::new(0.0, 75.0, 128.0, 77.0));
+            sink.set_blend_mode(peniko::BlendMode::default());
+            sink.pop_layer();
+            // The clips are still there after the group.
+            sink.set_paint(&solid(255, 0, 0));
+            sink.fill_rect(&Rect::new(0.0, 70.0, 128.0, 74.0));
+            sink.pop_clip();
+            sink.pop_clip();
+            sink.set_paint(&solid(0, 0, 255));
+            sink.fill_rect(&Rect::new(0.0, 100.0, 128.0, 104.0));
+        });
+        let (pixels, _) = render_scene_region_bgra(&scene, 1.0, 0, 0, 128, 128).expect("drawn by the graphics card");
+        let at = |x: usize, y: usize| <[u8; 4]>::try_from(&pixels[(y * 128 + x) * 4..][..4]).unwrap();
+        let (black, yellow, white) = ([0, 0, 0, 255], [0, 255, 255, 255], [255, 255, 255, 255]);
+        for x in [22, 64, 115] {
+            assert_eq!((at(x, 64), at(x, 55)), (black, yellow), "text and highlight at x = {x}");
+        }
+        for x in [22, 64, 115] {
+            assert_eq!(at(x, 76), [0, 255, 0, 255], "multiplied inside the group at x = {x}");
+        }
+        assert_eq!((at(15, 55), at(122, 55), at(64, 45), at(64, 82)), (white, white, white, white), "outside a clip");
+        assert_eq!((at(15, 72), at(64, 72)), (white, [0, 0, 255, 255]), "drawn after the group");
+        assert_eq!((at(5, 102), at(122, 102)), ([255, 0, 0, 255], [255, 0, 0, 255]), "drawn after the clips");
     }
 
     #[test]
