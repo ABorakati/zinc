@@ -292,10 +292,20 @@ pub fn parse_changelog_releases(md: &str, max_releases: usize) -> Vec<ReleaseNot
     releases
 }
 
-/// Lazily parse and cache the newest [`MAX_RECENT_RELEASES`] entries from the embedded `CHANGELOG.md`.
+/// Lazily parse and cache the newest [`MAX_RECENT_RELEASES`] releases from the embedded `CHANGELOG.md`, and what is not
+/// released yet.
 pub fn recent_release_notes() -> &'static [ReleaseNotesEntry] {
     static NOTES: OnceLock<Vec<ReleaseNotesEntry>> = OnceLock::new();
-    NOTES.get_or_init(|| parse_changelog_releases(CHANGELOG_MD, MAX_RECENT_RELEASES))
+    NOTES.get_or_init(|| recent_releases(CHANGELOG_MD))
+}
+
+/// `## [Unreleased]` does not count as a release. Otherwise its first entry would push out the oldest one, whose
+/// pictures are built in.
+fn recent_releases(md: &str) -> Vec<ReleaseNotesEntry> {
+    let mut releases = parse_changelog_releases(md, MAX_RECENT_RELEASES + 1);
+    let unreleased = releases.first().is_some_and(|entry| entry.version.eq_ignore_ascii_case("unreleased"));
+    releases.truncate(MAX_RECENT_RELEASES + usize::from(unreleased));
+    releases
 }
 
 /// Strip leading `v`/`V`, any `+<build>` stamp, and any ` (<date>)` display suffix from a release version.
@@ -460,7 +470,7 @@ mod tests {
             !releases.is_empty(),
             "embedded CHANGELOG.md must yield at least one release"
         );
-        assert!(releases.len() <= MAX_RECENT_RELEASES);
+        assert!(releases.len() <= MAX_RECENT_RELEASES + 1);
         let latest = &releases[0];
         assert!(
             !latest.version.is_empty() && !latest.groups.is_empty(),
@@ -534,6 +544,18 @@ mod tests {
             all_releases.iter().any(|r| r.version == "0.4.11"),
             "embedded CHANGELOG.md should include 0.4.11"
         );
+    }
+
+    #[test]
+    fn an_unreleased_change_pushes_no_release_out() {
+        let releases: String = (1..=9).rev().map(|n| format!("## [0.{n}.0] - 2027-01-02\n\n### Fixed\n- A.\n\n")).collect();
+        let versions = |unreleased: &str| -> Vec<String> {
+            let md = format!("# Changelog\n\n## [Unreleased]\n\n{unreleased}{releases}");
+            recent_releases(&md).into_iter().map(|entry| entry.version).collect()
+        };
+        assert_eq!(versions(""), ["0.9.0", "0.8.0", "0.7.0", "0.6.0", "0.5.0", "0.4.0"]);
+        let with_a_change = versions("### Added\n- B.\n\n");
+        assert_eq!(with_a_change, ["Unreleased", "0.9.0", "0.8.0", "0.7.0", "0.6.0", "0.5.0", "0.4.0"]);
     }
 
     /// A picture that is missing here shows on GitHub but not in Zinc, and an unused one is dead weight.
