@@ -16,6 +16,8 @@ use zn_db::files::storage::{join_rel, path_basename, path_dirname};
 use crate::import::resolve_files::md5_bytes;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::import::resolve_files::md5_reader;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::websync::service::{clear_active_part, record_active_part};
 use crate::websync::service::{
     FilesContext, ImportedAttachment, file_mtime_ms, keep_whole_pdf, percent_decode_lossy, put_file, set_attachment_path,
     record_file_base, set_file_base, set_item_file, without_outbox,
@@ -301,6 +303,7 @@ pub(super) fn upload_to_webdav(
                     let mut zip_out = opened_zip.map_err(|e| {
                         CoreError::Io(format!("could not create temporary file: {e}"))
                     })?;
+                    record_active_part(ctx.db, &tmp_zip);
                     let upload_res = (|| -> CoreResult<()> {
                         std::io::Seek::seek(&mut main_file, std::io::SeekFrom::Start(0))
                             .map_err(|e| {
@@ -367,6 +370,7 @@ pub(super) fn upload_to_webdav(
                             .upload_stream(ctx.http, &a.key, &mut zip_read, zip_len, &uploaded)
                     })();
                     let _ = ctx.fs.remove_file(&tmp_zip);
+                    clear_active_part(ctx.db);
                     upload_res?;
                     webdav.stored.borrow_mut().insert(a.key.clone());
                     true

@@ -473,10 +473,16 @@ struct FileStamp {
     size: u64,
     modified: Option<std::time::SystemTime>,
     mtime_ms: i64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn file_stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     use std::time::UNIX_EPOCH;
 
     let modified = meta.modified().ok();
@@ -488,6 +494,33 @@ fn file_stamp_from_meta(meta: &std::fs::Metadata) -> FileStamp {
         size: meta.len(),
         modified,
         mtime_ms,
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    }
+}
+
+const ACTIVE_PART_STATE_KEY: &str = "web_active_part";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn record_active_part(db: &dyn SqlBackend, path: &str) {
+    let _ = set_state(db, ACTIVE_PART_STATE_KEY, Some(path));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn clear_active_part(db: &dyn SqlBackend) {
+    let _ = set_state(db, ACTIVE_PART_STATE_KEY, None);
+}
+
+/// Removes a `.zn-part` file left behind if a previous process was killed mid-transfer.
+/// Costs a single indexed `sync_state` read (zero filesystem syscalls) when nothing was interrupted.
+fn clean_interrupted_part(db: &dyn SqlBackend, fs: &dyn FsBackend) {
+    if let Ok(Some(path)) = get_state(db, ACTIVE_PART_STATE_KEY) {
+        if path.ends_with(".zn-part") {
+            let _ = fs.remove_file(&path);
+        }
+        let _ = set_state(db, ACTIVE_PART_STATE_KEY, None);
     }
 }
 
@@ -739,6 +772,7 @@ pub fn download_one(
                 opened
                     .map_err(|e| CoreError::Io(format!("could not create temporary file: {e}")))?,
             );
+            record_active_part(ctx.db, &tmp);
             let started = std::time::Instant::now();
             let retry_budget = std::time::Duration::from_secs(1800);
             let step = (|| -> CoreResult<(String, u64)> {
@@ -814,6 +848,7 @@ pub fn download_one(
             })();
             match step {
                 Ok((md5, written)) => {
+                    clear_active_part(ctx.db);
                     if conflict_copy.is_some() {
                         return Ok(written);
                     }
@@ -823,6 +858,7 @@ pub fn download_one(
                 }
                 Err(e) => {
                     let _ = ctx.fs.remove_file(&tmp);
+                    clear_active_part(ctx.db);
                     return Err(e);
                 }
             }
@@ -980,6 +1016,7 @@ pub(super) fn without_outbox(
 }
 
 pub fn download_missing(ctx: &FilesContext<'_>, job: &mut FileJob) -> CoreResult<()> {
+    clean_interrupted_part(ctx.db, ctx.fs);
     let mut todo = missing_locally(ctx.db, ctx.fs, ref_of(ctx).id)?;
     if ctx.webdav.is_none() {
         // zotero.org gives the MD5 of every file it has. Without one, nobody has uploaded the file.
@@ -1204,7 +1241,16 @@ fn upload_file(
             }
         }
 
-        record_file_base(ctx.db, &a.key, &md5, stamp_before.mtime_ms, stamp_before.size)?;
+        // If the path was atomically replaced while we streamed the previous inode (even with the
+        // same size and mtime), clear the cached (mtime, size) so `reconcile_files` re-hashes it
+        // and uploads the replacement instead of treating the cached stamp as a match.
+        let path_changed = file_stamp(path).ok().is_none_or(|after| after != stamp_before);
+        let (base_mtime, base_size) = if path_changed {
+            (0, 0)
+        } else {
+            (stamp_before.mtime_ms, stamp_before.size)
+        };
+        record_file_base(ctx.db, &a.key, &md5, base_mtime, base_size)?;
         return without_outbox(ctx.db, || set_item_file(ctx.db, &a.key, &md5, mtime));
     }
 
@@ -1300,6 +1346,7 @@ fn uploadable(ctx: &FilesContext<'_>, a: &ImportedAttachment) -> bool {
 }
 
 pub fn upload_missing_with_report(ctx: &FilesContext<'_>) -> CoreResult<UploadReport> {
+    clean_interrupted_part(ctx.db, ctx.fs);
     let rows = ctx
         .db
         .query_rows("SELECT key FROM websync_versions WHERE type = 'item'", &[])?;
@@ -1422,6 +1469,7 @@ pub fn reconcile_files_directions(
     }
 
     ctx.client.report(SyncStep::CheckingFiles);
+    clean_interrupted_part(ctx.db, ctx.fs);
     let mut out = ReconcileResult::default();
     let todo: Vec<ImportedAttachment> = imported_attachments(ctx.db, ref_of(ctx).id)?
         .into_iter()
@@ -5118,6 +5166,238 @@ mod tests {
         http.uploads_down.store(false, Ordering::Relaxed);
         let up_next = upload_missing_with_report(&ctx).unwrap();
         assert_eq!(up_next, UploadReport { uploaded: 6, failed: 0, stopped_reason: None });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_same_size_same_mtime_replace_during_upload_is_detected_on_reconcile() {
+        struct ReplaceOnFirstUploadHttp {
+            path: std::path::PathBuf,
+            replacement: Vec<u8>,
+            replaced: AtomicBool,
+            uploaded: Mutex<Vec<Vec<u8>>>,
+        }
+        impl HttpBackend for ReplaceOnFirstUploadHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.method == "POST" && req.url.ends_with("/file") {
+                    let body_str = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+                    if body_str.contains("upload=") {
+                        return Ok(HttpResponse {
+                            status: 204,
+                            headers: BTreeMap::new(),
+                            body: Vec::new(),
+                        });
+                    }
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({
+                            "url": "https://upload.example/slot",
+                            "contentType": "application/octet-stream",
+                            "prefix": "",
+                            "suffix": "",
+                            "uploadKey": "UPKEY"
+                        }))
+                        .unwrap(),
+                    });
+                }
+                panic!("unexpected send: {} {}", req.method, req.url);
+            }
+            fn send_stream(
+                &self,
+                _req: HttpRequest,
+                body: &mut dyn std::io::Read,
+                _content_length: u64,
+            ) -> CoreResult<HttpResponse> {
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(body, &mut got)
+                    .map_err(|e| CoreError::Io(e.to_string()))?;
+                if !self.replaced.swap(true, Ordering::Relaxed) {
+                    let orig_mtime = std::fs::metadata(&self.path).unwrap().modified().unwrap();
+                    let tmp_new = self.path.with_extension("replacement");
+                    std::fs::write(&tmp_new, &self.replacement).unwrap();
+                    let f = std::fs::OpenOptions::new().write(true).open(&tmp_new).unwrap();
+                    f.set_modified(orig_mtime).unwrap();
+                    drop(f);
+                    std::fs::rename(&tmp_new, &self.path).unwrap();
+                }
+                self.uploaded.lock().unwrap().push(got);
+                Ok(HttpResponse {
+                    status: 201,
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "zn-atomic-replace-same-stamp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("storage/REP00001");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paper.pdf");
+        let v1 = b"%PDF-1.7\nV1-BODY\nstartxref\n9\n%%EOF\n";
+        let v2 = b"%PDF-1.7\nV2-BODY\nstartxref\n9\n%%EOF\n";
+        assert_eq!(v1.len(), v2.len());
+        std::fs::write(&path, v1).unwrap();
+
+        let data = json!({
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "contentType": "application/pdf",
+            "filename": "paper.pdf",
+        });
+        zn_db::db::items::create_item(
+            &db,
+            data.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            zn_db::db::items::CreateItemOptions {
+                key: Some("REP00001".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE attachments SET path = ? WHERE item_key = 'REP00001'",
+            &[SqlValue::Text(path.to_string_lossy().into_owned())],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO websync_versions(type, key, version) VALUES('item', 'REP00001', 1)",
+            &[],
+        )
+        .unwrap();
+
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(Arc::new(MemoryKeyStore::new(Some("k".to_owned())))),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let http = ReplaceOnFirstUploadHttp {
+            path: path.clone(),
+            replacement: v2.to_vec(),
+            replaced: AtomicBool::new(false),
+            uploaded: Mutex::new(Vec::new()),
+        };
+        let ctx = FilesContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &svc.client,
+            user_id: 42,
+            ref_lib: None,
+            storage_dir: svc.storage_dir(),
+            file_redirect: FileRedirect::Manual,
+            should_stop: None,
+            webdav: None,
+        };
+
+        let up = upload_missing_with_report(&ctx).unwrap();
+        assert_eq!(up.uploaded, 1);
+
+        // Even though v2 has the exact same byte size and mtime as v1, reconcile must detect the
+        // replacement inode and upload v2.
+        let rec = reconcile_files(&ctx, true).unwrap();
+        assert_eq!(rec.uploaded, 1);
+        let uploads = http.uploaded.lock().unwrap();
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].as_slice(), v1);
+        assert_eq!(uploads[1].as_slice(), v2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reconcile_cleans_up_stale_zn_part_left_by_interrupted_download() {
+        struct NoopHttp;
+        impl HttpBackend for NoopHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                panic!("unexpected HTTP request: {} {}", req.method, req.url);
+            }
+        }
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "zn-stale-part-reconcile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("storage/PART0001");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("paper.pdf");
+        let zn_part = dir.join("paper.pdf.zn-part");
+        let user_part = dir.join("paper.pdf.part");
+        let content = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\nstartxref\n9\n%%EOF\n";
+        std::fs::write(&path, content).unwrap();
+        std::fs::write(&zn_part, b"half-downloaded-before-sigkill").unwrap();
+        std::fs::write(&user_part, b"belongs-to-the-user").unwrap();
+
+        let md5 = md5_bytes(content);
+        let data = json!({
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "contentType": "application/pdf",
+            "filename": "paper.pdf",
+            "md5": md5,
+        });
+        zn_db::db::items::create_item(
+            &db,
+            data.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            zn_db::db::items::CreateItemOptions {
+                key: Some("PART0001".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE attachments SET path = ? WHERE item_key = 'PART0001'",
+            &[SqlValue::Text(path.to_string_lossy().into_owned())],
+        )
+        .unwrap();
+        // Simulate a process killed mid-download after creating the `.zn-part` file.
+        set_state(&db, ACTIVE_PART_STATE_KEY, Some(&zn_part.to_string_lossy())).unwrap();
+
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(Arc::new(MemoryKeyStore::new(Some("k".to_owned())))),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let http = NoopHttp;
+        let ctx = FilesContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &svc.client,
+            user_id: 42,
+            ref_lib: None,
+            storage_dir: svc.storage_dir(),
+            file_redirect: FileRedirect::Manual,
+            should_stop: None,
+            webdav: None,
+        };
+
+        let rec = reconcile_files(&ctx, true).unwrap();
+        assert_eq!((rec.uploaded, rec.downloaded, rec.failed), (0, 0, 0));
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+        assert!(!zn_part.exists(), "stale .zn-part must be removed on next sync");
+        assert_eq!(
+            std::fs::read(&user_part).unwrap(),
+            b"belongs-to-the-user",
+            "a user-owned .part file must survive a sync"
+        );
+        assert_eq!(get_state(&db, ACTIVE_PART_STATE_KEY).unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
