@@ -326,14 +326,13 @@ pub fn plugin_command(plugin: &str, id: &str, label: &str, default: Option<&str>
     def
 }
 
-/// The keys a plugin asks for, when it may have them without a question. They need Shift or Alt with the main
-/// shortcut key, or a function key: the others belong to the text fields, the system and Zinc's fixed keys.
+/// The keys a plugin asks for, when it may have them without a question. They need Shift with the main shortcut key, or
+/// a function key: the others belong to the text fields, the system and Zinc's fixed keys, and Ctrl+Alt is AltGr, which
+/// types characters such as "@".
 fn plugin_default(accelerator: &str) -> Option<String> {
     const FIXED: &[&str] = &[
         "ctrl-shift-z",
         "ctrl-shift-t",
-        "ctrl-alt-n",
-        "ctrl-alt-h",
         "ctrl-shift-g",
         "ctrl-shift-[",
         "ctrl-shift-]",
@@ -343,7 +342,7 @@ fn plugin_default(accelerator: &str) -> Option<String> {
     ];
     let chord = Chord::parse(&accelerator.replace('+', "-"))?;
     // Alt+F4 closes a window on Windows.
-    let free = (chord.is_function_key() && !chord.alt) || (chord.primary && (chord.shift || chord.alt));
+    let free = !chord.alt && (chord.is_function_key() || (chord.primary && chord.shift));
     let stored = chord.to_storage();
     (free && !FIXED.contains(&stored.as_str())).then_some(stored)
 }
@@ -929,7 +928,7 @@ mod tests {
     #[test]
     fn a_plugin_gets_no_keys_that_are_used_elsewhere_but_those_that_are_free_again() {
         let keys = |keys: &str| plugin_command("keys@zinc.test", "copy", "Copy", Some(keys)).defaults.to_vec();
-        for used in ["mod+shift+g", "mod+shift+[", "f2", "f3", "shift+f3", "alt+f4", "mod+k"] {
+        for used in ["mod+shift+g", "mod+shift+[", "f2", "f3", "shift+f3", "alt+f4", "mod+k", "mod+alt+q", "mod+alt+shift+s"] {
             assert!(keys(used).is_empty(), "{used}");
         }
         assert_eq!(keys("shift+f8"), ["shift-f8"]);
