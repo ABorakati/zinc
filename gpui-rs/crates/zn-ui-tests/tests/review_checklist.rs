@@ -28,7 +28,8 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::collections::list_collections;
 use zn_db::db::items::{ItemDetail, get_item_detail};
 use zn_db::db::libraries::USER_LIBRARY;
-use zn_db::files::zotmoov::base_name_for;
+use zn_db::files::name_template::DEFAULT_FILE_NAME;
+use zn_db::files::zotmoov::pattern_file_name;
 use zn_gpui_app::apply_app_shortcuts;
 use zn_ui_chrome::OverlayHostView;
 use zn_ui_itempane::ItemPaneView;
@@ -617,19 +618,9 @@ fn case_only_attachment_rename_through_app_action_preserves_file(cx: &mut TestAp
     // Compute the exact filename that Zinc's metadata-based rename rule produces for ITEM_NEJM.
     let expected_name = {
         let db = fixture.open_db().expect("open fixture db");
-        let rows = db
-            .query_rows(
-                "SELECT creators_summary, year, title FROM items WHERE key = ?",
-                &[SqlValue::Text(seed_keys::ITEM_NEJM.to_owned())],
-            )
-            .expect("query parent item metadata");
-        let row = rows.first().expect("seeded ITEM_NEJM row");
-        let stem = base_name_for(
-            row.get_str("creators_summary"),
-            row.get_i64("year"),
-            row.get_str("title"),
-        )
-        .expect("metadata base name for ITEM_NEJM");
+        let stem = pattern_file_name(&db, DEFAULT_FILE_NAME, Some(seed_keys::ITEM_NEJM), "", false)
+            .expect("query parent item metadata")
+            .expect("metadata base name for ITEM_NEJM");
         format!("{stem}.pdf")
     };
     let lower_name = expected_name.to_lowercase();

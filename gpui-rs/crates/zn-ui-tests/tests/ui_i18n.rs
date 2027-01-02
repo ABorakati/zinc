@@ -1196,8 +1196,11 @@ fn hardcoded_ui_string_guard_cannot_grow() {
         ("MATH", "Math-block technical badge"),
         // Technical syntax, pattern, and example URL placeholders
         ("#rrggbb", "Hex colour syntax placeholder"),
-        ("{%a}/{%y}", "Filename/folder token pattern example"),
-        ("{%a - }{%y}{ - %t}", "Filename token pattern example"),
+        (r#"{{ creators max="1" }}/{{ year }}"#, "Folder name template example"),
+        (
+            r#"{{ year }} {{ authors max="1" }}{{ if authorsCount > 1 }}-{{ authors max="-1" }}{{ endif }}"#,
+            "File name template example",
+        ),
         ("%h.ezproxy.example.edu/%p", "EZproxy URL template example"),
         ("https://library.example.edu/openurl/", "OpenURL example address"),
         ("https://cloud.example.com/remote.php/dav/files/ada", "WebDAV example address"),

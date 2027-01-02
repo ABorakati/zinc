@@ -1252,7 +1252,7 @@ define_messages! {
     SettingsRowAgentFolder => { key: "settings.files.agent_folder", en: "Subfolder for AI notes" },
     SettingsRowFileName => { key: "settings.files.file_name", en: "File name" },
     SettingsFilesExamplePaper => { key: "settings.files.example_paper", en: "Example paper" },
-    SettingsFilesForExample => { key: "settings.files.for_example", en: "e.g." },
+    SettingsFilesForExample => { key: "settings.files.for_example", en: "e.g.," },
     SettingsFilesNoSubfolder => { key: "settings.files.no_subfolder", en: "No subfolder" },
     SettingsFilesKeepsName => { key: "settings.files.keeps_name", en: "The file keeps its name" },
     SettingsFilesPatternNotSaved => { key: "settings.files.pattern_not_saved", en: "Not saved: {reason}", args: ["reason"] },

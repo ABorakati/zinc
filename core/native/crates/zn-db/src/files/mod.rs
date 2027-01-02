@@ -1,3 +1,4 @@
+pub mod name_template;
 pub mod pageops;
 pub mod replace;
 pub mod storage;

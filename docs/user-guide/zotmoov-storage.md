@@ -29,14 +29,76 @@ The ZotMoov setup (also reachable later with **Apply ZotMoov defaults**) sets:
 
 **Attachment storage location** is a choice between **Zinc's folder** (the built-in layout, `storage/<KEY>/` next to the library file) and **Choose folder...**. When you choose your own folder you can also set:
 
-- **File name**: the name that a file gets when you rename it from the metadata of its paper, and that new files get with **Rename new attachments from the parent item**. Empty means author, year and title, such as `Smith - 2020 - Quiet rooms.pdf`.
-- **Subfolder for papers**: sorts files into subfolders inside the storage folder. Empty means no subfolders. Patterns use ZotMoov's wildcards in braces, for example `{%a}/{%y}` for a folder per first author and then per year. Common wildcards: `%a` author, `%y` year, `%t` title, `%j` publication, `%T` item type, `%c` collection path, `%b` citation key, `%I` author initials, `%p` publisher, `%v` volume, `%e` issue, and `%Y`/`%M`/`%R` for the year/month/day the item was added. `{%b | %a}` uses the first value that is not empty, and `{-%M}` adds text only when the value exists. The settings page lists the full set. A pattern must be relative to the storage folder; absolute paths and unknown wildcards are rejected, and the result can never leave the folder.
-- **Subfolder for AI notes**: the folder that the [AI notes](mcp.md#ai-notes) of a paper get inside the folder to which you copy or move them. It uses the same wildcards. Default: `AGENTS {%a} {%y} {%t}`. When two papers give the same name, the second folder ends in `(2)`.
+- **File name**: the name that a file gets when you rename it from the metadata of its paper, and that new files get with **Rename new attachments from the parent item**. Default: authors, year and title, such as `Smith et al. - 2020 - Quiet rooms.pdf`. If you empty the field, Zinc puts the default back.
+- **Subfolder for papers**: sorts files into subfolders inside the storage folder. Empty means no subfolders. Each `/` begins a new folder, for example `{{ creators max="1" }}/{{ year }}` for a folder per first author and then per year. It must be relative to the storage folder, and the result can never leave the folder.
+- **Subfolder for AI notes**: the folder that the [AI notes](mcp.md#ai-notes) of a paper get inside the folder to which you copy or move them. Default: `AGENTS`, the first author, the year and the title. When two papers give the same name, the second folder ends in `(2)`.
+
+  See [Templates for names](#templates-for-names) for what you can write in these fields.
 
   Below each of these three patterns, Zinc shows the name that it gives to one paper of your library, also while you type. At first this is the selected paper, or the newest one when none is selected; **Change…** lets you find another one. Zinc saves a pattern when you press Enter, leave the field or quit. A pattern with a mistake is not saved, and Zinc shows what is wrong.
 - A switch for whether new files are **linked files** in that folder (like ZotMoov) or imported files kept in that folder.
 
 A linked attachment points at a file on disk instead of copying it into the library, so you can open the same folder from other programs. The related setting **Linked attachment base directory** stores linked paths relative to a folder, so they survive moving that folder; see the settings reference.
+
+## Templates for names
+
+The three fields above use the syntax of [Zotero's file name templates](https://www.zotero.org/support/file_renaming), so you can copy your template from Zotero. The default for file names is:
+
+```
+{{ firstCreator truncate="50" suffix=" - " }}{{ year suffix=" - " }}{{ title truncate="100" }}
+```
+
+A name in `{{ }}` stands for a value of the paper. Everything else stays as you write it. A value that the paper does not have leaves nothing behind, also not its prefix and suffix. Names and options are written exactly as below, with small and capital letters.
+
+| Name | What it gives |
+| --- | --- |
+| `firstCreator` | `Smith`, `Smith and Jones` or `Smith et al.` |
+| `authors`, `editors`, `creators` | The last names of all authors, all editors, or everybody. An edited book has no `authors`, and for a film they are the directors. |
+| `authorsCount`, `editorsCount`, `creatorsCount` | How many there are |
+| `year`, `title`, `publicationTitle`, `journalAbbreviation`, `volume`, `issue`, `pages`, `DOI`, … | Every field of a paper, under the name that Zotero gives it |
+| `itemType` | `journalArticle`, or `Journal Article` with `localize="true"` |
+| `citationKey` | The citation key |
+| `collectionPath` | The collection, with a folder for each collection above it. Only Zinc knows this one, and it has no options except `prefix` and `suffix`. |
+
+| Option | What it does |
+| --- | --- |
+| `prefix`, `suffix` | Text before and after the value. It is not added twice when the value already begins or ends with it. |
+| `truncate="60"` | At most 60 characters. Zinc cuts between two words, unless this takes away more than 40% of the length. |
+| `start="5"` | Leaves out the first 5 characters |
+| `case` | `upper`, `lower`, `sentence`, `title`, `hyphen`, `snake`, `camel` or `pascal` |
+| `replaceFrom`, `replaceTo` | Replaces text, with a regular expression. `regexOpts="gi"` replaces it everywhere and ignores upper and lower case. |
+| `max` (people) | `"1"` is the first one, `"3"` the first three, and `"-1"` the last one |
+| `name` (people) | `family`, `given`, `family-given` or `given-family` |
+| `initialize`, `initialize-with` (people) | Initials: `{{ authors name="given-family" initialize="given" }}` gives `A. Smith` |
+| `join`, `name-part-separator` (people) | The text between two people, and between the parts of a name |
+
+`{{ if … }}`, `{{ elseif … }}`, `{{ else }}` and `{{ endif }}` choose between parts. A condition is a name, which must not be empty, or a comparison with `==`, `!=`, `<`, `<=`, `>` or `>=`.
+
+For example, in many fields the last author leads the group. This template names the first and the last author:
+
+```
+{{ journalAbbreviation suffix=" " }}{{ year suffix=" " }}{{ volume }}{{ pages prefix="(" suffix=")" }} {{ authors max="1" }}{{ if authorsCount > 2 }}-[…]{{ endif }}{{ if authorsCount > 1 }}{{ authors max="-1" prefix="-" }}{{ endif }}
+```
+
+It gives `Phys. Rev. A 2026 114(063110) Smith-[…]-Jones.pdf`.
+
+Some parts of Zotero's syntax do not work in Zinc: `attachmentTitle`, `timeZone`, and search patterns with `(?=…)`, `(?<=…)` or `\1`. Zinc tells you when it cannot read a template.
+
+### Older patterns
+
+Before, these fields used the patterns of ZotMoov, such as `{%a}/{%y}`. They still work, but not together with `{{ }}` in one field.
+
+When a paper has no author, year, title or journal, `{%a}`, `{%y}`, `{%t}` and `{%j}` write "Unknown author", "undated", "Untitled" or "No publication". The new names write nothing. You can add such a text yourself: `{{ if year }}{{ year }}{{ else }}undated{{ endif }}`.
+
+| Old | New | What it gives |
+| --- | --- | --- |
+| `{%a}` | `{{ creators max="1" }}` | The last name of the first author, or of the first editor when there is no author |
+| `{%A}` | `{{ creators max="1" truncate="1" case="upper" }}` | The first letter of the last name of the first author |
+| `{%y}`, `{%t}` | `{{ year }}`, `{{ title }}` | The year and the title |
+| `{%j}`, `{%s}` | `{{ publicationTitle }}`, `{{ journalAbbreviation }}` | The journal and its abbreviation |
+| `{%v}`, `{%e}`, `{%f}` | `{{ volume }}`, `{{ issue }}`, `{{ pages }}` | The volume, the issue and the pages |
+| `{%b}`, `{%c}` | `{{ citationKey }}`, `{{ collectionPath }}` | The citation key and the collection |
+| `{%a - }` | `{{ creators max="1" suffix=" - " }}` | Text that is there only together with the value |
 
 ## Behaviour settings
 
@@ -49,7 +111,7 @@ These appear once a storage folder is chosen. Before that they show "Choose a st
 | File types to handle | Only these extensions go to the storage folder (others stay in the library's own storage), for example `pdf, epub, docx, djvu`. Empty means every file type. |
 | Name files from their item | Names a placed file `Author - Year - Title.ext` from its parent item. A second switch makes the attachment's title follow the new file name. Default: off for naming, on for the title following the name. |
 | Tag files in the storage folder | Attachments placed in the storage folder get a tag (default `zotmoov`), so they are easy to find. Converting one back to a stored file removes the tag. Default: off. |
-| Folder and file names | **Strip diacritics from names and folders** (e acute becomes e), and the text the `%U` wildcard stands for in subfolder patterns (default `undefined`). |
+| Folder and file names | **Strip diacritics from names and folders** (e acute becomes e), and the text that `%U` stands for in [older patterns](#older-patterns) (default `undefined`). |
 | Delete files with their items | When a linked attachment in the storage folder is deleted permanently (Delete Permanently, Empty Trash), its file is deleted too, unless another attachment uses it. Items deleted by sync never delete files. A second switch removes folders that become empty (default: on). Default for deleting files: off. |
 | Attach newest file from | A folder (for example Downloads) used by the **Attach Newest File** command. Buttons: **Choose folder...**, **Show in folder**, **Clear**. A switch asks for the file name before attaching. |
 

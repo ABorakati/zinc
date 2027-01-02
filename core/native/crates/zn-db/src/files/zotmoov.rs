@@ -8,6 +8,7 @@ use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::db::attachments::{FILE_NAME_COLUMN, is_agent_file, row_file_name};
+use crate::files::name_template;
 use crate::files::storage::{
     FileUses, FilesConfig, MoveItem, MovePlan, MoveSample, MoveSkip, MoveTarget, RelocateOptions,
     StorageView, ext_allowed, is_inside, is_windows_reserved_filename, now_iso_utc, plan_relocate,
@@ -18,7 +19,7 @@ use crate::files::storage::{MoveReport, own_storage_dir, planned_name, storage_v
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 
-pub const PATTERN_HELP: &str = "{%a} author, {%y} year, {%t} title, {%j} publication, {%T} item type, {%c} collection path, {%A} first letter of the author, {%b} citation key, {%I} author initials, {%p} publisher, {%v} volume, {%e} issue, {%Y}/{%M}/{%R} year/month/day added; use {%b | %a} for the first of several, and {-%M} to add text only when the value exists";
+pub const PATTERN_HELP: &str = r#"{{ firstCreator }}: Smith et al. {{ authors }}: all authors. {{ authors max="1" }}: the first author. {{ authors max="-1" }}: the last author. Also {{ year }}, {{ title }}, {{ journalAbbreviation }}, {{ publicationTitle }}, {{ volume }}, {{ issue }}, {{ pages }}, {{ citationKey }}, {{ collectionPath }} and every other field of a paper. Options: {{ year prefix="(" suffix=")" }}, {{ title truncate="60" }}. Conditions: {{ if authorsCount > 2 }} … {{ else }} … {{ endif }}."#;
 
 pub const TOKENS: &str = "abIFAdDLlytTjpwsvefcYmrMRU";
 const LEGACY_TOKENS: &str = "aytjTF";
@@ -34,6 +35,12 @@ fn is_legacy_token(c: char) -> bool {
 
 /// `None` when the pattern is acceptable, else an error message explaining why not.
 pub fn validate_pattern(p: &str) -> Option<String> {
+    if p.trim().starts_with(['/', '\\']) {
+        return Some("the pattern must be relative to the storage folder".to_owned());
+    }
+    if name_template::is_template(p) {
+        return name_template::mistake(p);
+    }
     if p.chars().count() > 200 {
         return Some("the pattern is too long".to_owned());
     }
@@ -57,9 +64,7 @@ pub fn validate_pattern(p: &str) -> Option<String> {
         if bytes[i] == b'%' && bytes[i + 1].is_ascii_alphabetic() {
             let tok = bytes[i + 1] as char;
             if !is_token(tok) {
-                return Some(format!(
-                    "unknown placeholder %{tok}. Available: {PATTERN_HELP}"
-                ));
+                return Some(format!("unknown placeholder %{tok}"));
             }
             i += 2;
         } else {
@@ -120,6 +125,12 @@ pub struct PatternMeta {
     /// Collection names from the top collection down to the one the item is filed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_path: Option<Vec<String>>,
+    /// "Smith", "Smith and Jones" or "Smith et al."
+    #[serde(skip)]
+    pub creators_summary: String,
+    /// All fields of the item, for [`name_template`].
+    #[serde(skip)]
+    pub data: Value,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,7 +224,7 @@ pub fn sanitize_file_name(s: &str, keep_dots: bool) -> String {
     out
 }
 
-fn truncate_word_boundary(s: &str, max: usize) -> String {
+pub(super) fn truncate_word_boundary(s: &str, max: usize) -> String {
     let count = s.chars().count();
     if count <= max {
         return s.to_owned();
@@ -226,40 +237,6 @@ fn truncate_word_boundary(s: &str, max: usize) -> String {
         }
     }
     cut.trim().to_owned()
-}
-
-/// Base file name (no extension) from parent metadata; `None` when there is nothing useful.
-///
-/// Mirrors `baseNameFor` in `core/src/maintenance/rename-files.ts`.
-pub fn base_name_for(
-    creators_summary: Option<&str>,
-    year: Option<i64>,
-    title: Option<&str>,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(cs) = creators_summary
-        && !cs.is_empty()
-    {
-        let s = truncate_word_boundary(&sanitize_file_name(cs, true), 50);
-        if !s.is_empty() {
-            parts.push(s);
-        }
-    }
-    if let Some(y) = year
-        && y != 0
-    {
-        parts.push(y.to_string());
-    }
-    if let Some(t) = title
-        && !t.is_empty()
-    {
-        let s = truncate_word_boundary(&sanitize_file_name(t, true), 100);
-        if !s.is_empty() {
-            parts.push(s);
-        }
-    }
-    let name = sanitize_file_name(&parts.join(" - "), false);
-    if name.is_empty() { None } else { Some(name) }
 }
 
 /// Base file name (no extension) from a configured file name pattern such as
@@ -275,6 +252,11 @@ pub fn pattern_file_name(
         return Ok(None);
     };
     let meta = meta_of_item(db, Some(pk), None)?;
+    if name_template::is_template(pattern) {
+        let name = sanitize_file_name(&name_template::expand(pattern, &meta), false);
+        let name = if strip_diacritics { strip_accents(&name) } else { name };
+        return Ok((!name.is_empty()).then_some(name));
+    }
     let segs = expand_pattern(
         pattern,
         &meta,
@@ -288,6 +270,12 @@ pub fn pattern_file_name(
     }
     let name = sanitize_file_name(&segs.join(" "), false);
     Ok((!name.is_empty()).then_some(name))
+}
+
+/// The file name that the settings give to a file of this paper, without extension.
+pub fn name_from_paper(db: &dyn SqlBackend, s: &StorageView, paper: Option<&str>) -> CoreResult<Option<String>> {
+    let name = |pattern: &str| pattern_file_name(db, pattern, paper, &s.undefined_str, s.strip_diacritics);
+    Ok(name(&s.file_pattern)?.or(name(name_template::DEFAULT_FILE_NAME)?))
 }
 
 fn first_upper_char(s: &str) -> String {
@@ -542,6 +530,14 @@ fn replace_segment(seg: &str, m: &PatternMeta, undef: &str) -> String {
 pub fn expand_pattern(pattern: &str, meta: &PatternMeta, opts: &PatternOptions) -> Vec<String> {
     let undef = opts.undefined_str.as_deref().unwrap_or("undefined");
     let mut out = Vec::new();
+    if name_template::is_template(pattern) {
+        let names = name_template::expand(pattern, meta);
+        out.extend(names.split(name_template::FOLDER).map(|name| clean_segment(name, 80)).filter(|name| !name.is_empty()));
+        if opts.strip_diacritics {
+            out.iter_mut().for_each(|name| *name = strip_accents(name));
+        }
+        return out;
+    }
     for seg in split_top(pattern) {
         let text = replace_segment(&seg, meta, undef);
         for piece in text.split(SEP) {
@@ -812,7 +808,7 @@ pub fn meta_of_item(
         return Ok(PatternMeta::default());
     };
     let rows = db.query_rows(
-        "SELECT item_type, title, year, publication, data, date_added FROM items WHERE key = ?",
+        "SELECT item_type, title, creators_summary, year, publication, data, date_added FROM items WHERE key = ?",
         &[SqlValue::Text(key.to_owned())],
     )?;
     let Some(row) = rows.first() else {
@@ -828,6 +824,7 @@ pub fn meta_of_item(
         title: row.get_str("title").unwrap_or("").to_owned(),
         publication: row.get_str("publication").unwrap_or("").to_owned(),
         item_type: row.get_str("item_type").unwrap_or("").to_owned(),
+        creators_summary: row.get_str("creators_summary").unwrap_or("").to_owned(),
         ..Default::default()
     };
 
@@ -929,6 +926,7 @@ pub fn meta_of_item(
         meta.added_day = Some(added[8..10].to_owned());
     }
 
+    meta.data = data_val;
     meta.collection_path = Some(collection_path_of(db, key, collection_key)?);
     Ok(meta)
 }
@@ -1308,33 +1306,7 @@ fn plan_names(
                 turn(&file.name).1
             }
             NewName::Pattern => {
-                let pattern_base = if s.file_pattern.is_empty() {
-                    None
-                } else {
-                    pattern_file_name(
-                        db,
-                        &s.file_pattern,
-                        parent_key,
-                        &s.undefined_str,
-                        s.strip_diacritics,
-                    )?
-                };
-                let base = match pattern_base {
-                    Some(base) => Some(base),
-                    None => {
-                        let rows = db.query_rows(
-                            "SELECT creators_summary, year, title FROM items WHERE key = ?",
-                            &[SqlValue::Text(parent_key.unwrap_or("").to_owned())],
-                        )?;
-                        rows.first().and_then(|p| {
-                            base_name_for(
-                                p.get_str("creators_summary"),
-                                p.get_i64("year"),
-                                p.get_str("title"),
-                            )
-                        })
-                    }
-                };
+                let base = name_from_paper(db, &s, parent_key)?;
                 let Some(base) = base else {
                     push_skip(
                         "the item has no title, author, or year to name the file from",
@@ -1984,7 +1956,7 @@ mod tests {
         let folders = [
             "AGENTS Quarles 2020 Quiet rooms",
             "AGENTS Quarles 2020 Quiet rooms (2)",
-            "AGENTS Unknown author undated Untitled",
+            "AGENTS",
         ];
 
         // They keep their name also when Zinc renames files after the paper.
@@ -2262,6 +2234,7 @@ mod tests {
             added_month: Some("03".to_owned()),
             added_day: Some("09".to_owned()),
             collection_path: Some(vec!["Radiology".to_owned(), "Sub/Folder".to_owned()]),
+            ..PatternMeta::default()
         };
 
         assert_eq!(
@@ -2423,20 +2396,6 @@ mod tests {
             Some(&["Radiology".to_owned()][..])
         );
         assert_eq!(meta_of_item(&db, None, None).unwrap().author, "");
-    }
-
-    #[test]
-    fn base_name_for_truncation_and_sanitization() {
-        assert_eq!(
-            base_name_for(
-                Some("Smith and Jones"),
-                Some(2020),
-                Some("Deep learning for radiology")
-            ),
-            Some("Smith and Jones - 2020 - Deep learning for radiology".to_owned())
-        );
-        assert_eq!(base_name_for(None, None, None), None);
-        assert_eq!(sanitize_file_name("  CON  ", false), "_CON");
     }
 
     #[test]
