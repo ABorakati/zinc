@@ -1,4 +1,4 @@
-<p align="center"><img src="gpui-ui/assets/icon.svg" width="96" alt="Zinc logo"></p>
+<p align="center"><img src="gpui-rs/assets/icon.svg" width="96" alt="Zinc logo"></p>
 
 <h1 align="center">Zinc</h1>
 
