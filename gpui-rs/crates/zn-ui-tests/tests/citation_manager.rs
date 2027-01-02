@@ -11,12 +11,18 @@ use gpui::{
 };
 use zn_engine_ctl::PendingIntegrationDialog;
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
-use zn_ui_chrome::{EDGE_CITE_SIDEBAR_W, EdgeCiteSidebarView, IntegrationDialogView, TopBarView};
+use zn_ui_chrome::{
+    EDGE_CITE_SIDEBAR_W, EdgeCiteSidebarView, IntegrationDialogView, TopBarView,
+    integration_dialog_desired_size,
+};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CitationTab, CitationWindowPlace, MenuAction,
-    PersistedPrefs, PopupMenuItem, ReaderPageSuggestion, ReaderTabInfo, UniversalCiteFormat,
+    PersistedPrefs, PopupMenuItem, ReaderPageSuggestion, ReaderTabInfo,
+    UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat,
 };
-use zn_ui_theme::{Dir, ThemeTokens, TopChromePlatform, bind_text_input_keys};
+use zn_ui_theme::{
+    ColorSchemeId, Dir, FontChoice, ThemeMode, ThemeTokens, TopChromePlatform, bind_text_input_keys,
+};
 
 fn open_state(fixture: &TempLibraryFixture, cx: &mut TestAppContext) -> Entity<AppState> {
     let app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
@@ -875,4 +881,180 @@ fn page_suggestion_never_auto_fills_and_works_in_window_sidebar_and_word_dialog(
         vcx.debug_bounds("integration-page-suggestion").is_none(),
         "edited citation with an existing page must never show a page suggestion"
     );
+}
+
+#[gpui::test]
+fn page_suggestion_keeps_footer_buttons_inside_default_window_and_fits_narrow_and_large_text(
+    cx: &mut TestAppContext,
+) {
+    let fixture = TempLibraryFixture::seeded("cite-page-suggestion-layout").unwrap();
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = open_state(&fixture, cx);
+
+    state.update(cx, |st, cx| {
+        st.set_cite_style("apa".into(), cx);
+        st.reader_tabs.push(ReaderTabInfo {
+            id: seed_keys::ATT_LANCET_PDF.into(),
+            item_key: seed_keys::ITEM_LANCET.into(),
+            title: "Patel PDF".into(),
+            file_path: None,
+            content_type: "application/pdf".into(),
+        });
+        st.select_tab(ActiveTab::Reader(seed_keys::ATT_LANCET_PDF.into()), cx);
+        st.set_reader_tab_page_label(
+            seed_keys::ATT_LANCET_PDF,
+            seed_keys::ITEM_LANCET,
+            ReaderPageSuggestion::printed("322"),
+            cx,
+        );
+        st.open_universal_cite_picker(cx);
+    });
+
+    // 1. Default Citation Manager window size (600x600): Copy and Insert buttons must stay
+    // completely inside the window even with a page suggestion visible.
+    let (win_w, win_h) = integration_dialog_desired_size(UNIVERSAL_CITE_DIALOG_KIND, true, true);
+    let (view, mut window) = open_window(&state, cx);
+    let vcx = &mut window;
+    resize(vcx, win_w, win_h);
+    type_text(vcx, "patel2026foundation");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    let chip = bounds(vcx, "integration-page-suggestion");
+    let cancel_btn = bounds(vcx, "integration-citation-cancel");
+    let copy_btn = bounds(vcx, "cite-picker-copy-btn");
+    let insert_btn = bounds(vcx, "cite-picker-insert-btn");
+    assert!(
+        cancel_btn.bottom() <= px(win_h - 4.),
+        "Cancel button clipped at bottom of default Citation Manager window: cancel_btn={cancel_btn:?}, win_h={win_h}"
+    );
+    assert!(
+        copy_btn.bottom() <= px(win_h - 4.),
+        "Copy button clipped at bottom of default Citation Manager window: copy_btn={copy_btn:?}, win_h={win_h}"
+    );
+    assert!(
+        insert_btn.bottom() <= px(win_h - 4.),
+        "Insert button clipped at bottom of default Citation Manager window: insert_btn={insert_btn:?}, win_h={win_h}"
+    );
+    // Chip must sit inside the first (Page / Locator) column on the label row, not a full-width row.
+    assert!(
+        chip.right() <= px(win_w * 0.40) && chip.size.width < px(win_w * 0.30),
+        "suggestion chip should fit compactly inside the locator column, got {chip:?}"
+    );
+
+    // At 150% text size with a file-page fallback ("PDF p. 322") in Light and Dark themes,
+    // the chip stays intact inside the locator column without pushing into Prefix.
+    state.update(vcx, |st, cx| {
+        st.set_reader_tab_page_label(
+            seed_keys::ATT_LANCET_PDF,
+            seed_keys::ITEM_LANCET,
+            ReaderPageSuggestion::file_page("322"),
+            cx,
+        );
+    });
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        vcx.update(|_, cx| {
+            cx.update_global::<ThemeTokens, _>(|theme, _| {
+                *theme = ThemeTokens::build(
+                    mode,
+                    ColorSchemeId::default(),
+                    "",
+                    FontChoice::default(),
+                    13.0,
+                );
+                theme.scale = 1.5;
+            });
+        });
+        resize(vcx, win_w, win_h);
+        let scaled_chip = bounds(vcx, "integration-page-suggestion");
+        assert!(
+            scaled_chip.right() <= px(win_w * 0.40) && scaled_chip.size.width > px(40.),
+            "150% file-page chip must fit inside locator column ({mode:?}): {scaled_chip:?}"
+        );
+    }
+    vcx.update(|_, cx| {
+        cx.update_global::<ThemeTokens, _>(|theme, _| {
+            *theme = ThemeTokens::build(
+                ThemeMode::Light,
+                ColorSchemeId::default(),
+                "",
+                FontChoice::default(),
+                13.0,
+            );
+        });
+    });
+
+    // 2. Word / LibreOffice default size (600x580): Insert Citation button stays inside window.
+    let (wp_w, wp_h) = integration_dialog_desired_size("citation", true, true);
+    state.update(vcx, |st, cx| {
+        st.open_dialog = Some(ActiveDialog::IntegrationDialog(PendingIntegrationDialog {
+            id: "wp-layout-1".into(),
+            secret: "sec".into(),
+            kind: "citation".into(),
+            payload: serde_json::json!({
+                "items": [],
+                "style": "apa"
+            }),
+        }));
+        cx.notify();
+    });
+    resize(vcx, wp_w, wp_h);
+    vcx.update(|win, cx| win.focus(&view.read(cx).input_focus_handle(cx), cx));
+    type_text(vcx, "patel2026foundation");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let wp_submit = bounds(vcx, "integration-citation-submit");
+    assert!(
+        wp_submit.bottom() <= px(wp_h - 4.),
+        "Word Insert Citation button clipped at bottom: submit={wp_submit:?}, wp_h={wp_h}"
+    );
+
+    // 3. Narrow sidebar at 150% text size with a PDF file page fallback (no printed label),
+    // in both light and dark themes: chip fits inside the sidebar without clipping.
+    const NARROW_SIDEBAR_W: f32 = 320.0;
+    state.update(cx, |st, cx| {
+        st.open_dialog = None;
+        st.set_reader_tab_page_label(
+            seed_keys::ATT_LANCET_PDF,
+            seed_keys::ITEM_LANCET,
+            ReaderPageSuggestion::file_page("2"),
+            cx,
+        );
+        st.set_edge_cite_sidebar_open(true, cx);
+    });
+    let st_side = state.clone();
+    let (sidebar, svcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st_side, cx));
+    svcx.update(|_, cx| {
+        cx.update_global::<ThemeTokens, _>(|theme, _| theme.scale = 1.5);
+    });
+    resize(svcx, NARROW_SIDEBAR_W, 720.);
+    svcx.update(|win, cx| win.focus(&sidebar.read(cx).input_focus_handle(cx), cx));
+    type_text(svcx, "patel2026foundation");
+    svcx.simulate_keystrokes("enter");
+    svcx.run_until_parked();
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        svcx.update(|_, cx| {
+            cx.update_global::<ThemeTokens, _>(|theme, _| {
+                *theme = ThemeTokens::build(
+                    mode,
+                    ColorSchemeId::default(),
+                    "",
+                    FontChoice::default(),
+                    13.0,
+                );
+                theme.scale = 1.5;
+            });
+        });
+        resize(svcx, NARROW_SIDEBAR_W, 720.);
+        let side_chip = bounds(svcx, "edge-cite-page-suggestion");
+        assert!(
+            side_chip.right() <= px(NARROW_SIDEBAR_W),
+            "sidebar chip overflowed at narrow width + 150% text ({mode:?}): {side_chip:?}"
+        );
+        assert!(
+            side_chip.size.width > px(24.),
+            "sidebar chip collapsed at narrow width + 150% text ({mode:?}): {side_chip:?}"
+        );
+    }
 }

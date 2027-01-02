@@ -1,4 +1,4 @@
-//! Open-reader page suggestion state and accessible popup row, shared by the
+//! Open-reader page suggestion state and inline label-row chip, shared by the
 //! Word/LibreOffice citation window, Zinc's Citation Manager window, and the
 //! Citation Manager sidebar.
 
@@ -9,8 +9,9 @@ use gpui::{
     ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use zn_ui_state::ReaderPageSuggestion;
-use zn_ui_theme::{LogicalStyled, ThemeTokens, WhenExt, icon, with_alpha};
+use zn_ui_theme::{LogicalStyled, ThemeTokens, WhenExt, icon};
 
+use super::cite_menus::cite_tooltip;
 use super::integration_dialog::ClusterItem;
 
 /// Tracks dismissed items and keyboard highlight state for the open-reader page suggestion.
@@ -119,9 +120,21 @@ impl PageSuggestionState {
     }
 }
 
-/// Format the localized visible and accessible label for a suggestion, clearly distinguishing
-/// a PDF's printed `/PageLabels` entry from the 1-based file page number fallback.
-pub(crate) fn suggestion_display_label(suggestion: &ReaderPageSuggestion) -> SharedString {
+/// Compact visible text inside the inline suggestion chip: bare printed page label (e.g. `"322"`)
+/// when the PDF defines `/PageLabels`, or `"PDF p. 2"` when falling back to the file page number.
+pub(crate) fn suggestion_chip_label(suggestion: &ReaderPageSuggestion) -> SharedString {
+    if suggestion.is_printed_label {
+        SharedString::from(suggestion.label.clone())
+    } else {
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::IntOpenFilePageChip,
+            &[("page", zn_i18n::Arg::Text(&suggestion.label))],
+        )
+    }
+}
+
+/// Full localized sentence used as the chip's tooltip and screen-reader `aria_label`.
+pub(crate) fn suggestion_full_label(suggestion: &ReaderPageSuggestion) -> SharedString {
     if suggestion.is_printed_label {
         zn_ui_theme::tf(
             zn_i18n::MsgId::IntUseOpenPage,
@@ -135,79 +148,110 @@ pub(crate) fn suggestion_display_label(suggestion: &ReaderPageSuggestion) -> Sha
     }
 }
 
-/// Render the accessible single-option suggestion popup below the Page / Locator field.
-pub(crate) fn render_page_suggestion_popup(
-    list_id: &'static str,
-    option_id: &'static str,
-    suggestion: &ReaderPageSuggestion,
+/// Height of the single-line label row shared by the Page / Locator field (with or without its
+/// inline suggestion chip) and its sibling Prefix / Suffix columns so no extra height is added.
+pub(crate) fn locator_label_row_height(theme: &ThemeTokens) -> f32 {
+    (18. * theme.scale).round()
+}
+
+/// Render the Page / Locator label row with an optional compact clickable suggestion chip at its
+/// trailing end. Long field labels ellipsize while the chip stays intact.
+pub(crate) fn render_locator_label_row(
+    label: SharedString,
+    label_font_size: f32,
+    chip_id: &'static str,
+    suggestion: Option<&ReaderPageSuggestion>,
     highlighted: bool,
     theme: &ThemeTokens,
     on_accept: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let label = suggestion_display_label(suggestion);
-    let hover_bg = with_alpha(theme.primary, 0.14);
-    let selected_bg = theme.primary_soft;
-
-    div()
-        .id(list_id)
-        .role(Role::ListBox)
-        .aria_label(zn_ui_theme::tr(zn_i18n::MsgId::IntA11yPageSuggestion))
+    let row_h = locator_label_row_height(theme);
+    let mut row = div()
+        .flex()
+        .flex_row_dir(theme.dir)
+        .items_center()
+        .justify_between()
+        .gap(px(4.))
         .w_full()
-        .p(px(2.))
-        .rounded(px(theme.radius_md))
-        .border_1()
-        .border_color(if highlighted {
-            theme.primary
-        } else {
-            theme.primary_line
-        })
-        .bg(theme.popover)
-        .shadow(theme.card_shadow())
+        .min_w_0()
+        .h(px(row_h))
         .child(
             div()
-                .id(option_id)
-                .debug_selector(move || option_id.to_owned())
-                .role(Role::ListBoxOption)
-                .aria_label(label.clone())
-                .aria_selected(highlighted)
-                .when(highlighted, |d| d.aria_active_descendant())
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(label_font_size * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(label),
+        );
+
+    if let Some(sug) = suggestion {
+        let chip_text = suggestion_chip_label(sug);
+        let full_text = suggestion_full_label(sug);
+        let fg = if highlighted {
+            theme.primary_foreground
+        } else {
+            theme.primary_deep
+        };
+        let bg = if highlighted {
+            theme.primary
+        } else {
+            theme.primary_soft
+        };
+        let hover_bg = if highlighted {
+            theme.primary
+        } else {
+            theme.primary_tint
+        };
+        row = row.child(
+            div()
+                .id(chip_id)
+                .debug_selector(move || chip_id.to_owned())
+                .role(Role::Button)
+                .aria_label(full_text.clone())
                 .aria_keyshortcuts("ArrowDown Enter")
+                .when(highlighted, |d| d.aria_active_descendant())
+                .tooltip(cite_tooltip(full_text))
+                .flex_none()
                 .flex()
                 .flex_row_dir(theme.dir)
                 .items_center()
-                .gap(px(6.))
-                .w_full()
-                .min_h(px(crate::grow(theme.scale, 26.)))
-                .px(px(8.))
-                .py(px(3.))
+                .gap(px(3.))
+                .h(px(row_h))
+                .px(px(5.))
                 .rounded(px(theme.radius_sm))
-                .bg(if highlighted {
-                    selected_bg
+                .border_1()
+                .border_color(if highlighted {
+                    theme.primary
                 } else {
-                    theme.popover
+                    theme.primary_line
                 })
+                .bg(bg)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(on_accept)
-                .child(icon("book-open", 12., theme.primary_deep))
+                .child(icon("book-open", (10. * theme.scale).min(14.), fg))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
+                        .flex_none()
                         .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(11.5 * theme.scale))
+                        .text_size(px(10. * theme.scale))
+                        .line_height(px(11. * theme.scale))
                         .font_weight(if highlighted {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(theme.primary_deep)
-                        .child(label),
+                        .text_color(fg)
+                        .child(chip_text),
                 ),
-        )
-        .into_any_element()
+        );
+    }
+
+    row.into_any_element()
 }
 
 #[cfg(test)]
@@ -257,14 +301,19 @@ mod tests {
     }
 
     #[test]
-    fn display_label_distinguishes_printed_label_from_pdf_file_page() {
-        let printed = suggestion_display_label(&ReaderPageSuggestion::printed("iv"));
-        let file_page = suggestion_display_label(&ReaderPageSuggestion::file_page("6"));
-        assert!(printed.contains("iv"), "printed label: {printed}");
-        assert!(file_page.contains("6"), "file page label: {file_page}");
+    fn chip_and_full_labels_distinguish_printed_label_from_pdf_file_page() {
+        let printed = ReaderPageSuggestion::printed("322");
+        let file_page = ReaderPageSuggestion::file_page("2");
+        assert_eq!(suggestion_chip_label(&printed).as_ref(), "322");
+        assert_eq!(suggestion_chip_label(&file_page).as_ref(), "PDF p. 2");
+
+        let printed_full = suggestion_full_label(&printed);
+        let file_full = suggestion_full_label(&file_page);
+        assert!(printed_full.contains("322"), "printed tooltip: {printed_full}");
+        assert!(file_full.contains("2"), "file page tooltip: {file_full}");
         assert_ne!(
-            printed.replace("iv", "{p}"),
-            file_page.replace("6", "{p}"),
+            printed_full.replace("322", "{p}"),
+            file_full.replace("2", "{p}"),
             "printed page labels and PDF file page numbers must be named differently"
         );
     }

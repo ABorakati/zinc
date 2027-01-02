@@ -31,7 +31,7 @@ use super::integration_dialog::{
     ClusterItem, first_creator_short, first_new_match, item_citation_key, other_library_name,
     truncate_chars,
 };
-use super::page_suggestion::{PageSuggestionState, render_page_suggestion_popup};
+use super::page_suggestion::{PageSuggestionState, render_locator_label_row};
 
 /// Width (logical px) of the slim right-edge pull tab handle.
 pub const EDGE_CITE_HANDLE_W: f32 = 22.0;
@@ -2319,11 +2319,12 @@ impl Render for EdgeCiteSidebarView {
                     let visible_sug = self.visible_page_suggestion(cx);
                     let sug_highlighted =
                         visible_sug.is_some() && self.page_suggestions.is_highlighted();
-                    let mut locator_block = div()
+                    let locator_block = div()
                         .flex()
                         .flex_col()
                         .gap(px(4.))
                         .w_full()
+                        .min_w_0()
                         .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                             let has_visible = this.visible_page_suggestion(cx).is_some();
                             if this.page_suggestions.handle_arrow_key(ev, has_visible) {
@@ -2331,19 +2332,11 @@ impl Render for EdgeCiteSidebarView {
                                 cx.notify();
                             }
                         }))
-                        .child(
-                            div()
-                                .text_size(px(10.5 * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .child(zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator)),
-                        )
-                        .child(self.locator_input.clone());
-                    if let Some(sug) = visible_sug {
-                        locator_block = locator_block.child(render_page_suggestion_popup(
-                            "edge-cite-page-suggestion-list",
+                        .child(render_locator_label_row(
+                            zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator),
+                            10.5,
                             "edge-cite-page-suggestion",
-                            &sug,
+                            visible_sug.as_ref(),
                             sug_highlighted,
                             &theme,
                             cx.listener(|this, _, window, cx| {
@@ -2353,8 +2346,8 @@ impl Render for EdgeCiteSidebarView {
                                     cx.notify();
                                 }
                             }),
-                        ));
-                    }
+                        ))
+                        .child(self.locator_input.clone());
                     cluster_card = cluster_card.child(locator_block);
                 }
 

@@ -89,7 +89,7 @@ In a narrow window the button shows only its symbol. To open it with Zinc closed
 
 ### Suggesting the page you are reading
 
-If a paper you add to a citation is open in Zinc's PDF reader, Zinc suggests the page on screen under the **Page / Locator** box in the Citation Manager window, the Citation Manager sidebar, and the Word and LibreOffice citation window. Zinc never inserts a page on its own:
+If a paper you add to a citation is open in Zinc's PDF reader, Zinc suggests the page on screen as a small chip beside the **Page / Locator** label in the Citation Manager window, the Citation Manager sidebar, and the Word and LibreOffice citation window. Zinc never inserts a page on its own:
 
 - When the PDF carries printed page labels (such as `iv` or `327`), Zinc suggests that label. Otherwise it suggests the file's page number and labels it clearly as the PDF file page.
 - When the same paper is open in more than one place, Zinc follows the active reader tab, the active half of a split view, and the last used window.

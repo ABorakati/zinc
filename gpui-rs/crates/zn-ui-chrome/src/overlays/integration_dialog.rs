@@ -30,7 +30,9 @@ use super::cite_menus::{
     render_menu_row,
 };
 use super::edge_cite_sidebar::render_standalone_cite_settings;
-use super::page_suggestion::{PageSuggestionState, render_page_suggestion_popup};
+use super::page_suggestion::{
+    PageSuggestionState, locator_label_row_height, render_locator_label_row,
+};
 use super::{MiniJson, dialog_description, dialog_title, parse_mini_json};
 
 /// Preferred native floating window title and initial dimensions `(title, width, height)` for an
@@ -3764,6 +3766,7 @@ impl IntegrationDialogView {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
+                .gap(px(4.))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                     let has_visible = this
                         .integration_dialog
@@ -3778,12 +3781,24 @@ impl IntegrationDialogView {
                         cx.notify();
                     }
                 }))
-                .child(labeled_mini_input(
-                    zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator).as_ref(),
-                    self.integration_dialog.locator_input.clone(),
+                .child(render_locator_label_row(
+                    zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator),
+                    11.,
+                    "integration-page-suggestion",
+                    visible_sug.as_ref(),
+                    sug_highlighted,
                     theme,
-                ));
-            let mut options_box = div()
+                    cx.listener(|this, _, window, cx| {
+                        let state = this.state.clone();
+                        if this.integration_dialog.accept_page_suggestion(&state, cx) {
+                            let fh = this.integration_dialog.locator_input.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(self.integration_dialog.locator_input.clone());
+            let options_box = div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
@@ -3811,23 +3826,6 @@ impl IntegrationDialogView {
                             theme,
                         )),
                 );
-            if let Some(sug) = visible_sug {
-                options_box = options_box.child(render_page_suggestion_popup(
-                    "integration-page-suggestion-list",
-                    "integration-page-suggestion",
-                    &sug,
-                    sug_highlighted,
-                    theme,
-                    cx.listener(|this, _, window, cx| {
-                        let state = this.state.clone();
-                        if this.integration_dialog.accept_page_suggestion(&state, cx) {
-                            let fh = this.integration_dialog.locator_input.read(cx).focus_handle(cx);
-                            window.focus(&fh, cx);
-                            cx.notify();
-                        }
-                    }),
-                ));
-            }
             col = col.child(
                 options_box.child(
                     div()
@@ -4019,6 +4017,7 @@ impl IntegrationDialogView {
                 30.,
                 theme,
             )
+            .debug_selector(|| "integration-citation-cancel".into())
             .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
         );
 
@@ -4738,10 +4737,23 @@ fn labeled_mini_input(
         .gap(px(4.))
         .child(
             div()
-                .text_size(px(11. * theme.scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(label.to_owned())),
+                .flex()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .h(px(locator_label_row_height(theme)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(label.to_owned())),
+                ),
         )
         .child(input)
 }
