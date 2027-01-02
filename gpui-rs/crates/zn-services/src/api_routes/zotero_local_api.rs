@@ -37,6 +37,10 @@ use zn_db::db::libraries::{
     assert_writable, get_library, library_by_group_id, library_of_collection, list_libraries,
     Library, LibraryType, USER_LIBRARY,
 };
+use zn_db::db::tags::{
+    clear_tag_colors_in_tx, get_tag_colors_for, normalize_tag_colors, write_tag_colors_in_tx,
+    TagColor,
+};
 use zn_db::files::storage::{
     configured_zotero_data_dir, effective_base_dir, guess_content_type, read_config,
 };
@@ -58,6 +62,11 @@ const MAX_WRITE_TOKEN_LEN: usize = 128;
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;
 const MAX_QUICK_TERMS: usize = 16;
+const MAX_WRITE_SETTINGS: usize = 50;
+const MAX_DELETE_SETTINGS: usize = 50;
+const MAX_SETTING_VALUE_CHARS: usize = 65_535;
+const SETTINGS_SYNC_HEADER: &str = "X-Zinc-Settings-Sync";
+const SETTINGS_SYNC_LOCAL_ONLY: &str = "local-only";
 const LIKE_ESCAPE: &str = "ESCAPE '\\'";
 const ANY_SKIP: &str = "('key', 'itemType', 'parentItem', 'dateAdded', 'dateModified', 'version', 'linkMode', 'contentType', 'md5', 'mtime')";
 
@@ -460,21 +469,9 @@ fn dispatch_scope(
         ["tags"] => handle_tags_list(ctx, req, scope, None),
         ["searches"] => handle_searches_list(ctx, req, scope),
         ["searches", key] => handle_search_single(ctx, req, scope, &decode_segment(key)),
-        ["deleted"] => Ok((
-            json_response(
-                200,
-                &json!({
-                    "collections": [],
-                    "items": [],
-                    "searches": [],
-                    "tags": [],
-                    "settings": []
-                }),
-            ),
-            None,
-        )),
-        ["settings"] => handle_settings_list(ctx, scope),
-        ["settings", key] => handle_setting_single(ctx, scope, &decode_segment(key)),
+        ["deleted"] => handle_deleted(ctx, req, scope),
+        ["settings"] => handle_settings_list(ctx, req, scope),
+        ["settings", key] => handle_setting_single(ctx, req, scope, &decode_segment(key)),
         ["publications", "items"] => handle_publications_items(req),
         _ => Err(CoreError::http(404, "Not found")),
     };
@@ -535,6 +532,7 @@ fn dispatch_write_scope(
         }
         ("DELETE", ["tags"]) => handle_delete_tags(ctx, req, scope, last_mod),
         ("POST", ["settings"]) => handle_post_settings(ctx, req, scope, last_mod),
+        ("DELETE", ["settings"]) => handle_delete_settings_batch(ctx, req, scope, last_mod),
         ("PUT", ["settings", key]) => {
             handle_put_setting(ctx, req, scope, &decode_segment(key))
         }
@@ -1478,14 +1476,39 @@ fn format_items_response(
                 exported,
             ))
         }
+        "bib" => {
+            let vs = validate_api_style(ctx, req)?;
+            let regular: Vec<Value> = items
+                .into_iter()
+                .filter(|it| !matches!(it.item_type.as_str(), "note" | "attachment" | "annotation"))
+                .map(|it| Value::Object(it.data))
+                .collect();
+            let (_, bib) = format_api_cite(ctx, vs, &regular, true, false)?;
+            Ok(text_response(200, "text/html; charset=utf-8", bib))
+        }
         "json" => {
             let includes = parse_includes(req);
+            let cite_style = if includes.contains("bib") || includes.contains("citation") {
+                Some(validate_api_style(ctx, req)?)
+            } else {
+                None
+            };
             let base_url = request_base_url(req);
             let ctx_maps = load_item_envelope_context(ctx, &mut items)?;
             let envelopes: Vec<Value> = items
                 .into_iter()
-                .map(|it| build_item_envelope(ctx, req, scope, &base_url, it, &ctx_maps, &includes))
-                .collect();
+                .map(|it| {
+                    build_item_envelope(
+                        ctx,
+                        scope,
+                        &base_url,
+                        it,
+                        &ctx_maps,
+                        &includes,
+                        cite_style,
+                    )
+                })
+                .collect::<CoreResult<Vec<Value>>>()?;
             Ok(json_response(200, &envelopes))
         }
         other => Err(CoreError::http(400, format!("Unsupported format: {other}"))),
@@ -1523,13 +1546,36 @@ fn format_single_item_response(
                 exported,
             ))
         }
+        "bib" => {
+            let vs = validate_api_style(ctx, req)?;
+            let regular = if matches!(item.item_type.as_str(), "note" | "attachment" | "annotation") {
+                Vec::new()
+            } else {
+                vec![Value::Object(item.data)]
+            };
+            let (_, bib) = format_api_cite(ctx, vs, &regular, true, false)?;
+            Ok(text_response(200, "text/html; charset=utf-8", bib))
+        }
         "json" => {
             let includes = parse_includes(req);
+            let cite_style = if includes.contains("bib") || includes.contains("citation") {
+                Some(validate_api_style(ctx, req)?)
+            } else {
+                None
+            };
             let base_url = request_base_url(req);
             let mut items = vec![item];
             let ctx_maps = load_item_envelope_context(ctx, &mut items)?;
             let it = items.into_iter().next().expect("single item");
-            let env = build_item_envelope(ctx, req, scope, &base_url, it, &ctx_maps, &includes);
+            let env = build_item_envelope(
+                ctx,
+                scope,
+                &base_url,
+                it,
+                &ctx_maps,
+                &includes,
+                cite_style,
+            )?;
             Ok(json_response(200, &env))
         }
         other => Err(CoreError::http(400, format!("Unsupported format: {other}"))),
@@ -1700,15 +1746,150 @@ fn load_item_envelope_context(
     })
 }
 
+fn requested_style_and_locale(req: &ApiRequest) -> CoreResult<(&str, Option<&str>)> {
+    let style = req
+        .query
+        .get("style")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("apa");
+    if style.starts_with('<') {
+        return Err(CoreError::http(400, format!("Invalid style: {style}")));
+    }
+    let locale = req
+        .query
+        .get("locale")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    Ok((style, locale))
+}
+
+#[derive(Clone, Copy)]
+struct ValidatedApiStyle<'a> {
+    style: &'a str,
+    locale: Option<&'a str>,
+    has_bibliography: bool,
+}
+
+fn validate_api_style<'a>(
+    ctx: &RouteCtx<'_>,
+    req: &'a ApiRequest,
+) -> CoreResult<ValidatedApiStyle<'a>> {
+    let (style, locale) = requested_style_and_locale(req)?;
+    let has_bibliography = ctx
+        .ui_selection
+        .cite_runtime()
+        .validate_style(style, locale)
+        .map_err(|e| CoreError::http(400, format!("Invalid style: {style} ({e})")))?;
+    Ok(ValidatedApiStyle {
+        style,
+        locale,
+        has_bibliography,
+    })
+}
+
+fn format_api_cite(
+    ctx: &RouteCtx<'_>,
+    vs: ValidatedApiStyle<'_>,
+    items: &[Value],
+    want_bib: bool,
+    want_citation: bool,
+) -> CoreResult<(String, String)> {
+    if items.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+    let rt = ctx.ui_selection.cite_runtime();
+    let engine = rt.document_engine();
+
+    // Note-only styles (e.g. Bluebook) define no `<bibliography>`. Match Zotero by
+    // falling back to an ordered list of formatted citations without a wasted batch
+    // bibliography pass when only `bib` is requested for multiple items.
+    if want_bib && !want_citation && !vs.has_bibliography && items.len() > 1 {
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            let one = rt
+                .format_items_with_locale(
+                    engine,
+                    vs.style,
+                    vs.locale,
+                    std::slice::from_ref(item),
+                    CiteOutputFormat::Html,
+                )
+                .map_err(|e| CoreError::http(400, format!("Invalid style: {} ({e})", vs.style)))?;
+            if !one.citation.trim().is_empty() {
+                entries.push(one.citation);
+            }
+        }
+        if entries.is_empty() {
+            return Err(CoreError::http(
+                400,
+                format!("Invalid style: {} (style produced no bibliography)", vs.style),
+            ));
+        }
+        return Ok((
+            String::new(),
+            format!("<ol>\n\t<li>{}</li>\n</ol>", entries.join("</li>\n\t<li>")),
+        ));
+    }
+
+    let formatted = rt
+        .format_items_with_locale(engine, vs.style, vs.locale, items, CiteOutputFormat::Html)
+        .map_err(|e| CoreError::http(400, format!("Invalid style: {} ({e})", vs.style)))?;
+
+    let cit = formatted.citation;
+    let mut bib = formatted.bibliography;
+
+    if want_bib && bib.trim().is_empty() {
+        if items.len() == 1 {
+            if !cit.trim().is_empty() {
+                bib = format!("<ol>\n\t<li>{cit}</li>\n</ol>");
+            }
+        } else {
+            let mut entries = Vec::with_capacity(items.len());
+            for item in items {
+                let one = rt
+                    .format_items_with_locale(
+                        engine,
+                        vs.style,
+                        vs.locale,
+                        std::slice::from_ref(item),
+                        CiteOutputFormat::Html,
+                    )
+                    .map_err(|e| CoreError::http(400, format!("Invalid style: {} ({e})", vs.style)))?;
+                if !one.citation.trim().is_empty() {
+                    entries.push(one.citation);
+                }
+            }
+            if !entries.is_empty() {
+                bib = format!("<ol>\n\t<li>{}</li>\n</ol>", entries.join("</li>\n\t<li>"));
+            }
+        }
+    }
+
+    if want_citation && cit.trim().is_empty() {
+        return Err(CoreError::http(
+            400,
+            format!("Invalid style: {} (style produced no citation)", vs.style),
+        ));
+    }
+    if want_bib && bib.trim().is_empty() {
+        return Err(CoreError::http(
+            400,
+            format!("Invalid style: {} (style produced no bibliography)", vs.style),
+        ));
+    }
+    Ok((cit, bib))
+}
+
 fn build_item_envelope(
     ctx: &RouteCtx<'_>,
-    req: &ApiRequest,
     scope: &LibraryScope,
     base_url: &str,
     it: ItemRow,
     maps: &EnvelopeContextMaps,
     includes: &HashSet<String>,
-) -> Value {
+    cite_style: Option<ValidatedApiStyle<'_>>,
+) -> CoreResult<Value> {
     let mut links = Map::new();
     links.insert(
         "self".to_owned(),
@@ -1783,22 +1964,19 @@ fn build_item_envelope(
             Value::Object(item_to_csl(&data_val)),
         );
     }
-    if want_citation || want_bib {
-        let style = req
-            .query
-            .get("style")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("apa");
-        let rt = ctx.ui_selection.cite_runtime();
-        let engine = rt.document_engine();
+    if (want_citation || want_bib)
+        && let Some(vs) = cite_style
+    {
         let (cit, bib) = if matches!(it.item_type.as_str(), "note" | "attachment" | "annotation") {
             (String::new(), String::new())
         } else {
-            match rt.format_items(engine, style, std::slice::from_ref(&data_val), CiteOutputFormat::Html) {
-                Ok(formatted) => (formatted.citation, formatted.bibliography),
-                Err(_) => (String::new(), String::new()),
-            }
+            format_api_cite(
+                ctx,
+                vs,
+                std::slice::from_ref(&data_val),
+                want_bib,
+                want_citation,
+            )?
         };
         if want_citation {
             env.insert("citation".to_owned(), Value::String(cit));
@@ -1810,7 +1988,7 @@ fn build_item_envelope(
 
     env.insert("data".to_owned(), data_val);
 
-    Value::Object(env)
+    Ok(Value::Object(env))
 }
 
 // -----------------------------------------------------------------------------
@@ -2041,6 +2219,13 @@ fn handle_post_items(
     let expected = parse_if_unmodified_since(req)?;
     check_version_precondition(expected, current_ver)?;
 
+    let includes = parse_includes(req);
+    let cite_style = if includes.contains("bib") || includes.contains("citation") {
+        Some(validate_api_style(ctx, req)?)
+    } else {
+        None
+    };
+
     let body = read_json_body(req)?;
     let entries: Vec<Value> = match body {
         Value::Array(arr) => arr,
@@ -2138,11 +2323,18 @@ fn handle_post_items(
             rows.push(r);
         }
 
-        let includes = parse_includes(req);
         let base_url = request_base_url(req);
         let ctx_maps = load_item_envelope_context(ctx, &mut rows)?;
         for (idx_str, it) in indices.into_iter().zip(rows) {
-            let env = build_item_envelope(ctx, req, scope, &base_url, it, &ctx_maps, &includes);
+            let env = build_item_envelope(
+                ctx,
+                scope,
+                &base_url,
+                it,
+                &ctx_maps,
+                &includes,
+                cite_style,
+            )?;
             successful.insert(idx_str, env);
         }
         body_cv
@@ -2877,14 +3069,83 @@ fn handle_delete_tags(
 }
 
 // -----------------------------------------------------------------------------
-// Synced Settings
+// Synced Settings & Deleted Feed
 // -----------------------------------------------------------------------------
 
 fn settings_meta_key(library_id: i64) -> String {
-    format!("zotero_synced_settings:{library_id}")
+    format!("zotero_synced_settings_meta:{library_id}")
 }
 
-fn load_synced_settings(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Map<String, Value>> {
+fn deleted_settings_meta_key(library_id: i64) -> String {
+    format!("zotero_deleted_settings:{library_id}")
+}
+
+fn is_zotero_item_key_8(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn is_group_scope_token(s: &str) -> bool {
+    s.strip_prefix('g')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_user_or_group_scope_token(s: &str) -> bool {
+    s == "u" || is_group_scope_token(s)
+}
+
+/// Zotero's synced-settings allowlist (so unknown names fail with 400 as in Zotero).
+fn is_allowed_zotero_setting(key: &str) -> bool {
+    if matches!(
+        key,
+        "attachmentRenameTemplate"
+            | "autoRenameFiles"
+            | "autoRenameFilesFileTypes"
+            | "feeds"
+            | "tagColors"
+            | "readerCustomThemes"
+    ) {
+        return true;
+    }
+    if let Some(rest) = key
+        .strip_prefix("lastPageIndex_")
+        .or_else(|| key.strip_prefix("lastReadAloudPosition_"))
+        && let Some((scope, item_key)) = rest.split_once('_')
+    {
+        return is_user_or_group_scope_token(scope) && is_zotero_item_key_8(item_key);
+    }
+    if let Some(rest) = key.strip_prefix("lastRead_")
+        && let Some((scope, item_key)) = rest.split_once('_')
+    {
+        return is_group_scope_token(scope) && is_zotero_item_key_8(item_key);
+    }
+    false
+}
+
+fn validate_setting_key_supported(key: &str) -> CoreResult<()> {
+    if !is_allowed_zotero_setting(key) {
+        return Err(CoreError::http(400, format!("Invalid setting '{key}'")));
+    }
+    if key != "tagColors" {
+        return Err(CoreError::http(
+            501,
+            format!(
+                "Setting '{key}' is not supported by Zinc yet and would not sync to Zotero or zotero.org"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn tag_colors_to_api_value(colors: &[TagColor]) -> Value {
+    Value::Array(
+        colors
+            .iter()
+            .map(|c| json!({ "name": c.name, "color": c.color }))
+            .collect(),
+    )
+}
+
+fn load_tracked_settings_meta(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Map<String, Value>> {
     let key = settings_meta_key(library_id);
     let rows = db.query_rows(
         "SELECT value FROM meta WHERE name = ?",
@@ -2899,52 +3160,244 @@ fn load_synced_settings(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Map<
     }
 }
 
-fn save_synced_settings(
-    db: &dyn SqlBackend,
-    library_id: i64,
-    settings: &Map<String, Value>,
-) -> CoreResult<()> {
-    let key = settings_meta_key(library_id);
-    let encoded = serde_json::to_string(settings)?;
-    db.execute(
-        "INSERT INTO meta(name, value) VALUES(?, ?)
-         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
-        &[SqlValue::Text(key), SqlValue::Text(encoded)],
+fn load_deleted_settings(db: &dyn SqlBackend, library_id: i64) -> CoreResult<BTreeMap<String, i64>> {
+    let key = deleted_settings_meta_key(library_id);
+    let rows = db.query_rows(
+        "SELECT value FROM meta WHERE name = ?",
+        &[SqlValue::Text(key)],
     )?;
-    Ok(())
+    let Some(raw) = rows.first().and_then(|r| r.get_str("value")) else {
+        return Ok(BTreeMap::new());
+    };
+    match serde_json::from_str::<BTreeMap<String, i64>>(raw) {
+        Ok(map) => Ok(map),
+        Err(_) => Ok(BTreeMap::new()),
+    }
 }
 
-fn unwrap_setting_value(v: &Value) -> Value {
-    if let Value::Object(obj) = v
-        && let Some(inner) = obj.get("value")
-        && obj.keys().all(|k| matches!(k.as_str(), "value" | "version"))
-    {
-        return inner.clone();
+/// Read-only view of Zinc's `tagColors` setting, its local-API version, deletion feed,
+/// and effective library version. Never writes to the database.
+fn read_tag_colors_state(
+    db: &dyn SqlBackend,
+    library_id: i64,
+) -> CoreResult<(Option<(Value, i64)>, BTreeMap<String, i64>, i64)> {
+    let colors = get_tag_colors_for(db, library_id)?;
+    let tracked = load_tracked_settings_meta(db, library_id)?;
+    let mut deleted = load_deleted_settings(db, library_id)?;
+    let lib_ver = library_max_version(db, library_id)?;
+
+    let prev = tracked.get("tagColors").and_then(|entry| {
+        let val = entry.get("value")?.clone();
+        let ver = entry.get("version").and_then(Value::as_i64)?;
+        Some((val, ver))
+    });
+
+    if !colors.is_empty() {
+        let cur_val = tag_colors_to_api_value(&colors);
+        return match prev {
+            Some((prev_val, prev_ver))
+                if prev_val == cur_val && !deleted.contains_key("tagColors") =>
+            {
+                Ok((Some((cur_val, prev_ver)), deleted, lib_ver.max(prev_ver)))
+            }
+            None if !deleted.contains_key("tagColors") && lib_ver > 0 => {
+                Ok((Some((cur_val, lib_ver)), deleted, lib_ver))
+            }
+            _ => {
+                let ver = lib_ver + 1;
+                deleted.remove("tagColors");
+                Ok((Some((cur_val, ver)), deleted, ver))
+            }
+        };
     }
-    v.clone()
+
+    if prev.is_some() {
+        let del_ver = lib_ver + 1;
+        deleted.insert("tagColors".to_owned(), del_ver);
+        return Ok((None, deleted, del_ver));
+    }
+    Ok((None, deleted, lib_ver))
+}
+
+fn parse_setting_write_object(key: &str, v: &Value) -> CoreResult<(Value, Option<i64>)> {
+    let Some(obj) = v.as_object() else {
+        return Err(CoreError::http(
+            400,
+            format!("Invalid property '{key}'; expected JSON setting object"),
+        ));
+    };
+    for prop in obj.keys() {
+        if prop != "value" && prop != "version" {
+            return Err(CoreError::http(400, format!("Invalid property '{prop}'")));
+        }
+    }
+    let Some(raw_val) = obj.get("value") else {
+        return Err(CoreError::http(400, "'value' property not provided"));
+    };
+    if raw_val.is_null() {
+        return Err(CoreError::http(400, "'value' property not provided"));
+    }
+    let version = match obj.get("version") {
+        None => None,
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(ver) if ver >= 0 => Some(ver),
+            _ => return Err(CoreError::http(400, "'version' must be an integer")),
+        },
+        Some(_) => return Err(CoreError::http(400, "'version' must be an integer")),
+    };
+    let char_len = match raw_val {
+        Value::String(s) => s.chars().count(),
+        other => serde_json::to_string(other)?.chars().count(),
+    };
+    if char_len > MAX_SETTING_VALUE_CHARS {
+        return Err(CoreError::http(
+            400,
+            format!("'value' cannot be longer than {MAX_SETTING_VALUE_CHARS} characters"),
+        ));
+    }
+    if key == "tagColors" {
+        let Some(arr) = raw_val.as_array() else {
+            return Err(CoreError::http(400, "'value' must be an array"));
+        };
+        if arr.is_empty() {
+            return Err(CoreError::http(400, "'value' array cannot be empty"));
+        }
+        let normalized = normalize_tag_colors(raw_val)?;
+        return Ok((tag_colors_to_api_value(&normalized), version));
+    }
+    Ok((raw_val.clone(), version))
+}
+
+fn with_settings_sync_header(mut res: ApiResponse) -> ApiResponse {
+    res.headers.insert(
+        SETTINGS_SYNC_HEADER.to_owned(),
+        SETTINGS_SYNC_LOCAL_ONLY.to_owned(),
+    );
+    res
+}
+
+fn not_modified_response(version: i64) -> ApiResponse {
+    let mut headers = BTreeMap::new();
+    headers.insert("Last-Modified-Version".to_owned(), version.to_string());
+    ApiResponse {
+        status: 304,
+        headers,
+        body: Vec::new(),
+    }
+}
+
+fn parse_since_param(req: &ApiRequest) -> CoreResult<i64> {
+    let Some(raw) = req.query.get("since") else {
+        return Ok(0);
+    };
+    let trimmed = raw.trim();
+    let val = trimmed
+        .parse::<i64>()
+        .map_err(|_| CoreError::http(400, format!("Invalid 'since' value '{raw}'")))?;
+    if val < 0 {
+        return Err(CoreError::http(400, format!("Invalid 'since' value '{raw}'")));
+    }
+    Ok(val)
+}
+
+fn parse_if_modified_since(req: &ApiRequest) -> CoreResult<Option<i64>> {
+    let Some(raw) = header(req, "if-modified-since-version") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let ver = trimmed
+        .parse::<i64>()
+        .map_err(|_| CoreError::http(400, "Invalid If-Modified-Since-Version header"))?;
+    if ver < 0 {
+        return Err(CoreError::http(400, "Invalid If-Modified-Since-Version header"));
+    }
+    Ok(Some(ver))
+}
+
+fn handle_deleted(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+) -> CoreResult<(ApiResponse, Option<usize>)> {
+    let since = parse_since_param(req)?;
+    let (_, deleted, lib_ver) = read_tag_colors_state(ctx.db, scope.library_id)?;
+    let settings: Vec<&str> = deleted
+        .iter()
+        .filter(|(_, ver)| **ver > since)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let mut res = json_response(
+        200,
+        &json!({
+            "collections": [],
+            "items": [],
+            "searches": [],
+            "tags": [],
+            "settings": settings
+        }),
+    );
+    res.headers
+        .insert("Last-Modified-Version".to_owned(), lib_ver.to_string());
+    Ok((res, None))
 }
 
 fn handle_settings_list(
     ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
     scope: &LibraryScope,
 ) -> CoreResult<(ApiResponse, Option<usize>)> {
-    let settings = load_synced_settings(ctx.db, scope.library_id)?;
-    Ok((json_response(200, &Value::Object(settings)), None))
+    let since = parse_since_param(req)?;
+    let imsv = parse_if_modified_since(req)?;
+    let (current_tc, _, lib_ver) = read_tag_colors_state(ctx.db, scope.library_id)?;
+    if let Some(v) = imsv
+        && lib_ver <= v
+    {
+        return Ok((with_settings_sync_header(not_modified_response(lib_ver)), None));
+    }
+
+    let mut out = Map::new();
+    if let Some((val, ver)) = current_tc
+        && (since == 0 || ver > since)
+    {
+        out.insert("tagColors".to_owned(), json!({ "value": val, "version": ver }));
+    }
+    let total = out.len();
+    let mut res = with_settings_sync_header(json_response(200, &Value::Object(out)));
+    res.headers
+        .insert("Last-Modified-Version".to_owned(), lib_ver.to_string());
+    Ok((res, Some(total)))
 }
 
 fn handle_setting_single(
     ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
     scope: &LibraryScope,
     key: &str,
 ) -> CoreResult<(ApiResponse, Option<usize>)> {
     if key.is_empty() {
         return Err(CoreError::http(404, "Setting not found"));
     }
-    let settings = load_synced_settings(ctx.db, scope.library_id)?;
-    let Some(val) = settings.get(key) else {
-        return Err(CoreError::http(404, "Setting not found"));
+    let imsv = parse_if_modified_since(req)?;
+    let (current_tc, _, _) = read_tag_colors_state(ctx.db, scope.library_id)?;
+    let (val, ver) = match (key, current_tc) {
+        ("tagColors", Some(entry)) => entry,
+        _ => return Err(CoreError::http(404, "Setting not found")),
     };
-    Ok((json_response(200, val), None))
+    if let Some(v) = imsv
+        && ver <= v
+    {
+        return Ok((with_settings_sync_header(not_modified_response(ver)), None));
+    }
+    let mut res = with_settings_sync_header(json_response(
+        200,
+        &json!({ "value": val, "version": ver }),
+    ));
+    res.headers
+        .insert("Last-Modified-Version".to_owned(), ver.to_string());
+    Ok((res, None))
 }
 
 fn handle_post_settings(
@@ -2954,24 +3407,69 @@ fn handle_post_settings(
     current_ver: i64,
 ) -> CoreResult<(ApiResponse, i64, Option<String>)> {
     let expected = parse_if_unmodified_since(req)?;
-    check_version_precondition(expected, current_ver)?;
-
     let body = read_json_body(req)?;
     let Some(obj) = body.as_object() else {
-        return Err(CoreError::http(400, "Body must be a JSON object"));
+        return Err(CoreError::http(400, "Uploaded data must be a JSON object"));
     };
-    if obj.keys().any(|k| k.trim().is_empty()) {
-        return Err(CoreError::http(400, "Setting key must not be empty"));
+    if obj.len() > MAX_WRITE_SETTINGS {
+        return Err(CoreError::http(
+            413,
+            format!("Cannot add more than {MAX_WRITE_SETTINGS} settings at a time"),
+        ));
     }
 
-    let mut settings = load_synced_settings(ctx.db, scope.library_id)?;
-    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    let mut parsed: Vec<(&str, Value, Option<i64>)> = Vec::with_capacity(obj.len());
     for (k, v) in obj {
-        let val = unwrap_setting_value(v);
-        settings.insert(k.clone(), json!({ "value": val, "version": new_ver }));
+        validate_setting_key_supported(k)?;
+        let (val, body_ver) = parse_setting_write_object(k, v)?;
+        parsed.push((k.as_str(), val, body_ver));
     }
-    save_synced_settings(ctx.db, scope.library_id, &settings)?;
-    Ok((no_content(), new_ver, extract_client_version(req)))
+
+    let new_ver = in_tx(ctx.db, || {
+        let (current_tc, _, lib_ver) = read_tag_colors_state(ctx.db, scope.library_id)?;
+        let effective_ver = lib_ver.max(current_ver);
+        check_version_precondition(expected, effective_ver)?;
+
+        let mut next_tag_colors: Option<Value> = None;
+        for (k, val, body_ver) in parsed {
+            if let Some(ver) = body_ver {
+                match &current_tc {
+                    None if ver > 0 => {
+                        return Err(CoreError::http(
+                            404,
+                            format!("Setting '{k}' doesn't exist (expected version {ver}; use 0 instead)"),
+                        ));
+                    }
+                    Some((_, cur_ver)) if *cur_ver != ver => {
+                        return Err(CoreError::http(
+                            412,
+                            format!(
+                                "Setting '{k}' has been modified since specified version (expected {ver}, found {cur_ver})"
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let changed = current_tc.as_ref().is_none_or(|(cur, _)| *cur != val);
+            if changed {
+                next_tag_colors = Some(val);
+            }
+        }
+
+        if let Some(val) = next_tag_colors {
+            let (_, ver) = write_tag_colors_in_tx(ctx.db, scope.library_id, &val)?;
+            Ok(ver)
+        } else {
+            Ok(effective_ver)
+        }
+    })?;
+
+    Ok((
+        with_settings_sync_header(no_content()),
+        new_ver,
+        extract_client_version(req),
+    ))
 }
 
 fn handle_put_setting(
@@ -2983,21 +3481,86 @@ fn handle_put_setting(
     if key.trim().is_empty() {
         return Err(CoreError::http(400, "Setting key must not be empty"));
     }
-    let mut settings = load_synced_settings(ctx.db, scope.library_id)?;
-    let existing_ver = settings
-        .get(key)
-        .and_then(|v| v.get("version"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let expected = parse_if_unmodified_since(req)?;
-    check_version_precondition(expected, existing_ver)?;
+    validate_setting_key_supported(key)?;
 
     let body = read_json_body(req)?;
-    let val = unwrap_setting_value(&body);
-    let new_ver = next_library_version(ctx.db, scope.library_id)?;
-    settings.insert(key.to_owned(), json!({ "value": val, "version": new_ver }));
-    save_synced_settings(ctx.db, scope.library_id, &settings)?;
-    Ok((no_content(), new_ver, extract_client_version(req)))
+    if !body.is_object() {
+        return Err(CoreError::http(400, "Uploaded data must be a JSON object"));
+    }
+    let (val, body_ver) = parse_setting_write_object(key, &body)?;
+    let header_ver = parse_if_unmodified_since(req)?;
+    if let (Some(hv), Some(bv)) = (header_ver, body_ver)
+        && hv != bv
+    {
+        return Err(CoreError::http(
+            400,
+            format!(
+                "If-Unmodified-Since-Version value does not match JSON 'version' property ({hv} != {bv})"
+            ),
+        ));
+    }
+
+    let new_ver = in_tx(ctx.db, || {
+        let (current_tc, _, lib_ver) = read_tag_colors_state(ctx.db, scope.library_id)?;
+        if let Some(hv) = header_ver {
+            match &current_tc {
+                None if hv > 0 => {
+                    return Err(CoreError::http(
+                        404,
+                        format!("Setting '{key}' doesn't exist (expected version {hv}; use 0 instead)"),
+                    ));
+                }
+                Some((_, cur_ver)) if *cur_ver > hv => {
+                    return Err(CoreError::http(
+                        412,
+                        format!(
+                            "Setting '{key}' has been modified since specified version (expected {hv}, found {cur_ver})"
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Some(bv) = body_ver {
+            match &current_tc {
+                None if bv > 0 => {
+                    return Err(CoreError::http(
+                        404,
+                        format!("Setting '{key}' doesn't exist (expected version {bv}; use 0 instead)"),
+                    ));
+                }
+                Some((_, cur_ver)) if *cur_ver != bv => {
+                    return Err(CoreError::http(
+                        412,
+                        format!(
+                            "Setting '{key}' has been modified since specified version (expected {bv}, found {cur_ver})"
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if header_ver.is_none() && body_ver.is_none() && current_tc.is_some() {
+            return Err(CoreError::http(
+                428,
+                "Either If-Unmodified-Since-Version or 'version' property must be provided for single-setting writes",
+            ));
+        }
+
+        let unchanged = current_tc.as_ref().is_some_and(|(cur, _)| *cur == val);
+        if unchanged {
+            Ok(lib_ver)
+        } else {
+            let (_, ver) = write_tag_colors_in_tx(ctx.db, scope.library_id, &val)?;
+            Ok(ver)
+        }
+    })?;
+
+    Ok((
+        with_settings_sync_header(no_content()),
+        new_ver,
+        extract_client_version(req),
+    ))
 }
 
 fn handle_delete_setting(
@@ -3009,18 +3572,72 @@ fn handle_delete_setting(
     if key.is_empty() {
         return Err(CoreError::http(404, "Setting not found"));
     }
-    let mut settings = load_synced_settings(ctx.db, scope.library_id)?;
-    let Some(existing) = settings.get(key) else {
-        return Err(CoreError::http(404, "Setting not found"));
-    };
-    let existing_ver = existing.get("version").and_then(Value::as_i64).unwrap_or(0);
+    validate_setting_key_supported(key)?;
     let expected = parse_if_unmodified_since(req)?;
-    check_version_precondition(expected, existing_ver)?;
 
-    settings.remove(key);
-    save_synced_settings(ctx.db, scope.library_id, &settings)?;
-    let new_ver = next_library_version(ctx.db, scope.library_id)?;
-    Ok((no_content(), new_ver, extract_client_version(req)))
+    let new_ver = in_tx(ctx.db, || {
+        let (current_tc, _, _) = read_tag_colors_state(ctx.db, scope.library_id)?;
+        let Some((_, existing_ver)) = current_tc else {
+            return Err(CoreError::http(404, "Setting not found"));
+        };
+        check_version_precondition(expected, existing_ver)?;
+        let (_, ver) = clear_tag_colors_in_tx(ctx.db, scope.library_id)?;
+        Ok(ver)
+    })?;
+    Ok((
+        with_settings_sync_header(no_content()),
+        new_ver,
+        extract_client_version(req),
+    ))
+}
+
+fn handle_delete_settings_batch(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    current_ver: i64,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    let expected = parse_if_unmodified_since(req)?;
+    let raw_keys = req
+        .query
+        .get("settingKey")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw_keys.is_empty() {
+        return Err(CoreError::http(400, "settingKey parameter not provided"));
+    }
+    let keys = split_unique_csv(raw_keys);
+    if keys.is_empty() {
+        return Err(CoreError::http(400, "settingKey parameter not provided"));
+    }
+    if keys.len() > MAX_DELETE_SETTINGS {
+        return Err(CoreError::http(
+            400,
+            format!("Cannot delete more than {MAX_DELETE_SETTINGS} settings at once"),
+        ));
+    }
+    for key in &keys {
+        validate_setting_key_supported(key)?;
+    }
+
+    let new_ver = in_tx(ctx.db, || {
+        let (current_tc, _, lib_ver) = read_tag_colors_state(ctx.db, scope.library_id)?;
+        let effective_ver = lib_ver.max(current_ver);
+        check_version_precondition(expected, effective_ver)?;
+        if current_tc.is_some() && keys.iter().any(|k| k == "tagColors") {
+            let (_, ver) = clear_tag_colors_in_tx(ctx.db, scope.library_id)?;
+            Ok(ver)
+        } else {
+            Ok(effective_ver)
+        }
+    })?;
+
+    Ok((
+        with_settings_sync_header(no_content()),
+        new_ver,
+        extract_client_version(req),
+    ))
 }
 
 // -----------------------------------------------------------------------------
@@ -3055,7 +3672,8 @@ fn with_zotero_headers_cv(
     }
     if let Some(ver) = last_modified_version {
         res.headers
-            .insert("Last-Modified-Version".to_owned(), ver.to_string());
+            .entry("Last-Modified-Version".to_owned())
+            .or_insert_with(|| ver.to_string());
     }
     res
 }
@@ -3619,6 +4237,7 @@ mod tests {
     use zn_db::db::items::{create_item, patch_item, CreateItemOptions};
     use zn_db::db::libraries::{upsert_group_library, GroupInfo};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_db::db::tags::set_tag_colors_for;
     use zn_search::search::fts::{rebuild_search_index, search_items, SearchOpts};
     use zn_search::searches::store::{create_saved_search, SystemClock};
 
@@ -4662,8 +5281,111 @@ mod tests {
     #[test]
     fn settings_round_trip_and_group_isolation() {
         let db = seed_db();
+        let rw_group = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 301,
+                name: "Lab Writable".into(),
+                editable: true,
+                files_editable: true,
+                version: 1,
+            },
+        )
+        .unwrap();
+        let _ro_group = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 302,
+                name: "Lab Read Only".into(),
+                editable: false,
+                files_editable: false,
+                version: 1,
+            },
+        )
+        .unwrap();
+
         with_ctx(&db, |ctx| {
-            // POST settings
+            // Unknown setting -> 400; valid Zotero setting Zinc does not own -> 501 (never fake 204).
+            let unknown_put = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/theme",
+                    &[],
+                    &[],
+                    Some(&json!({ "value": "dark" })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(unknown_put.status, 400);
+
+            let unsupported_post = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/settings",
+                    &[],
+                    &[],
+                    Some(&json!({
+                        "feeds": { "value": { "abc": {} } }
+                    })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(unsupported_post.status, 501);
+
+            let unsupported_put = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/autoRenameFiles",
+                    &[],
+                    &[],
+                    Some(&json!({ "value": true })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(unsupported_put.status, 501);
+
+            // Empty tagColors array rejected (use DELETE to clear).
+            let empty_tc = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[],
+                    Some(&json!({ "value": [] })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(empty_tc.status, 400);
+
+            // POST tagColors with non-zero version when absent -> 404.
+            let missing_ver = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/settings",
+                    &[],
+                    &[],
+                    Some(&json!({
+                        "tagColors": {
+                            "value": [{ "name": "ml", "color": "#FF6666" }],
+                            "version": 5
+                        }
+                    })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(missing_ver.status, 404);
+
+            // POST tagColors (version 0 for creation) writes through to zn-db's real tagColors owner.
             let post_s = handle(
                 ctx,
                 &req_with(
@@ -4672,8 +5394,10 @@ mod tests {
                     &[],
                     &[],
                     Some(&json!({
-                        "theme": { "value": "dark" },
-                        "fontSize": 14
+                        "tagColors": {
+                            "value": [{ "name": "ml", "color": "#FF6666" }],
+                            "version": 0
+                        }
                     })),
                 ),
                 true,
@@ -4681,57 +5405,610 @@ mod tests {
             .unwrap();
             assert_eq!(post_s.status, 204);
             assert_eq!(hdr(&post_s, "Last-Modified-Version"), Some("8"));
+            assert_eq!(hdr(&post_s, SETTINGS_SYNC_HEADER), Some(SETTINGS_SYNC_LOCAL_ONLY));
+            let db_colors = get_tag_colors_for(&db, USER_LIBRARY).unwrap();
+            assert_eq!(db_colors.len(), 1);
+            assert_eq!(db_colors[0].name, "ml");
+            assert_eq!(db_colors[0].color, "#FF6666");
 
-            // GET all & single
-            let all_s = json_body(&handle(ctx, &req("GET", "/api/users/0/settings", &[]), true).unwrap());
-            assert_eq!(all_s["theme"], json!({ "value": "dark", "version": 8 }));
-            assert_eq!(all_s["fontSize"], json!({ "value": 14, "version": 8 }));
+            // GET all, GET single, ?since filter, and If-Modified-Since-Version -> 304.
+            let all_res = handle(ctx, &req("GET", "/api/users/0/settings", &[]), true).unwrap();
+            assert_eq!(all_res.status, 200);
+            assert_eq!(hdr(&all_res, "Total-Results"), Some("1"));
+            assert_eq!(hdr(&all_res, SETTINGS_SYNC_HEADER), Some(SETTINGS_SYNC_LOCAL_ONLY));
+            assert_eq!(
+                json_body(&all_res)["tagColors"],
+                json!({ "value": [{ "name": "ml", "color": "#FF6666" }], "version": 8 })
+            );
 
-            let one_s = json_body(&handle(ctx, &req("GET", "/api/users/0/settings/theme", &[]), true).unwrap());
-            assert_eq!(one_s, json!({ "value": "dark", "version": 8 }));
+            let since_before = handle(
+                ctx,
+                &req("GET", "/api/users/0/settings", &[("since", "7")]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(hdr(&since_before, "Total-Results"), Some("1"));
+            assert!(json_body(&since_before).get("tagColors").is_some());
 
-            // PUT stale -> 412, matching -> 204
-            let stale_put = handle(
+            let since_at = handle(
+                ctx,
+                &req("GET", "/api/users/0/settings", &[("since", "8")]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(hdr(&since_at, "Total-Results"), Some("0"));
+            assert_eq!(json_body(&since_at), json!({}));
+
+            let not_mod = handle(
                 ctx,
                 &req_with(
-                    "PUT",
-                    "/api/users/0/settings/theme",
+                    "GET",
+                    "/api/users/0/settings",
                     &[],
-                    &[("If-Unmodified-Since-Version", "7")],
-                    Some(&json!({ "value": "light" })),
+                    &[("If-Modified-Since-Version", "8")],
+                    None,
                 ),
                 true,
             )
             .unwrap();
-            assert_eq!(stale_put.status, 412);
+            assert_eq!(not_mod.status, 304);
 
-            let ok_put = handle(
+            let one_s = json_body(
+                &handle(ctx, &req("GET", "/api/users/0/settings/tagColors", &[]), true).unwrap(),
+            );
+            assert_eq!(
+                one_s,
+                json!({ "value": [{ "name": "ml", "color": "#FF6666" }], "version": 8 })
+            );
+
+            // PUT existing setting without header or body version -> 428.
+            let missing_precond = handle(
                 ctx,
                 &req_with(
                     "PUT",
-                    "/api/users/0/settings/theme",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[],
+                    Some(&json!({ "value": [{ "name": "ml", "color": "#2ea8e5" }] })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(missing_precond.status, 428);
+
+            // PUT mismatched header & body versions -> 400.
+            let mismatch_put = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/tagColors",
                     &[],
                     &[("If-Unmodified-Since-Version", "8")],
-                    Some(&json!({ "value": "light" })),
+                    Some(&json!({
+                        "value": [{ "name": "ml", "color": "#2ea8e5" }],
+                        "version": 7
+                    })),
                 ),
                 true,
             )
             .unwrap();
-            assert_eq!(ok_put.status, 204);
-            assert_eq!(hdr(&ok_put, "Last-Modified-Version"), Some("9"));
-            let one_after =
-                json_body(&handle(ctx, &req("GET", "/api/users/0/settings/theme", &[]), true).unwrap());
-            assert_eq!(one_after, json!({ "value": "light", "version": 9 }));
+            assert_eq!(mismatch_put.status, 400);
 
-            // DELETE -> 204, subsequent GET -> 404
-            let del_s = handle(ctx, &req("DELETE", "/api/users/0/settings/theme", &[]), true).unwrap();
-            assert_eq!(del_s.status, 204);
+            // PUT stale header -> 412; stale body version -> 412.
+            let stale_hdr = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "7")],
+                    Some(&json!({ "value": [{ "name": "ml", "color": "#2ea8e5" }] })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale_hdr.status, 412);
+
+            let stale_body = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[],
+                    Some(&json!({
+                        "value": [{ "name": "ml", "color": "#2ea8e5" }],
+                        "version": 7
+                    })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale_body.status, 412);
+
+            // Matching future header + body version when cur_ver is lower must still fail with 412.
+            let future_both = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "99")],
+                    Some(&json!({
+                        "value": [{ "name": "ml", "color": "#2ea8e5" }],
+                        "version": 99
+                    })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(future_both.status, 412);
+            assert_eq!(hdr(&future_both, "Last-Modified-Version"), Some("8"));
+
+            // PUT with matching body version (no header) -> 204 and updates zn-db.
+            let ok_body_put = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[],
+                    Some(&json!({
+                        "value": [{ "name": "ml", "color": "#2ea8e5" }],
+                        "version": 8
+                    })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_body_put.status, 204);
+            assert_eq!(hdr(&ok_body_put, "Last-Modified-Version"), Some("9"));
+            assert_eq!(get_tag_colors_for(&db, USER_LIBRARY).unwrap()[0].color, "#2ea8e5");
+
+            // Bulk POST with stale per-setting version -> 412; matching version -> 204.
+            let stale_bulk = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/settings",
+                    &[],
+                    &[],
+                    Some(&json!({
+                        "tagColors": {
+                            "value": [{ "name": "scaling", "color": "#5fb236" }],
+                            "version": 8
+                        }
+                    })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale_bulk.status, 412);
+
+            let ok_bulk = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/settings",
+                    &[],
+                    &[],
+                    Some(&json!({
+                        "tagColors": {
+                            "value": [{ "name": "scaling", "color": "#5fb236" }],
+                            "version": 9
+                        }
+                    })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_bulk.status, 204);
+            assert_eq!(hdr(&ok_bulk, "Last-Modified-Version"), Some("10"));
+
+            // Edit tagColors directly in zn-db (other direction) -> visible via GET /settings?since=10.
+            set_tag_colors_for(
+                &db,
+                USER_LIBRARY,
+                &json!([{ "name": "ui-tag", "color": "#a28ae5" }]),
+            )
+            .unwrap();
+            let from_ui = handle(
+                ctx,
+                &req("GET", "/api/users/0/settings", &[("since", "10")]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(from_ui.status, 200);
             assert_eq!(
-                handle(ctx, &req("GET", "/api/users/0/settings/theme", &[]), true)
+                json_body(&from_ui)["tagColors"],
+                json!({ "value": [{ "name": "ui-tag", "color": "#a28ae5" }], "version": 11 })
+            );
+
+            // DELETE stale -> 412, matching -> 204, clears zn-db, appears in /deleted?since=...
+            let stale_del = handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "10")],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale_del.status, 412);
+
+            let del_s = handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "11")],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(del_s.status, 204);
+            assert_eq!(hdr(&del_s, "Last-Modified-Version"), Some("12"));
+            assert!(get_tag_colors_for(&db, USER_LIBRARY).unwrap().is_empty());
+            assert_eq!(
+                handle(ctx, &req("GET", "/api/users/0/settings/tagColors", &[]), true)
                     .unwrap()
                     .status,
                 404
             );
+
+            let del_feed = json_body(
+                &handle(ctx, &req("GET", "/api/users/0/deleted", &[("since", "11")]), true)
+                    .unwrap(),
+            );
+            assert_eq!(del_feed["settings"], json!(["tagColors"]));
+            let del_feed_after = json_body(
+                &handle(ctx, &req("GET", "/api/users/0/deleted", &[("since", "12")]), true)
+                    .unwrap(),
+            );
+            assert_eq!(del_feed_after["settings"], json!([]));
+
+            // Re-creating tagColors via zn-db after deletion at v12 bumps to v13 so ?since=12 and
+            // If-Modified-Since-Version: 12 both see it, and clearing via zn-db bumps to v14 so
+            // 404 reports Last-Modified-Version: 14 without GET mutating meta.
+            set_tag_colors_for(
+                &db,
+                USER_LIBRARY,
+                &json!([{ "name": "reborn", "color": "#44aa88" }]),
+            )
+            .unwrap();
+            let reborn_since = handle(
+                ctx,
+                &req("GET", "/api/users/0/settings", &[("since", "12")]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(reborn_since.status, 200);
+            assert_eq!(
+                json_body(&reborn_since)["tagColors"],
+                json!({ "value": [{ "name": "reborn", "color": "#44aa88" }], "version": 13 })
+            );
+            let reborn_imsv = handle(
+                ctx,
+                &req_with(
+                    "GET",
+                    "/api/users/0/settings",
+                    &[],
+                    &[("If-Modified-Since-Version", "12")],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(reborn_imsv.status, 200);
+            assert_eq!(hdr(&reborn_imsv, "Last-Modified-Version"), Some("13"));
+
+            set_tag_colors_for(&db, USER_LIBRARY, &json!([])).unwrap();
+            let after_ui_clear = handle(
+                ctx,
+                &req("GET", "/api/users/0/settings/tagColors", &[]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(after_ui_clear.status, 404);
+            assert_eq!(hdr(&after_ui_clear, "Last-Modified-Version"), Some("14"));
+            let del_after_ui_clear = json_body(
+                &handle(ctx, &req("GET", "/api/users/0/deleted", &[("since", "13")]), true)
+                    .unwrap(),
+            );
+            assert_eq!(del_after_ui_clear["settings"], json!(["tagColors"]));
+
+            // Bulk DELETE /settings?settingKey=tagColors (re-create first) + auth check + stale check.
+            let recreate = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/tagColors",
+                    &[],
+                    &[],
+                    Some(&json!({ "value": [{ "name": "again", "color": "#112233" }] })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(recreate.status, 204);
+            let ver_after_recreate = hdr(&recreate, "Last-Modified-Version").unwrap().to_owned();
+
+            // Without Zotero-Server-ID / API key, bulk DELETE is refused (428 / 401).
+            let no_sid = super::handle(
+                ctx,
+                &req("DELETE", "/api/users/0/settings", &[("settingKey", "tagColors")]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(no_sid.status, 428);
+
+            let sid = server_id(ctx.db, ctx.ui_selection).unwrap();
+            let no_key = super::handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/settings",
+                    &[("settingKey", "tagColors")],
+                    &[("Zotero-Server-ID", &sid)],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(no_key.status, 401);
+
+            let stale_bulk_del = handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/settings",
+                    &[("settingKey", "tagColors")],
+                    &[("If-Unmodified-Since-Version", "1")],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale_bulk_del.status, 412);
+
+            let ok_bulk_del = handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/settings",
+                    &[("settingKey", "tagColors")],
+                    &[("If-Unmodified-Since-Version", &ver_after_recreate)],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_bulk_del.status, 204);
+            assert!(get_tag_colors_for(&db, USER_LIBRARY).unwrap().is_empty());
+
+            // Writable group has isolated tagColors; read-only group refuses every setting write with 403.
+            let g_put = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/groups/301/settings/tagColors",
+                    &[],
+                    &[],
+                    Some(&json!({ "value": [{ "name": "lab", "color": "#ff8800" }] })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(g_put.status, 204);
+            assert_eq!(get_tag_colors_for(&db, rw_group.id).unwrap()[0].name, "lab");
+            assert!(get_tag_colors_for(&db, USER_LIBRARY).unwrap().is_empty());
+
+            for (method, path, query, body) in [
+                (
+                    "POST",
+                    "/api/groups/302/settings",
+                    &[][..],
+                    Some(json!({ "tagColors": { "value": [{ "name": "x", "color": "#000000" }] } })),
+                ),
+                (
+                    "PUT",
+                    "/api/groups/302/settings/tagColors",
+                    &[][..],
+                    Some(json!({ "value": [{ "name": "x", "color": "#000000" }] })),
+                ),
+                ("DELETE", "/api/groups/302/settings/tagColors", &[][..], None),
+                (
+                    "DELETE",
+                    "/api/groups/302/settings",
+                    &[("settingKey", "tagColors")][..],
+                    None,
+                ),
+            ] {
+                let res = handle(
+                    ctx,
+                    &req_with(method, path, query, &[], body.as_ref()),
+                    true,
+                )
+                .unwrap();
+                assert_eq!(res.status, 403, "{method} {path}");
+            }
+
+            // GET /settings and GET /deleted on a read-only group must not mutate `meta`.
+            let meta_before = db
+                .query_rows("SELECT name, value FROM meta ORDER BY name", &[])
+                .unwrap();
+            let ro_settings = handle(ctx, &req("GET", "/api/groups/302/settings", &[]), true).unwrap();
+            assert_eq!(ro_settings.status, 200);
+            let ro_deleted = handle(ctx, &req("GET", "/api/groups/302/deleted", &[]), true).unwrap();
+            assert_eq!(ro_deleted.status, 200);
+            let meta_after = db
+                .query_rows("SELECT name, value FROM meta ORDER BY name", &[])
+                .unwrap();
+            assert_eq!(meta_before.len(), meta_after.len());
+            for (a, b) in meta_before.iter().zip(meta_after.iter()) {
+                assert_eq!(a.get_str("name"), b.get_str("name"));
+                assert_eq!(a.get_str("value"), b.get_str("value"));
+            }
+        });
+    }
+
+    #[test]
+    fn bib_and_citation_reject_missing_or_unusable_styles_instead_of_returning_blank() {
+        let db = seed_db();
+        with_ctx(&db, |ctx| {
+            // Single item with missing style -> 400 (never 200 with empty bib/citation).
+            let single_bad = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/ITEM0001",
+                    &[("include", "bib,citation"), ("style", "does-not-exist-style")],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(single_bad.status, 400);
+            assert!(
+                json_body(&single_bad)["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("does-not-exist-style")
+            );
+
+            // List of items with missing style -> 400 (also for single items inside a list).
+            let list_bad = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/top",
+                    &[("include", "bib"), ("style", "does-not-exist-style")],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(list_bad.status, 400);
+
+            // Empty list or note-only item with missing style -> still 400.
+            let empty_bad = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items",
+                    &[
+                        ("tag", "no-item-has-this-tag"),
+                        ("include", "bib"),
+                        ("style", "does-not-exist-style"),
+                    ],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(empty_bad.status, 400);
+
+            let note_bad = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/NOTE0001",
+                    &[("include", "citation"), ("style", "does-not-exist-style")],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(note_bad.status, 400);
+
+            // format=bib with missing style or raw XML injection -> 400.
+            let fmt_bad = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/top",
+                    &[("format", "bib"), ("style", "does-not-exist-style")],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(fmt_bad.status, 400);
+
+            let raw_xml = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/ITEM0001",
+                    &[("format", "bib"), ("style", "<style/>")],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(raw_xml.status, 400);
+
+            // Valid style (by slug and by Zotero URI) succeeds with non-empty HTML.
+            let ok_uri = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/ITEM0001",
+                    &[
+                        ("include", "bib,citation"),
+                        ("style", "http://www.zotero.org/styles/apa"),
+                    ],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_uri.status, 200);
+            let ok_j = json_body(&ok_uri);
+            assert!(!ok_j["bib"].as_str().unwrap_or("").trim().is_empty());
+            assert!(!ok_j["citation"].as_str().unwrap_or("").trim().is_empty());
+
+            let ok_fmt = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/top",
+                    &[("format", "bib"), ("style", "apa")],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_fmt.status, 200);
+            let html = String::from_utf8_lossy(&ok_fmt.body);
+            assert!(html.contains("Lovelace"), "got: {html}");
+
+            // Note-only style without `<bibliography>` falls back to formatted citation list (never blank),
+            // both for a single item and for multi-item `format=bib`.
+            let note_style = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/ITEM0001",
+                    &[("include", "bib"), ("style", "bluebook-law-review")],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(note_style.status, 200);
+            assert!(!json_body(&note_style)["bib"].as_str().unwrap_or("").trim().is_empty());
+
+            let note_style_list = handle(
+                ctx,
+                &req(
+                    "GET",
+                    "/api/users/0/items/top",
+                    &[("format", "bib"), ("style", "bluebook-law-review")],
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(note_style_list.status, 200);
+            let note_html = String::from_utf8_lossy(&note_style_list.body);
+            assert!(note_html.contains("<ol>"), "got: {note_html}");
+            assert!(note_html.contains("<li>"), "got: {note_html}");
         });
     }
 

@@ -1,9 +1,9 @@
 //! Tag listing, tag colors, and item tag mutations (`core/src/db.ts`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::db::keys::{in_tx, resolve_now_iso};
 use crate::db::libraries::{assert_item_writable, assert_writable, USER_LIBRARY};
@@ -276,8 +276,22 @@ pub fn list_tags(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<TagCoun
 
 // ---------------------------------------------------------------- tag colours
 
-pub fn get_tag_colors(db: &dyn SqlBackend) -> CoreResult<Vec<TagColor>> {
-    let rows = db.query_rows("SELECT value FROM meta WHERE name = 'tagColors'", &[])?;
+/// `meta.name` key storing coloured tags for `library_id`.
+/// My Library keeps the legacy `"tagColors"` key; group libraries are isolated per library id.
+pub fn tag_colors_meta_key(library_id: i64) -> String {
+    if library_id == USER_LIBRARY {
+        "tagColors".to_owned()
+    } else {
+        format!("tagColors:{library_id}")
+    }
+}
+
+pub fn get_tag_colors_for(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<TagColor>> {
+    let key = tag_colors_meta_key(library_id);
+    let rows = db.query_rows(
+        "SELECT value FROM meta WHERE name = ?",
+        &[SqlValue::Text(key)],
+    )?;
     let Some(raw) = rows.first().and_then(|r| r.get_str("value")) else {
         return Ok(Vec::new());
     };
@@ -285,6 +299,10 @@ pub fn get_tag_colors(db: &dyn SqlBackend) -> CoreResult<Vec<TagColor>> {
         Ok(list) => Ok(list),
         Err(_) => Ok(Vec::new()),
     }
+}
+
+pub fn get_tag_colors(db: &dyn SqlBackend) -> CoreResult<Vec<TagColor>> {
+    get_tag_colors_for(db, USER_LIBRARY)
 }
 
 fn is_hex_color(s: &str) -> bool {
@@ -330,14 +348,213 @@ pub fn normalize_tag_colors(input: &Value) -> CoreResult<Vec<TagColor>> {
     Ok(out)
 }
 
-pub fn set_tag_colors(db: &dyn SqlBackend, input: &Value) -> CoreResult<Vec<TagColor>> {
-    let colors = normalize_tag_colors(input)?;
-    let encoded = serde_json::to_string(&colors)?;
-    db.execute(
-        "INSERT INTO meta(name, value) VALUES('tagColors', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
-        &[SqlValue::Text(encoded)],
+fn api_version_meta_key(library_id: i64) -> String {
+    format!("zotero_api_version:{library_id}")
+}
+
+fn settings_meta_key(library_id: i64) -> String {
+    format!("zotero_synced_settings_meta:{library_id}")
+}
+
+fn deleted_settings_meta_key(library_id: i64) -> String {
+    format!("zotero_deleted_settings:{library_id}")
+}
+
+fn tag_colors_api_value(colors: &[TagColor]) -> Value {
+    Value::Array(
+        colors
+            .iter()
+            .map(|c| json!({ "name": c.name, "color": c.color }))
+            .collect(),
+    )
+}
+
+fn current_library_api_version(db: &dyn SqlBackend, library_id: i64) -> CoreResult<i64> {
+    let meta_key = api_version_meta_key(library_id);
+    let rows = db.query_rows(
+        "SELECT COALESCE(MAX(v), 0) AS mv FROM (
+            SELECT MAX(version) AS v FROM items WHERE library_id = ?
+            UNION ALL
+            SELECT MAX(version) AS v FROM collections WHERE library_id = ?
+            UNION ALL
+            SELECT CAST(value AS INTEGER) AS v FROM meta WHERE name = ?
+         )",
+        &[
+            SqlValue::Integer(library_id),
+            SqlValue::Integer(library_id),
+            SqlValue::Text(meta_key),
+        ],
     )?;
+    Ok(rows.first().and_then(|r| r.get_i64("mv")).unwrap_or(0))
+}
+
+fn bump_library_api_version(db: &dyn SqlBackend, library_id: i64) -> CoreResult<i64> {
+    let next = current_library_api_version(db, library_id)? + 1;
+    let meta_key = api_version_meta_key(library_id);
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(meta_key), SqlValue::Text(next.to_string())],
+    )?;
+    Ok(next)
+}
+
+fn load_tracked_settings_meta(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Map<String, Value>> {
+    let key = settings_meta_key(library_id);
+    let rows = db.query_rows(
+        "SELECT value FROM meta WHERE name = ?",
+        &[SqlValue::Text(key)],
+    )?;
+    let Some(raw) = rows.first().and_then(|r| r.get_str("value")) else {
+        return Ok(Map::new());
+    };
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Ok(Map::new()),
+    }
+}
+
+fn save_tracked_settings_meta(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    meta: &Map<String, Value>,
+) -> CoreResult<()> {
+    let key = settings_meta_key(library_id);
+    let encoded = serde_json::to_string(meta)?;
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(key), SqlValue::Text(encoded)],
+    )?;
+    Ok(())
+}
+
+fn load_deleted_settings(db: &dyn SqlBackend, library_id: i64) -> CoreResult<BTreeMap<String, i64>> {
+    let key = deleted_settings_meta_key(library_id);
+    let rows = db.query_rows(
+        "SELECT value FROM meta WHERE name = ?",
+        &[SqlValue::Text(key)],
+    )?;
+    let Some(raw) = rows.first().and_then(|r| r.get_str("value")) else {
+        return Ok(BTreeMap::new());
+    };
+    match serde_json::from_str::<BTreeMap<String, i64>>(raw) {
+        Ok(map) => Ok(map),
+        Err(_) => Ok(BTreeMap::new()),
+    }
+}
+
+fn save_deleted_settings(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    deleted: &BTreeMap<String, i64>,
+) -> CoreResult<()> {
+    let key = deleted_settings_meta_key(library_id);
+    let encoded = serde_json::to_string(deleted)?;
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(key), SqlValue::Text(encoded)],
+    )?;
+    Ok(())
+}
+
+/// Writes `tagColors` and updates local-API version/deletion tracking inside an existing
+/// transaction. Returns `(colors, library_api_version)`.
+pub fn write_tag_colors_in_tx(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    input: &Value,
+) -> CoreResult<(Vec<TagColor>, i64)> {
+    assert_writable(db, library_id)?;
+    let colors = normalize_tag_colors(input)?;
+    if colors.is_empty() {
+        let (_, ver) = clear_tag_colors_in_tx(db, library_id)?;
+        return Ok((colors, ver));
+    }
+
+    let existing_colors = get_tag_colors_for(db, library_id)?;
+    let existing_val = (!existing_colors.is_empty()).then(|| tag_colors_api_value(&existing_colors));
+    let api_val = tag_colors_api_value(&colors);
+    let mut tracked = load_tracked_settings_meta(db, library_id)?;
+    let mut deleted = load_deleted_settings(db, library_id)?;
+    let prev = tracked.get("tagColors").and_then(|entry| {
+        let val = entry.get("value")?.clone();
+        let ver = entry.get("version").and_then(Value::as_i64)?;
+        Some((val, ver))
+    });
+
+    let encoded = serde_json::to_string(&colors)?;
+    let key = tag_colors_meta_key(library_id);
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(key), SqlValue::Text(encoded)],
+    )?;
+
+    let had_deleted = deleted.remove("tagColors").is_some();
+    let ver = match prev {
+        Some((prev_val, _))
+            if prev_val == api_val
+                && existing_val.as_ref() == Some(&api_val)
+                && !had_deleted =>
+        {
+            current_library_api_version(db, library_id)?
+        }
+        _ => {
+            let ver = bump_library_api_version(db, library_id)?;
+            tracked.insert(
+                "tagColors".to_owned(),
+                json!({ "value": api_val, "version": ver }),
+            );
+            save_tracked_settings_meta(db, library_id, &tracked)?;
+            if had_deleted {
+                save_deleted_settings(db, library_id, &deleted)?;
+            }
+            ver
+        }
+    };
+    Ok((colors, ver))
+}
+
+pub fn set_tag_colors_for(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    input: &Value,
+) -> CoreResult<Vec<TagColor>> {
+    let (colors, _) = in_tx(db, || write_tag_colors_in_tx(db, library_id, input))?;
     Ok(colors)
+}
+
+pub fn set_tag_colors(db: &dyn SqlBackend, input: &Value) -> CoreResult<Vec<TagColor>> {
+    set_tag_colors_for(db, USER_LIBRARY, input)
+}
+
+/// Removes `tagColors` and records the deletion inside an existing transaction.
+/// Returns `(had_stored_colors, library_api_version)`.
+pub fn clear_tag_colors_in_tx(db: &dyn SqlBackend, library_id: i64) -> CoreResult<(bool, i64)> {
+    assert_writable(db, library_id)?;
+    let had_non_empty = !get_tag_colors_for(db, library_id)?.is_empty();
+    let key = tag_colors_meta_key(library_id);
+    let deleted_rows = db.execute("DELETE FROM meta WHERE name = ?", &[SqlValue::Text(key)])?;
+    let mut tracked = load_tracked_settings_meta(db, library_id)?;
+    let had_tracked = tracked.remove("tagColors").is_some();
+
+    if had_non_empty || had_tracked {
+        let ver = bump_library_api_version(db, library_id)?;
+        save_tracked_settings_meta(db, library_id, &tracked)?;
+        let mut deleted = load_deleted_settings(db, library_id)?;
+        deleted.insert("tagColors".to_owned(), ver);
+        save_deleted_settings(db, library_id, &deleted)?;
+        Ok((deleted_rows > 0 || had_non_empty, ver))
+    } else {
+        Ok((deleted_rows > 0, current_library_api_version(db, library_id)?))
+    }
+}
+
+/// Removes the stored tag colours for `library_id`. Returns `true` if any colours were stored.
+pub fn clear_tag_colors_for(db: &dyn SqlBackend, library_id: i64) -> CoreResult<bool> {
+    let (cleared, _) = in_tx(db, || clear_tag_colors_in_tx(db, library_id))?;
+    Ok(cleared)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -399,6 +616,59 @@ mod tests {
 
         assert!(set_tag_colors(&db, &json!([])).unwrap().is_empty());
         assert!(get_tag_colors(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tag_colors_per_library_isolation_clear_and_read_only_guard() {
+        use crate::db::libraries::{upsert_group_library, GroupInfo};
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let rw = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 101,
+                name: "Writable Group".into(),
+                editable: true,
+                files_editable: true,
+                version: 1,
+            },
+        )
+        .unwrap();
+        let ro = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 102,
+                name: "Read-Only Group".into(),
+                editable: false,
+                files_editable: false,
+                version: 1,
+            },
+        )
+        .unwrap();
+
+        set_tag_colors(&db, &json!([{ "name": "personal", "color": "#ff0000" }])).unwrap();
+        set_tag_colors_for(&db, rw.id, &json!([{ "name": "shared", "color": "#00ff00" }])).unwrap();
+
+        assert_eq!(get_tag_colors(&db).unwrap().len(), 1);
+        assert_eq!(get_tag_colors(&db).unwrap()[0].name, "personal");
+        assert_eq!(get_tag_colors_for(&db, rw.id).unwrap().len(), 1);
+        assert_eq!(get_tag_colors_for(&db, rw.id).unwrap()[0].name, "shared");
+        assert!(get_tag_colors_for(&db, ro.id).unwrap().is_empty());
+
+        assert_eq!(
+            http_status(set_tag_colors_for(
+                &db,
+                ro.id,
+                &json!([{ "name": "nope", "color": "#111111" }])
+            )),
+            Some(403)
+        );
+        assert_eq!(http_status(clear_tag_colors_for(&db, ro.id)), Some(403));
+
+        assert!(clear_tag_colors_for(&db, rw.id).unwrap());
+        assert!(!clear_tag_colors_for(&db, rw.id).unwrap());
+        assert!(get_tag_colors_for(&db, rw.id).unwrap().is_empty());
+        assert_eq!(get_tag_colors(&db).unwrap().len(), 1);
     }
 
     #[test]

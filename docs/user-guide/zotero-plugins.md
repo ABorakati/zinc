@@ -149,6 +149,8 @@ curl "http://127.0.0.1:23119/api/users/0/items?format=bibtex&limit=10"
 
 - **Raycast, Alfred and third-party Zotero MCP servers** that query Zotero's local API on port 23119.
 
+Requests for formatted citations or bibliographies (`format=bib`, `include=bib`, `include=citation`) return an HTTP 400 error if the requested style is not installed or cannot be used, rather than blank text. On the `/settings` endpoints, Zinc connects `tagColors` directly to your library's coloured tags (stored locally in Zinc; not yet synced to Zotero or zotero.org) and refuses unsupported settings with HTTP 501 instead of accepting writes that would not sync.
+
 ### Programs that want to change your library
 
 Any program on your computer can **read** your library through this address. To **change** it, a program needs a key, and only you can give it one. This works as in Zotero 10, so a tool made for Zotero 10 needs no changes.

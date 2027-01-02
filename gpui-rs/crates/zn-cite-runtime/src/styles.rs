@@ -1773,6 +1773,17 @@ impl StyleRegistry {
         Ok(EngineStyle { xml, locale, subtitles })
     }
 
+    /// Confirm `style_id` resolves to a usable CSL style (having `<style>` and `<citation>`),
+    /// returning whether the resolved style defines a `<bibliography>` section.
+    pub fn validate_style(&self, style_id: &str, requested: Option<&str>) -> Result<bool> {
+        let style = self.engine_style(style_id, requested)?;
+        validate_csl_xml(&style.xml).map_err(|msg| anyhow::anyhow!(msg))?;
+        if !style.xml.contains("<citation") {
+            bail!("CSL style '{style_id}' has no <citation> section and cannot be used");
+        }
+        Ok(style.xml.contains("<bibliography"))
+    }
+
     /// The CSL locale XML for `lang`: a locale file from a style folder if one matches exactly,
     /// else the official locale bundled with citeproc-rs (falling back to the language's main
     /// dialect, e.g. "de-AT" without its own file gives "de-DE"), else US English.
@@ -1831,15 +1842,19 @@ impl StyleRegistryInner {
                     if let Ok(parent) = self.resolve_style_depth(&parent, depth + 1) {
                         return Ok(parent.for_dependent(trimmed));
                     }
+                    bail!("CSL style is based on '{parent}', which is not installed");
                 }
+                bail!("CSL style has no <citation> section and cannot be used");
             }
             return Ok(FoundStyle::new(trimmed.to_owned()));
         }
 
-        let normalized = trimmed
-            .strip_suffix(".csl")
-            .unwrap_or(trimmed)
-            .to_ascii_lowercase();
+        let lowered = trimmed.to_ascii_lowercase();
+        let slug = lowered
+            .strip_prefix("https://www.zotero.org/styles/")
+            .or_else(|| lowered.strip_prefix("http://www.zotero.org/styles/"))
+            .unwrap_or(&lowered);
+        let normalized = slug.strip_suffix(".csl").unwrap_or(slug).to_owned();
 
         // Check user styles directory dynamically first so newly installed `.csl` files work
         // immediately without restarting the runtime.
@@ -1858,7 +1873,10 @@ impl StyleRegistryInner {
                     // and cannot format anything on its own. Its parent is not installed, so fall
                     // through to the bundled style of the same name instead of returning it.
                 }
-                None => return Ok(FoundStyle::new(xml)),
+                None if xml.contains("<citation") => return Ok(FoundStyle::new(xml)),
+                None => {
+                    bail!("CSL style '{normalized}' has no <citation> section and cannot be used")
+                }
             }
         }
 
@@ -1872,6 +1890,7 @@ impl StyleRegistryInner {
                         "CSL style '{normalized}' is based on '{parent}', which is not installed"
                     );
                 }
+                bail!("CSL style '{normalized}' has no <citation> section and cannot be used");
             }
             return Ok(FoundStyle::new(rec.xml.as_ref().to_owned()));
         }
@@ -2560,5 +2579,33 @@ mod tests {
         .expect("refreshed hit");
         assert_eq!(refreshed, expected_xml);
         assert_eq!(downloads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn validate_style_handles_zotero_uris_and_rejects_missing_or_unusable_styles() {
+        let reg = StyleRegistry::bundled_only();
+        assert!(reg.validate_style("apa", None).expect("bundled apa"));
+        assert!(
+            reg.validate_style("http://www.zotero.org/styles/apa", None)
+                .expect("http zotero URI")
+        );
+        assert!(
+            reg.validate_style("https://www.zotero.org/styles/apa", Some("de-DE"))
+                .expect("https zotero URI")
+        );
+        assert!(
+            !reg.validate_style("bluebook-law-review", None)
+                .expect("note-only bluebook")
+        );
+
+        assert!(reg.validate_style("nonexistent-style-xyz", None).is_err());
+        assert!(
+            reg.validate_style("https://www.zotero.org/styles/nonexistent-style-xyz", None)
+                .is_err()
+        );
+        // Inline XML with no `<citation>` and no `independent-parent` is unusable.
+        let no_citation =
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl"><info><title>Broken</title></info></style>"#;
+        assert!(reg.validate_style(no_citation, None).is_err());
     }
 }

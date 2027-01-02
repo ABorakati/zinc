@@ -987,6 +987,12 @@ impl CiteRuntime {
         }
     }
 
+    /// Verify that `style_id` resolves to a usable CSL style (optionally with a `locale`),
+    /// returning whether the style defines a `<bibliography>` section.
+    pub fn validate_style(&self, style_id: &str, locale: Option<&str>) -> Result<bool> {
+        self.styles.validate_style(style_id, locale)
+    }
+
     /// Format a list of Zotero (or CSL-JSON) items into an in-text citation and bibliography.
     ///
     /// Falls back to `CiteRuntimeEngine::CiteprocRs` (the default engine, closest to citeproc-js)
@@ -1002,7 +1008,19 @@ impl CiteRuntime {
         items: &[Value],
         format: CiteOutputFormat,
     ) -> Result<FormattedCitation> {
-        self.format_references(engine, style_id, items, format, true)
+        self.format_references_with_locale(engine, style_id, None, items, format, true)
+    }
+
+    /// Like [`Self::format_items`], using `locale` when the style declares no `default-locale`.
+    pub fn format_items_with_locale(
+        &self,
+        engine: CiteRuntimeEngine,
+        style_id: &str,
+        locale: Option<&str>,
+        items: &[Value],
+        format: CiteOutputFormat,
+    ) -> Result<FormattedCitation> {
+        self.format_references_with_locale(engine, style_id, locale, items, format, true)
     }
 
     /// Like [`Self::format_items`]. Without `numbers`, the references do not have the number that a numbered style
@@ -1015,9 +1033,22 @@ impl CiteRuntime {
         format: CiteOutputFormat,
         numbers: bool,
     ) -> Result<FormattedCitation> {
+        self.format_references_with_locale(engine, style_id, None, items, format, numbers)
+    }
+
+    /// Like [`Self::format_references`], using `locale` when the style declares no `default-locale`.
+    pub fn format_references_with_locale(
+        &self,
+        engine: CiteRuntimeEngine,
+        style_id: &str,
+        locale: Option<&str>,
+        items: &[Value],
+        format: CiteOutputFormat,
+        numbers: bool,
+    ) -> Result<FormattedCitation> {
         let started = ElapsedTimer::start();
         let EngineStyle { xml: mut style_xml, locale: default_locale, subtitles } =
-            self.styles.engine_style(style_id, None)?;
+            self.styles.engine_style(style_id, locale)?;
         if !numbers && let Some(changed) = without_numbers::without_numbers(&style_xml) {
             style_xml = changed;
         }

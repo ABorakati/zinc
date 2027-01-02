@@ -5896,8 +5896,8 @@ mod tests {
             _locale: &str,
             citations: &[DocCitationInput],
             csl_by_id: &BTreeMap<String, Map<String, Value>>,
-            _uncited: &[String],
-            _omitted: &[String],
+            uncited: &[String],
+            omitted: &[String],
             _custom: &BTreeMap<String, Vec<Run>>,
         ) -> CoreResult<FormatDocumentOutput> {
             let mut map = BTreeMap::new();
@@ -5926,9 +5926,15 @@ mod tests {
                     }],
                 );
             }
+            for id in uncited {
+                if !order.iter().any(|x| x == id) {
+                    order.push(id.clone());
+                }
+            }
             let bib_entries = order
                 .into_iter()
                 .map(|id| {
+                    let is_omitted = omitted.iter().any(|o| o == &id);
                     let title = csl_by_id
                         .get(&id)
                         .and_then(|c| c.get("title"))
@@ -5943,7 +5949,7 @@ mod tests {
                         ids: vec![id],
                         runs: runs.clone(),
                         default_runs: runs,
-                        omitted: false,
+                        omitted: is_omitted,
                         custom: false,
                     }
                 })
@@ -7986,6 +7992,144 @@ mod tests {
             parse_wire_field_code(&word.fields[0].code),
             Some(ParsedFieldCode::Item(_))
         ));
+    }
+
+    #[test]
+    fn empty_bibliography_field_is_kept_so_it_can_be_filled_later() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        create_item(
+            &db,
+            json!({ "itemType": "journalArticle", "title": "First Cited Work" })
+                .as_object()
+                .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("ONLY0001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        create_item(
+            &db,
+            json!({ "itemType": "book", "title": "Uncited Reference" })
+                .as_object()
+                .unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("UNCT0001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let make_doc_with_cite_and_bib = || {
+            let mut state = IntegrationState::new();
+            let mut word = FakeWord::new();
+            let mut ui = ScriptedUi {
+                doc_prefs_q: vec![Some(DocPrefsChoice {
+                    style: "vancouver".into(),
+                    locale: Some("en-US".into()),
+                    note_type: Some(1),
+                    field_type: Some("Field".into()),
+                    ..Default::default()
+                })],
+                citation_q: vec![Some(CitationChoice {
+                    items: vec![CitationChoiceItem {
+                        key: Some("ONLY0001".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })],
+            };
+            word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+            word.cursor = None;
+            word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addBibliography");
+            assert_eq!(word.fields.len(), 2);
+            (state, word, ui)
+        };
+
+        // 1. After deleting the final citation, the placed bibliography field stays as a
+        //    placeholder and automatically refills when a citation is added later.
+        let (mut state, mut word, mut ui) = make_doc_with_cite_and_bib();
+        word.fields
+            .retain(|f| !matches!(parse_wire_field_code(&f.code), Some(ParsedFieldCode::Item(_))));
+        assert_eq!(word.fields.len(), 1);
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "refresh");
+        assert_eq!(word.fields.len(), 1);
+        assert!(!word.log.iter().any(|c| c == "Field.delete"));
+        assert_eq!(word.fields[0].text, "{Bibliography}");
+        assert!(parse_prefs_xml(Some(&word.doc_data)).unwrap().has_bibliography);
+
+        word.cursor = None;
+        word.insert_at = Some(0);
+        ui.citation_q.push(Some(CitationChoice {
+            items: vec![CitationChoiceItem {
+                key: Some("UNCT0001".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+        assert_eq!(word.fields.len(), 2);
+        assert!(word.fields[1].text.contains("Uncited Reference"));
+
+        // 2. A bibliography placed before any citations exist is also preserved across refresh.
+        let mut empty_state = IntegrationState::new();
+        let mut empty_word = FakeWord::new();
+        let mut empty_ui = ScriptedUi {
+            doc_prefs_q: vec![Some(DocPrefsChoice {
+                style: "vancouver".into(),
+                locale: Some("en-US".into()),
+                note_type: Some(1),
+                field_type: Some("Field".into()),
+                ..Default::default()
+            })],
+            citation_q: Vec::new(),
+        };
+        empty_word.run(
+            &mut empty_state,
+            &db,
+            &MockFormatter,
+            Some(&mut empty_ui),
+            "addBibliography",
+        );
+        empty_word.cursor = None;
+        empty_word.run(
+            &mut empty_state,
+            &db,
+            &MockFormatter,
+            Some(&mut empty_ui),
+            "refresh",
+        );
+        assert_eq!(empty_word.fields.len(), 1);
+        assert!(!empty_word.log.iter().any(|c| c == "Field.delete"));
+        assert_eq!(empty_word.fields[0].text, "{Bibliography}");
+
+        // 3. Hand-edited bibliography prompts first and stays when the user keeps it.
+        let (mut state, mut word, mut ui) = make_doc_with_cite_and_bib();
+        word.fields
+            .retain(|f| !matches!(parse_wire_field_code(&f.code), Some(ParsedFieldCode::Item(_))));
+        word.fields[0].text = "My hand-edited reference entry".to_owned();
+        word.alert_answer = 1;
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "refresh");
+        assert_eq!(word.alerts, [LIST_QUESTION]);
+        assert_eq!(word.fields.len(), 1);
+        assert_eq!(word.fields[0].text, "My hand-edited reference entry");
+
+        // 4. Bibliography with a deliberately included uncited book stays rendered after citations go.
+        let (mut state, mut word, mut ui) = make_doc_with_cite_and_bib();
+        word.fields
+            .retain(|f| !matches!(parse_wire_field_code(&f.code), Some(ParsedFieldCode::Item(_))));
+        let lib = IntegrationLibrary::new(&db);
+        let uncited_uri = item_uri(&lib.uri_base, "UNCT0001");
+        word.fields[0].code = format!(
+            "BIBL {{\"uncited\":[[\"{uncited_uri}\"]],\"omitted\":[],\"custom\":[]}} CSL_BIBLIOGRAPHY"
+        );
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "refresh");
+        assert_eq!(word.fields.len(), 1);
+        assert!(!word.log.iter().any(|c| c == "Field.delete"));
+        assert!(word.fields[0].text.contains("Uncited Reference"));
+        assert!(parse_prefs_xml(Some(&word.doc_data)).unwrap().has_bibliography);
     }
 
     include!("integration_parity_tests.rs");
