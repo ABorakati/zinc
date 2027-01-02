@@ -20,18 +20,17 @@ use std::sync::Arc;
 use gpui::{AsyncApp, Priority, WeakEntity};
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle,
-    Focusable, FontWeight, HighlightStyle, Hsla, ImageSource, InteractiveElement, IntoElement,
+    Focusable, FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, Window, div, img,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, div, img,
     list, point, px, rgb,
 };
 use serde_json::Value;
-use zn_ui_state::attachment_kind::primary_attachment;
 use zn_ui_state::backend::saved_search_full;
 use zn_ui_state::{
     ActiveAdvancedSearch, AppState, CardDensity, CardTileMode, CardViewConfig, GroupBy,
-    ItemSummary, LibraryView, MenuAction, QuickSearchMode, SearchHit, SortLevel,
+    ItemSummary, LibraryView, MenuAction, QuickSearchMode, SortLevel,
 };
 use zn_ui_theme::bidi::{
     Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars,
@@ -45,15 +44,13 @@ use zn_ui_theme::{
 
 use crate::card_thumbs::{CardTile, pdf_attachment_key_and_path, resolve_card_tile};
 use crate::cards::{CardTier, group_header_padding, tag_tooltip};
-use crate::fulltext::{
-    find_query_highlight_ranges, isolate_styled_snippet, merge_ranges, parse_snippet,
-    truncate_snippet_preserving_ranges,
-};
 use crate::groups::{
     STAR_TAG, authors_text, compute_groups, extra_attachments, field_str, is_starred,
     open_icon, open_label, webpage_of,
 };
 use crate::menus::{group_by_menu, item_context_menu, quick_search_mode_menu, sort_level_menu};
+use crate::open::{open_item_in_place, open_note_of};
+use crate::results::open_hit;
 use crate::scrollbar::{STRIP_W, ScrollModel, Thumb, offset_for_thumb_top, thumb_geometry};
 
 const CARD_OUTER_PX: f32 = 12.0;
@@ -69,7 +66,6 @@ const THUMB_MAX_CACHE: usize = 192;
 const THUMB_MAX_IN_FLIGHT: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const THUMB_MAX_DROPS_PER_FRAME: usize = 32;
-const NOTE_LOOKUP_LIMIT: usize = 200;
 
 /// Quick scope filter pills at the top of the New Tab launcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -160,10 +156,7 @@ enum NewTabRow {
     Item {
         item_index: usize,
     },
-    FulltextHit {
-        hit_index: usize,
-    },
-    SemanticHit {
+    Hit {
         hit_index: usize,
     },
 }
@@ -526,40 +519,6 @@ fn url_host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-fn extract_page_index(snippet: &str) -> usize {
-    let lower = snippet.to_ascii_lowercase();
-    for prefix in ["page ", "p. ", "pp. "] {
-        if let Some(pos) = lower.find(prefix) {
-            let after = &snippet[pos + prefix.len()..];
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(num) = digits.parse::<usize>() {
-                return num.saturating_sub(1);
-            }
-        }
-    }
-    0
-}
-
-fn extract_page_hint(snippet: &str) -> Option<String> {
-    let lower = snippet.to_ascii_lowercase();
-    for prefix in ["page ", "p. ", "pp. "] {
-        if let Some(pos) = lower.find(prefix) {
-            let after = &snippet[pos + prefix.len()..];
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                return Some(
-                    zn_ui_theme::tf(
-                        zn_i18n::MsgId::ReaderPageAbbr,
-                        &[("page", zn_i18n::Arg::Ltr(&digits))],
-                    )
-                    .to_string(),
-                );
-            }
-        }
-    }
-    None
-}
-
 /// Lightweight bounded async PDF page-1 thumbnail cache for `NewTabView`.
 /// Clean no-op on single-threaded `wasm32-unknown-unknown`.
 struct NewTabThumbs {
@@ -773,7 +732,7 @@ struct ScrollMetrics {
 
 /// Start page rendered for `ActiveTab::NewTab(tab_id)` as a simplified Library Card View.
 pub struct NewTabView {
-    tab_id: String,
+    tab_id: SharedString,
     state: Entity<AppState>,
     search_input: Entity<ZnTextInput>,
     focus_handle: FocusHandle,
@@ -897,7 +856,7 @@ impl NewTabView {
         window.focus(&search_focus, cx);
 
         Self {
-            tab_id,
+            tab_id: tab_id.into(),
             state,
             search_input,
             focus_handle,
@@ -969,60 +928,24 @@ impl NewTabView {
             return;
         }
 
-        let first_action = self.rows.iter().find_map(|r| match r {
-            NewTabRow::Item { item_index } => Some((0u8, *item_index)),
-            NewTabRow::FulltextHit { hit_index } => Some((1u8, *hit_index)),
-            NewTabRow::SemanticHit { hit_index } => Some((2u8, *hit_index)),
-            NewTabRow::GroupHeader { .. } => None,
-        });
-
         let tab_id = self.tab_id.clone();
         let query = self.search_input.read(cx).text().trim().to_owned();
-
-        if let Some((kind, idx)) = first_action {
-            match kind {
-                0 => {
-                    self.state.update(cx, |st, cx| {
-                        if let Some(item) = st.items.get(idx).cloned() {
-                            open_primary_for_item(st, &item, idx, &tab_id, cx);
-                        }
-                    });
+        let first = self.rows.iter().find_map(|row| match row {
+            NewTabRow::Item { item_index } => Some(*item_index),
+            NewTabRow::Hit { hit_index } => Some(*hit_index),
+            NewTabRow::GroupHeader { .. } => None,
+        });
+        if let Some(index) = first {
+            self.state.update(cx, |st, cx| {
+                let Some(key) = st.items.get(index).map(|item| item.key.clone()) else {
+                    return;
+                };
+                if st.ranked_results_shown() {
+                    open_hit(st, &key, Some(&tab_id), cx);
+                } else {
+                    open_item_in_place(st, &key, &tab_id, cx);
                 }
-                1 => {
-                    self.state.update(cx, |st, cx| {
-                        if let Some(hit) = st.fulltext_hits.get(idx).cloned() {
-                            let page_idx = hit
-                                .matched_page
-                                .map(|p| p.saturating_sub(1) as usize)
-                                .unwrap_or_else(|| {
-                                    let (plain, _) = parse_snippet(&hit.snippet);
-                                    extract_page_index(&plain)
-                                });
-                            open_fulltext_hit(st, &hit, page_idx, &query, &tab_id, cx);
-                        }
-                    });
-                }
-                _ => {
-                    self.state.update(cx, |st, cx| {
-                        if let Some(hit) = st.hybrid_search_hits.get(idx).cloned() {
-                            let page_idx = hit
-                                .matched_page
-                                .map(|p| p.saturating_sub(1) as usize)
-                                .unwrap_or(0);
-                            open_semantic_hit(
-                                st,
-                                &hit.key,
-                                hit.matched_attachment_key.as_deref(),
-                                &hit.title,
-                                page_idx,
-                                &query,
-                                &tab_id,
-                                cx,
-                            );
-                        }
-                    });
-                }
-            }
+            });
         } else if !query.is_empty() {
             self.create_note(Some(query), cx);
         }
@@ -1031,12 +954,12 @@ impl NewTabView {
     fn build_rows_for(&self, st: &AppState) -> Vec<NewTabRow> {
         if is_semantic_active(st) {
             return (0..st.hybrid_search_hits.len())
-                .map(|hit_index| NewTabRow::SemanticHit { hit_index })
+                .map(|hit_index| NewTabRow::Hit { hit_index })
                 .collect();
         }
         if is_fulltext_active(st) {
             return (0..st.fulltext_hits.len())
-                .map(|hit_index| NewTabRow::FulltextHit { hit_index })
+                .map(|hit_index| NewTabRow::Hit { hit_index })
                 .collect();
         }
 
@@ -1104,7 +1027,7 @@ impl NewTabView {
                         .unwrap_or(96.0);
                     heights.push(h);
                 }
-                NewTabRow::FulltextHit { .. } | NewTabRow::SemanticHit { .. } => {
+                NewTabRow::Hit { .. } => {
                     heights.push(FULLTEXT_EST_H * scale.max(0.85));
                 }
             }
@@ -2537,11 +2460,8 @@ impl NewTabView {
             NewTabRow::Item { item_index } => {
                 self.render_item_card(row_idx, item_index, cfg, tier, theme, cx)
             }
-            NewTabRow::FulltextHit { hit_index } => {
-                self.render_fulltext_card(row_idx, hit_index, theme, cx)
-            }
-            NewTabRow::SemanticHit { hit_index } => {
-                self.render_semantic_card(row_idx, hit_index, theme, cx)
+            NewTabRow::Hit { hit_index } => {
+                crate::results::result_card(&self.state, hit_index, Some(&self.tab_id), theme, cx)
             }
         }
     }
@@ -2608,7 +2528,7 @@ impl NewTabView {
 
         // Tile (PDF preview / publisher plate) or item-type icon pill
         let tab_id_tile = self.tab_id.clone();
-        let item_tile_clone = item.clone();
+        let item_tile_clone = item.key.clone();
         let state_tile = self.state.clone();
         let tile_el = match tile {
             Some(CardTile::Pdf { .. }) => {
@@ -2645,7 +2565,7 @@ impl NewTabView {
                     .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
                         state_tile.update(cx, |st, cx| {
-                            open_primary_for_item(st, &item_tile_clone, item_index, &tab_id_tile, cx);
+                            open_item_in_place(st, &item_tile_clone, &tab_id_tile, cx);
                         });
                     })
                     .child(inner)
@@ -2857,7 +2777,7 @@ impl NewTabView {
         // Right-side badges + primary/secondary launch buttons
         let (primary_label, primary_icon, primary_tint) = primary_action_look(&item);
         let state_pri = self.state.clone();
-        let item_pri = item.clone();
+        let item_pri = item.key.clone();
         let tab_id_pri = self.tab_id.clone();
         let labeled_primary = tier != CardTier::Medium;
         let primary_btn = action_pill(
@@ -2871,7 +2791,7 @@ impl NewTabView {
             move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
                 state_pri.update(cx, |st, cx| {
-                    open_primary_for_item(st, &item_pri, item_index, &tab_id_pri, cx);
+                    open_item_in_place(st, &item_pri, &tab_id_pri, cx);
                 });
             },
         );
@@ -2897,7 +2817,7 @@ impl NewTabView {
                     move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
                         state_note.update(cx, |st, cx| {
-                            open_child_note_for_item(st, &parent_key, &tab_id_note, cx);
+                            open_note_of(st, &parent_key, &tab_id_note, cx);
                         });
                     },
                 )
@@ -3151,7 +3071,7 @@ impl NewTabView {
         }
 
         let state_click = self.state.clone();
-        let item_click = item.clone();
+        let item_click = item.key.clone();
         let tab_id_click = self.tab_id.clone();
         let state_ctx = self.state.clone();
         let key_ctx = item.key.clone();
@@ -3176,7 +3096,7 @@ impl NewTabView {
             .hover(move |s| s.bg(hover_card_bg).border_color(theme.primary_line))
             .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                 state_click.update(cx, |st, cx| {
-                    open_primary_for_item(st, &item_click, item_index, &tab_id_click, cx);
+                    open_item_in_place(st, &item_click, &tab_id_click, cx);
                 });
             })
             .on_mouse_down(
@@ -3225,615 +3145,6 @@ impl NewTabView {
             .pt(px(2.))
             .pb(px(2.))
             .overflow_hidden()
-            .child(card)
-            .into_any_element()
-    }
-
-    fn render_fulltext_card(
-        &self,
-        row_idx: usize,
-        hit_index: usize,
-        theme: &ThemeTokens,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let st = self.state.read(cx);
-        let Some(hit) = st.fulltext_hits.get(hit_index) else {
-            return div().w_full().into_any_element();
-        };
-        let query = st.filter_query.trim().to_owned();
-        let title_str = if hit.title.trim().is_empty() {
-            zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
-        } else {
-            hit.title.clone()
-        };
-
-        let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
-        let page_hint = hit
-            .matched_page
-            .map(|p| {
-                zn_ui_theme::tf(
-                    zn_i18n::MsgId::ReaderPageAbbr,
-                    &[("page", zn_i18n::Arg::Int(p as i64))],
-                )
-                .to_string()
-            })
-            .or_else(|| extract_page_hint(&raw_plain));
-        let page_idx = hit
-            .matched_page
-            .map(|p| p.saturating_sub(1) as usize)
-            .unwrap_or_else(|| extract_page_index(&raw_plain));
-        let (truncated_plain, mark_ranges) =
-            truncate_snippet_preserving_ranges(&raw_plain, raw_mark_ranges, 380);
-        let query_ranges = find_query_highlight_ranges(&truncated_plain, &query);
-        let mut combined = mark_ranges;
-        combined.extend(query_ranges);
-        let merged = merge_ranges(combined);
-        let match_count = merged.len();
-        let (plain, shifted_ranges, snippet_rtl) =
-            isolate_styled_snippet(truncated_plain, merged);
-
-        let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
-        let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = shifted_ranges
-            .into_iter()
-            .map(|r| {
-                (
-                    r,
-                    HighlightStyle {
-                        background_color: Some(match_bg),
-                        font_weight: Some(FontWeight::SEMIBOLD),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-
-        let matched_sources: Vec<(&'static str, SharedString)> = hit
-            .matched_in
-            .iter()
-            .map(|m| {
-                let s = format!("{m:?}").to_ascii_lowercase();
-                if s.contains("fulltext") || s.contains("full_text") || s.contains("pdf") {
-                    ("file-text", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextPdfSource))
-                } else if s.contains("note") {
-                    ("sticky-note", zn_ui_theme::tr(zn_i18n::MsgId::ColNotes))
-                } else if s.contains("title") {
-                    ("book-open", zn_ui_theme::tr(zn_i18n::MsgId::ColTitle))
-                } else {
-                    ("tag", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextMetadataSource))
-                }
-            })
-            .collect();
-
-        let mut meta = hit.creators_summary.clone();
-        if let Some(y) = hit.year {
-            if !meta.is_empty() {
-                meta.push(' ');
-            }
-            meta.push_str(&format!("({y})"));
-        }
-
-        let state_click = self.state.clone();
-        let hit_click = hit.clone();
-        let query_click = query.clone();
-        let tab_id_click = self.tab_id.clone();
-
-        let state_open = self.state.clone();
-        let hit_open = hit.clone();
-        let query_open = query.clone();
-        let tab_id_open = self.tab_id.clone();
-
-        let title_rtl = is_rtl(&title_str);
-        let hover_bg = theme.glass.row_hover;
-        let open_bg = mix_hsla(theme.orange, 0.11, theme.card);
-        let open_border = mix_hsla(theme.orange, 0.32, theme.card);
-        let open_fg = theme.open_pill_fg;
-        let open_hover = mix_hsla(theme.orange, 0.18, theme.card);
-
-        let mut header_row = div()
-            .flex()
-            .w_full()
-            .items_start()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_family(theme.font_title.clone())
-                    .text_size(px(14.8 * theme.scale))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .truncate()
-                    .when(title_rtl, |d| d.text_right())
-                    .child(auto_bidi(&title_str)),
-            );
-
-        let mut right = div().flex().flex_none().items_center().gap(px(6.));
-        if match_count > 0 {
-            right = right.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(theme.fixed_height(22.)))
-                    .items_center()
-                    .rounded_full()
-                    .bg(theme.primary_soft)
-                    .border_1()
-                    .border_color(with_alpha(theme.primary, 0.24))
-                    .px(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(10.8 * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.primary_deep)
-                            .whitespace_nowrap()
-                            .child(zn_ui_theme::tp(
-                                zn_i18n::MsgId::ListMatchCount,
-                                match_count as i64,
-                                &[("count", zn_i18n::Arg::Int(match_count as i64))],
-                            )),
-                    ),
-            );
-        }
-        right = right.child(pressable(
-            div()
-                .id(("new-tab-ft-open", row_idx))
-                .flex()
-                .flex_none()
-                .h(px(theme.fixed_height(24.)))
-                .items_center()
-                .gap(px(5.))
-                .rounded(px(theme.radius_md))
-                .border_1()
-                .border_color(open_border)
-                .bg(open_bg)
-                .px(px(9.))
-                .cursor_pointer()
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    state_open.update(cx, |st, cx| {
-                        open_fulltext_hit(st, &hit_open, page_idx, &query_open, &tab_id_open, cx);
-                    });
-                })
-                .child(icon("file-text", 13., open_fg))
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(open_fg)
-                        .whitespace_nowrap()
-                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpen)),
-                ),
-            theme,
-            open_hover,
-            true,
-        ));
-        header_row = header_row.child(right);
-
-        let mut meta_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .mt(px(2.));
-        if !meta.is_empty() {
-            meta_row = meta_row.child(
-                div()
-                    .text_size(px(12. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .when(is_rtl(&meta), |d| d.text_right())
-                    .child(auto_bidi(&meta)),
-            );
-        }
-        for (ic_name, source_lbl) in matched_sources {
-            meta_row = meta_row.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(theme.fixed_height(18.)))
-                    .items_center()
-                    .gap(px(4.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
-                    .px(px(7.))
-                    .child(icon(ic_name, 11., theme.muted_foreground))
-                    .child(
-                        div()
-                            .text_size(px(10.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(source_lbl),
-                    ),
-            );
-        }
-        if let Some(page_lbl) = page_hint {
-            meta_row = meta_row.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(theme.fixed_height(18.)))
-                    .items_center()
-                    .rounded_full()
-                    .bg(with_alpha(theme.primary, 0.10))
-                    .px(px(7.))
-                    .child(
-                        div()
-                            .text_size(px(10.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary_deep)
-                            .whitespace_nowrap()
-                            .child(page_lbl),
-                    ),
-            );
-        }
-
-        let card = div()
-            .id(("new-tab-ft-card", row_idx))
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .gap(px(4.))
-            .rounded(px(theme.radius_lg))
-            .px(px(14.))
-            .py(px(10.))
-            .cursor_pointer()
-            .bg(theme.card_surface_bg())
-            .border_1()
-            .border_color(theme.card_surface_border(false))
-            .hover(move |s| s.bg(hover_bg).border_color(theme.primary_line))
-            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                state_click.update(cx, |st, cx| {
-                    open_fulltext_hit(st, &hit_click, page_idx, &query_click, &tab_id_click, cx);
-                });
-            })
-            .child(header_row)
-            .child(meta_row)
-            .child(
-                div()
-                    .mt(px(3.))
-                    .rounded(px(theme.radius_md))
-                    .bg(with_alpha(theme.muted, 0.35))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .text_size(px(12.2 * theme.scale))
-                    .line_height(px(18. * theme.scale))
-                    .text_color(theme.foreground)
-                    .when(snippet_rtl, |d| d.text_right())
-                    .child(StyledText::new(plain).with_highlights(highlights)),
-            );
-
-        div()
-            .w_full()
-            .px(px(CARD_OUTER_PX))
-            .py(px(2.))
-            .child(card)
-            .into_any_element()
-    }
-
-    fn render_semantic_card(
-        &self,
-        row_idx: usize,
-        hit_index: usize,
-        theme: &ThemeTokens,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let st = self.state.read(cx);
-        let Some(hit) = st.hybrid_search_hits.get(hit_index) else {
-            return div().w_full().into_any_element();
-        };
-        let query = st.filter_query.trim().to_owned();
-        let title_str = if hit.title.trim().is_empty() {
-            zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
-        } else {
-            hit.title.clone()
-        };
-
-        let rel = if hit.relevance.is_finite() {
-            hit.relevance.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let rel_pct = (rel * 100.0).round() as u32;
-        let (badge_icon, badge_label, badge_accent) =
-            match (hit.lexical_rank.is_some(), hit.semantic_score.is_some()) {
-                (true, true) => ("sparkles", zn_ui_theme::tr(zn_i18n::MsgId::ListSemanticKeywordHybrid), true),
-                (false, true) => ("sparkles", zn_ui_theme::tr(zn_i18n::MsgId::ListCompactSemantic), true),
-                _ => ("search", zn_ui_theme::tr(zn_i18n::MsgId::ListSemanticKeyword), false),
-            };
-        let page_hint = hit.matched_page.map(|p| {
-            zn_ui_theme::tf(
-                zn_i18n::MsgId::ReaderPageAbbr,
-                &[("page", zn_i18n::Arg::Int(p as i64))],
-            )
-            .to_string()
-        });
-        let page_idx = hit
-            .matched_page
-            .map(|p| p.saturating_sub(1) as usize)
-            .unwrap_or(0);
-
-        let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
-        let snippet_block = if !hit.snippet.trim().is_empty() {
-            let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
-            let (truncated_plain, mark_ranges) =
-                truncate_snippet_preserving_ranges(&raw_plain, raw_mark_ranges, 380);
-            let query_ranges = find_query_highlight_ranges(&truncated_plain, &query);
-            let mut combined = mark_ranges;
-            combined.extend(query_ranges);
-            let merged = merge_ranges(combined);
-            let (plain, shifted_ranges, snippet_rtl) =
-                isolate_styled_snippet(truncated_plain, merged);
-            let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = shifted_ranges
-                .into_iter()
-                .map(|r| {
-                    (
-                        r,
-                        HighlightStyle {
-                            background_color: Some(match_bg),
-                            font_weight: Some(FontWeight::SEMIBOLD),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect();
-            Some((plain, highlights, snippet_rtl))
-        } else {
-            None
-        };
-
-        let mut meta = hit.creators_summary.clone();
-        if let Some(y) = hit.year {
-            if !meta.is_empty() {
-                meta.push(' ');
-            }
-            meta.push_str(&format!("({y})"));
-        }
-
-        let state_click = self.state.clone();
-        let key_click = hit.key.clone();
-        let att_click = hit.matched_attachment_key.clone();
-        let title_click = title_str.clone();
-        let query_click = query.clone();
-        let tab_id_click = self.tab_id.clone();
-
-        let state_open = self.state.clone();
-        let key_open = hit.key.clone();
-        let att_open = hit.matched_attachment_key.clone();
-        let title_open = title_str.clone();
-        let query_open = query.clone();
-        let tab_id_open = self.tab_id.clone();
-
-        let title_rtl = is_rtl(&title_str);
-        let hover_bg = theme.glass.row_hover;
-        let open_bg = mix_hsla(theme.orange, 0.11, theme.card);
-        let open_border = mix_hsla(theme.orange, 0.32, theme.card);
-        let open_fg = theme.open_pill_fg;
-        let open_hover = mix_hsla(theme.orange, 0.18, theme.card);
-
-        let right = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(theme.fixed_height(22.)))
-                    .items_center()
-                    .rounded_full()
-                    .bg(theme.primary_soft)
-                    .border_1()
-                    .border_color(with_alpha(theme.primary, 0.24))
-                    .px(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(10.8 * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.primary_deep)
-                            .whitespace_nowrap()
-                            .child(format!("{rel_pct}%")),
-                    ),
-            )
-            .child(pressable(
-                div()
-                    .id(("new-tab-sem-open", row_idx))
-                    .flex()
-                    .flex_none()
-                    .h(px(theme.fixed_height(24.)))
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded(px(theme.radius_md))
-                    .border_1()
-                    .border_color(open_border)
-                    .bg(open_bg)
-                    .px(px(9.))
-                    .cursor_pointer()
-                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_open.update(cx, |st, cx| {
-                            open_semantic_hit(
-                                st,
-                                &key_open,
-                                att_open.as_deref(),
-                                &title_open,
-                                page_idx,
-                                &query_open,
-                                &tab_id_open,
-                                cx,
-                            );
-                        });
-                    })
-                    .child(icon("file-text", 13., open_fg))
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(open_fg)
-                            .whitespace_nowrap()
-                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpen)),
-                    ),
-                theme,
-                open_hover,
-                true,
-            ));
-
-        let header_row = div()
-            .flex()
-            .w_full()
-            .items_start()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_family(theme.font_title.clone())
-                    .text_size(px(14.8 * theme.scale))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .truncate()
-                    .when(title_rtl, |d| d.text_right())
-                    .child(auto_bidi(&title_str)),
-            )
-            .child(right);
-
-        let mut meta_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .mt(px(2.));
-        if !meta.is_empty() {
-            meta_row = meta_row.child(
-                div()
-                    .text_size(px(12. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .when(is_rtl(&meta), |d| d.text_right())
-                    .child(auto_bidi(&meta)),
-            );
-        }
-        meta_row = meta_row.child(
-            div()
-                .flex()
-                .flex_none()
-                .h(px(theme.fixed_height(18.)))
-                .items_center()
-                .gap(px(4.))
-                .rounded_full()
-                .border_1()
-                .border_color(if badge_accent {
-                    with_alpha(theme.primary, 0.24)
-                } else {
-                    theme.border
-                })
-                .bg(if badge_accent {
-                    theme.primary_soft
-                } else {
-                    theme.muted
-                })
-                .px(px(7.))
-                .child(icon(
-                    badge_icon,
-                    11.,
-                    if badge_accent {
-                        theme.primary_deep
-                    } else {
-                        theme.muted_foreground
-                    },
-                ))
-                .child(
-                    div()
-                        .text_size(px(10.5 * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if badge_accent {
-                            theme.primary_deep
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .whitespace_nowrap()
-                        .child(badge_label),
-                ),
-        );
-        if let Some(page_lbl) = page_hint {
-            meta_row = meta_row.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(theme.fixed_height(18.)))
-                    .items_center()
-                    .rounded_full()
-                    .bg(with_alpha(theme.primary, 0.10))
-                    .px(px(7.))
-                    .child(
-                        div()
-                            .text_size(px(10.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary_deep)
-                            .whitespace_nowrap()
-                            .child(page_lbl),
-                    ),
-            );
-        }
-
-        let mut card = div()
-            .id(("new-tab-sem-card", row_idx))
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .gap(px(4.))
-            .rounded(px(theme.radius_lg))
-            .px(px(14.))
-            .py(px(10.))
-            .cursor_pointer()
-            .bg(theme.card_surface_bg())
-            .border_1()
-            .border_color(theme.card_surface_border(false))
-            .hover(move |s| s.bg(hover_bg).border_color(theme.primary_line))
-            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                state_click.update(cx, |st, cx| {
-                    open_semantic_hit(
-                        st,
-                        &key_click,
-                        att_click.as_deref(),
-                        &title_click,
-                        page_idx,
-                        &query_click,
-                        &tab_id_click,
-                        cx,
-                    );
-                });
-            })
-            .child(header_row)
-            .child(meta_row);
-
-        if let Some((plain, highlights, snippet_rtl)) = snippet_block {
-            card = card.child(
-                div()
-                    .mt(px(3.))
-                    .rounded(px(theme.radius_md))
-                    .bg(with_alpha(theme.muted, 0.35))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .text_size(px(12.2 * theme.scale))
-                    .line_height(px(18. * theme.scale))
-                    .text_color(theme.foreground)
-                    .when(snippet_rtl, |d| d.text_right())
-                    .child(StyledText::new(plain).with_highlights(highlights)),
-            );
-        }
-
-        div()
-            .w_full()
-            .px(px(CARD_OUTER_PX))
-            .py(px(2.))
             .child(card)
             .into_any_element()
     }
@@ -4089,249 +3400,6 @@ fn primary_action_look(item: &ItemSummary) -> (SharedString, &'static str, PillT
     (zn_ui_theme::tr(zn_i18n::MsgId::NewTabOpenInLibrary), "arrow-right", PillTint::Neutral)
 }
 
-fn open_primary_for_item(
-    st: &mut AppState,
-    item: &ItemSummary,
-    item_index: usize,
-    tab_id: &str,
-    cx: &mut Context<AppState>,
-) {
-    let title = if item.title.trim().is_empty() {
-        "(untitled)"
-    } else {
-        item.title.as_str()
-    };
-
-    if item.item_type == "note" {
-        st.open_note_tab(&item.key, title, None, Some(tab_id), cx);
-        return;
-    }
-
-    if let Some(main) = st.main_file_to_open(item) {
-        st.open_attachment_replacing_new_tab(&main, title, &item.key, tab_id, cx);
-        return;
-    }
-
-    if item.item_type == "attachment" {
-        st.open_attachment_replacing_new_tab(&item.key, title, &item.key, tab_id, cx);
-        return;
-    }
-
-    if item.note_count > 0 && open_child_note_for_item(st, &item.key, tab_id, cx) {
-        return;
-    }
-
-    st.select_item(item.key.clone(), item_index, false, false, cx);
-    st.close_new_tab(tab_id, cx);
-}
-
-fn open_child_note_for_item(
-    st: &mut AppState,
-    parent_key: &str,
-    tab_id: &str,
-    cx: &mut Context<AppState>,
-) -> bool {
-    if let Some((note_key, note_title)) = st
-        .item_children
-        .get(parent_key)
-        .and_then(|kids| {
-            kids.iter()
-                .find(|c| c.item_type == "note")
-                .map(|c| (c.key.clone(), c.title.clone()))
-        })
-    {
-        st.open_note_tab(&note_key, &note_title, Some(parent_key.to_owned()), Some(tab_id), cx);
-        return true;
-    }
-
-    if let Some((note_key, note_title)) = st
-        .selected_detail
-        .as_ref()
-        .filter(|d| d.data.get("key").and_then(Value::as_str) == Some(parent_key))
-        .and_then(|d| {
-            d.children
-                .iter()
-                .find(|c| c.item_type == "note")
-                .map(|c| (c.key.clone(), c.title.clone()))
-        })
-    {
-        st.open_note_tab(&note_key, &note_title, Some(parent_key.to_owned()), Some(tab_id), cx);
-        return true;
-    }
-
-    let (_, notes) = st.list_recent_pdfs_and_notes("", NOTE_LOOKUP_LIMIT);
-    if let Some(note) = notes
-        .into_iter()
-        .find(|n| n.parent_key.as_deref() == Some(parent_key))
-    {
-        st.open_note_tab(
-            &note.note_key,
-            &note.title,
-            note.parent_key,
-            Some(tab_id),
-            cx,
-        );
-        return true;
-    }
-
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn open_semantic_hit(
-    st: &mut AppState,
-    item_key: &str,
-    matched_attachment_key: Option<&str>,
-    title: &str,
-    page_idx: usize,
-    query: &str,
-    tab_id: &str,
-    cx: &mut Context<AppState>,
-) {
-    let hit_title = if title.trim().is_empty() {
-        "(untitled)"
-    } else {
-        title
-    };
-    let q_opt = (!query.trim().is_empty()).then(|| query.trim().to_owned());
-    st.pending_reader_jump = Some((item_key.to_owned(), page_idx, q_opt));
-
-    if let Some(att_key) = matched_attachment_key.filter(|k| !k.is_empty()) {
-        st.open_attachment_replacing_new_tab(att_key, hit_title, item_key, tab_id, cx);
-        return;
-    }
-
-    if let Some(att_key) = st.main_file_of(item_key) {
-        st.open_attachment_replacing_new_tab(&att_key, hit_title, item_key, tab_id, cx);
-        return;
-    }
-
-    if let Some(att_key) = st.item_children.get(item_key).and_then(|kids| {
-        primary_attachment(kids)
-            .or_else(|| kids.iter().find(|c| c.item_type == "attachment"))
-            .map(|c| c.key.clone())
-    }) {
-        st.open_attachment_replacing_new_tab(&att_key, hit_title, item_key, tab_id, cx);
-        return;
-    }
-
-    if let Some((note_key, note_title)) = st.item_children.get(item_key).and_then(|kids| {
-        kids.iter()
-            .find(|c| c.item_type == "note")
-            .map(|c| (c.key.clone(), c.title.clone()))
-    }) {
-        st.open_note_tab(
-            &note_key,
-            &note_title,
-            Some(item_key.to_owned()),
-            Some(tab_id),
-            cx,
-        );
-        return;
-    }
-
-    let (pdfs, notes) = st.list_recent_pdfs_and_notes("", NOTE_LOOKUP_LIMIT);
-    if let Some(pdf) = pdfs
-        .into_iter()
-        .find(|p| p.item_key == item_key || p.att_key == item_key)
-    {
-        st.open_attachment_replacing_new_tab(&pdf.att_key, &pdf.title, &pdf.item_key, tab_id, cx);
-        return;
-    }
-    if let Some(note) = notes
-        .into_iter()
-        .find(|n| n.note_key == item_key || n.parent_key.as_deref() == Some(item_key))
-    {
-        st.open_note_tab(
-            &note.note_key,
-            &note.title,
-            note.parent_key,
-            Some(tab_id),
-            cx,
-        );
-        return;
-    }
-
-    let idx = st.items.iter().position(|i| i.key == item_key).unwrap_or(0);
-    st.select_item(item_key.to_owned(), idx, false, false, cx);
-    st.close_new_tab(tab_id, cx);
-}
-
-fn open_fulltext_hit(
-    st: &mut AppState,
-    hit: &SearchHit,
-    page_idx: usize,
-    query: &str,
-    tab_id: &str,
-    cx: &mut Context<AppState>,
-) {
-    let hit_title = if hit.title.trim().is_empty() {
-        "(untitled)"
-    } else {
-        hit.title.as_str()
-    };
-    let q_opt = (!query.trim().is_empty()).then(|| query.trim().to_owned());
-    st.pending_reader_jump = Some((hit.key.clone(), page_idx, q_opt));
-
-    if let Some(att_key) = hit
-        .matched_attachment_key
-        .as_deref()
-        .filter(|k| !k.is_empty())
-    {
-        st.open_attachment_replacing_new_tab(att_key, hit_title, &hit.key, tab_id, cx);
-        return;
-    }
-
-    if let Some(att_key) = st.main_file_of(&hit.key) {
-        st.open_attachment_replacing_new_tab(&att_key, hit_title, &hit.key, tab_id, cx);
-        return;
-    }
-
-    if let Some(att_key) = st.item_children.get(&hit.key).and_then(|kids| {
-        primary_attachment(kids)
-            .or_else(|| kids.iter().find(|c| c.item_type == "attachment"))
-            .map(|c| c.key.clone())
-    }) {
-        st.open_attachment_replacing_new_tab(&att_key, hit_title, &hit.key, tab_id, cx);
-        return;
-    }
-
-    if let Some((note_key, note_title)) = st.item_children.get(&hit.key).and_then(|kids| {
-        kids.iter()
-            .find(|c| c.item_type == "note")
-            .map(|c| (c.key.clone(), c.title.clone()))
-    }) {
-        st.open_note_tab(&note_key, &note_title, Some(hit.key.clone()), Some(tab_id), cx);
-        return;
-    }
-
-    let (pdfs, notes) = st.list_recent_pdfs_and_notes("", NOTE_LOOKUP_LIMIT);
-    if let Some(pdf) = pdfs
-        .into_iter()
-        .find(|p| p.item_key == hit.key || p.att_key == hit.key)
-    {
-        st.open_attachment_replacing_new_tab(&pdf.att_key, &pdf.title, &pdf.item_key, tab_id, cx);
-        return;
-    }
-    if let Some(note) = notes
-        .into_iter()
-        .find(|n| n.note_key == hit.key || n.parent_key.as_deref() == Some(hit.key.as_str()))
-    {
-        st.open_note_tab(
-            &note.note_key,
-            &note.title,
-            note.parent_key,
-            Some(tab_id),
-            cx,
-        );
-        return;
-    }
-
-    let idx = st.items.iter().position(|i| i.key == hit.key).unwrap_or(0);
-    st.select_item(hit.key.clone(), idx, false, false, cx);
-    st.close_new_tab(tab_id, cx);
-}
-
 fn render_group_header(
     state: &Entity<AppState>,
     row_idx: usize,
@@ -4456,55 +3524,4 @@ fn meta_sep(size: Pixels, theme: &ThemeTokens) -> impl IntoElement {
         .text_size(size)
         .text_color(theme.muted_foreground)
         .child("·")
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use gpui::{AppContext as _, TestAppContext};
-    use zn_ui_state::ActiveTab;
-
-    use super::*;
-
-    /// The library lists none of the items here, so the main file comes from the files that are already read.
-    #[gpui::test]
-    fn a_hit_opens_the_main_file_and_not_the_oldest_one(cx: &mut TestAppContext) {
-        let file = |key: &str, content_type: &str| zn_ui_state::ChildSummary {
-            key: key.to_owned(),
-            item_type: "attachment".to_owned(),
-            title: key.to_owned(),
-            content_type: Some(content_type.to_owned()),
-            link_mode: Some("imported_file".to_owned()),
-            has_file: true,
-            annotation_count: 0,
-            agent_file: false,
-        };
-        for fulltext in [false, true] {
-            let mut app = AppState::open(None, true).expect("demo state");
-            app.items = Default::default();
-            app.item_children.insert(
-                "ARTICLE1".to_owned(),
-                vec![file("WEBPAGE1", "text/html"), file("MAINPDF1", "application/pdf")],
-            );
-            let state = cx.new(|_| app);
-            state.update(cx, |st, cx| {
-                if fulltext {
-                    let hit = SearchHit {
-                        key: "ARTICLE1".to_owned(),
-                        title: "An article".to_owned(),
-                        creators_summary: String::new(),
-                        year: None,
-                        snippet: String::new(),
-                        matched_in: Vec::new(),
-                        rank: 0.0,
-                        matched_attachment_key: None,
-                        matched_page: None,
-                    };
-                    open_fulltext_hit(st, &hit, 0, "", "tab", cx);
-                } else {
-                    open_semantic_hit(st, "ARTICLE1", None, "An article", 0, "", "tab", cx);
-                }
-                assert_eq!(st.active_tab, ActiveTab::Reader("MAINPDF1".to_owned()), "fulltext: {fulltext}");
-            });
-        }
-    }
 }

@@ -180,3 +180,5 @@ pub fn universal_cite_format_label(fmt: UniversalCiteFormat) -> zn_i18n::SharedT
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_db::files::storage::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
 pub use zn_search::search::fts::SearchHit;
+pub use zn_search::search::query::MatchedIn;
+pub use zn_search::semantic::store::HybridSearchHit;

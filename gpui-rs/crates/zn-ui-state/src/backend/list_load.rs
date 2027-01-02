@@ -633,6 +633,14 @@ pub fn load_children_for_parents(
 }
 
 impl AppState {
+    /// The attachments and notes of an item, oldest first, whether or not the list shows them.
+    pub fn children_of(&self, key: &str) -> Vec<ChildSummary> {
+        self.item_children.get(key).cloned().unwrap_or_else(|| {
+            let base_dir = self.attachments_base_dir.as_deref();
+            load_children_for_parents(&*self.db, &self.db_path, &[key.to_owned()], base_dir).remove(key).unwrap_or_default()
+        })
+    }
+
     /// Replace the attachments and notes that the list shows below an item.
     pub(super) fn set_item_children(&mut self, key: &str, mut children: Vec<ChildSummary>) {
         self.find_files(&mut children);

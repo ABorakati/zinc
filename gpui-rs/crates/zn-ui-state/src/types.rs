@@ -104,28 +104,6 @@ pub struct SharedFieldSummary {
     pub state: SharedFieldValue,
 }
 
-/// Summary row for a PDF / readable document shown on the New Tab page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewTabPdfEntry {
-    pub att_key: String,
-    pub item_key: String,
-    pub title: String,
-    pub subtitle: String,
-    pub content_type: String,
-    pub file_path: Option<String>,
-}
-
-/// Summary row for a standalone or child note shown on the New Tab page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewTabNoteEntry {
-    pub note_key: String,
-    pub parent_key: Option<String>,
-    pub title: String,
-    pub snippet: String,
-    pub parent_title: Option<String>,
-    pub date_modified: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LibraryView {

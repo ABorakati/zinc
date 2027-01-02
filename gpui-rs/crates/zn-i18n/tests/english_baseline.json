@@ -1846,7 +1846,6 @@
       "other": "{formatted} hits"
     },
     "list.fulltext.no_matches": "No full-text matches",
-    "list.fulltext.prompt": "Type to search titles, notes and full text",
     "list.fulltext.source_metadata": "Metadata",
     "list.fulltext.source_pdf": "PDF full text",
     "list.group.author": "First author",
@@ -1924,7 +1923,6 @@
     "list.semantic.keyword": "Keyword",
     "list.semantic.keyword_hybrid": "Keyword + Semantic",
     "list.semantic.no_matches": "No semantic or keyword matches",
-    "list.semantic.prompt": "Type a concept or keywords for semantic & hybrid search",
     "list.semantic.result_count": {
       "one": "{formatted} result",
       "other": "{formatted} results"

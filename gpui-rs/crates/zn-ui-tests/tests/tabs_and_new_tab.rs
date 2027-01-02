@@ -206,8 +206,8 @@ fn tab_reordering_moves_library_tab_and_updates_cycle_order(cx: &mut TestAppCont
 fn new_tab_button_and_shortcut_open_launcher_and_create_fullscreen_note(cx: &mut TestAppContext) {
     let mut r = open_tabs_rig(cx, "tabs-new-tab-and-note");
 
-    // Seed one parent item + PDF attachment and one standalone note in the temp DB.
-    let (parent_key, att_key, existing_note_key) = r.state.update(r.cx, |st, _| {
+    // Seed one parent item with a PDF attachment in the temp DB.
+    let (parent_key, att_key) = r.state.update(r.cx, |st, _| {
         let mut parent = Map::new();
         parent.insert("itemType".into(), json!("journalArticle"));
         parent.insert("title".into(), json!("Cardiac MRI Biomarkers"));
@@ -252,36 +252,9 @@ fn new_tab_button_and_shortcut_open_launcher_and_create_fullscreen_note(cx: &mut
             )
             .expect("set attachment path");
 
-        let mut note = Map::new();
-        note.insert("itemType".into(), json!("note"));
-        note.insert(
-            "note".into(),
-            json!("<div data-schema-version=\"9\"><h1>Methods Scratchpad</h1><p>Draft protocol.</p></div>"),
-        );
-        let n = create_item(
-            &*st.db(),
-            &note,
-            Some(st.library_id),
-            CreateItemOptions::default(),
-        )
-        .expect("create standalone note");
-        let n_key = n.data["key"].as_str().unwrap().to_owned();
         st.reload_items_sync();
-        (p_key, a_key, n_key)
+        (p_key, a_key)
     });
-
-    // Verify DB listing helper finds both PDF and note and filters accurately.
-    let (pdfs, notes) = r
-        .state
-        .read_with(r.cx, |st, _| st.list_recent_pdfs_and_notes("", 20));
-    assert!(pdfs.iter().any(|p| p.att_key == att_key));
-    assert!(notes.iter().any(|n| n.note_key == existing_note_key));
-
-    let (filtered_pdfs, filtered_notes) = r
-        .state
-        .read_with(r.cx, |st, _| st.list_recent_pdfs_and_notes("Cardiac", 20));
-    assert_eq!(filtered_pdfs.len(), 1);
-    assert!(filtered_notes.is_empty());
 
     // 1. Click the `+` New Tab button in the top bar.
     let plus_bounds = r

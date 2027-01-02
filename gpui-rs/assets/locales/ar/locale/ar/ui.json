@@ -595,7 +595,6 @@
       "other": "تم نسخ {count} استشهاد"
     },
     "list.fulltext.no_matches": "لا توجد نتائج مطابقة في النص الكامل",
-    "list.fulltext.prompt": "اكتب للبحث في العناوين والملاحظات والنص الكامل",
     "list.fulltext.source_pdf": "النص الكامل لملف PDF",
     "list.fulltext.source_metadata": "البيانات الوصفية",
     "list.match_count": {
@@ -610,7 +609,6 @@
     "list.semantic.keyword_hybrid": "كلمات مفتاحية + دلالي",
     "list.semantic.keyword": "كلمات مفتاحية",
     "list.semantic.building_index": "جارٍ بناء فهرس البحث الدلالي… ({done} / {total})",
-    "list.semantic.prompt": "اكتب مفهوماً أو كلمات مفتاحية للبحث الدلالي والهجين",
     "list.semantic.disabled": "البحث بالمعنى (البحث الدلالي) متوقف. شغّله في الإعدادات > الذكاء الاصطناعي.",
     "list.semantic.no_matches": "لا توجد نتائج دلالية أو بالكلمات المفتاحية",
     "new_tab.scope.pdfs_docs": "ملفات PDF والمستندات",
