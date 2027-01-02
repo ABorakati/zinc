@@ -38,6 +38,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Citing finds every paper:** the Citation Manager, its sidebar and the citation window for Word and LibreOffice searched only the list in the main window. With a collection, a search or the Trash open, papers were missing. Now they search My Library and your groups, find every author of a paper, and ignore accents. With Zinc closed, the first papers are there almost at once.
 - **Reference lists in APA match Zotero's:** the first word after a colon in a title now has a capital ("Sleep and memory: A five-year study") in APA, Academy of Management and Freshwater Science styles, and in the journal styles based on them. In LibreOffice and Word, the list now has the line spacing of its style, which is double in APA, and the indent that Zotero gives numbered lists. In a document that already has a list, choose the style again to get the new spacing.
 - **Smooth scrolling while you edit:** in a large library, the item pane scrolled slowly while you edited an author, a publication, a publisher or a place. With 12,000 papers, scrolling now takes about a tenth of the time.
 - **The citation window opens faster from Word and LibreOffice:** Zinc noticed the request up to 0.4 seconds late.
