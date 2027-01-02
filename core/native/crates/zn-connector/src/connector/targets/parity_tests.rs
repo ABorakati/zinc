@@ -6,6 +6,7 @@ use serde_json::{json, Map, Value};
 use zn_base::types::ApiRequest;
 use zn_db::db::collections::{create_collection, CreateCollectionOptions};
 use zn_db::db::items::{create_item, CreateItemOptions};
+use zn_db::db::libraries::{upsert_group_library, GroupInfo};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 
 fn library_with_tree_and_tags() -> RusqliteBackend {
@@ -159,4 +160,18 @@ fn the_collection_the_ui_has_selected_is_reported_and_bad_selections_are_refused
     let got = handle_ui_api(&db, &state, &ui_req("GET", "/api/ui/selection", None)).unwrap();
     let gj: Value = serde_json::from_slice(&got.body).unwrap();
     assert_eq!(gj["selection"]["kind"], "trash");
+}
+
+#[test]
+fn only_a_selection_in_a_group_is_forgotten() {
+    let db = library_with_tree_and_tags();
+    let group = GroupInfo { group_id: 777, name: "Lab".into(), editable: true, files_editable: true, version: 1 };
+    let group = upsert_group_library(&db, &group).unwrap().id;
+    let state = ConnectorState::new();
+    assert!(state.set_selection(&json!({ "kind": "collection", "key": "COLLAAA2" })));
+    leave_group_selection(&db, &state);
+    assert_eq!(open_target(&db, &state).unwrap().collection_key(), Some("COLLAAA2"));
+    assert!(state.set_selection(&json!({ "kind": "library", "libraryId": group })));
+    leave_group_selection(&db, &state);
+    assert_eq!(state.get_selection(), UiSelection::default());
 }

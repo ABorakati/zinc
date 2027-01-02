@@ -920,6 +920,7 @@ impl AppState {
             None,
             &StoreOpts {
                 parent_key: Some(parent_key),
+                library_id: None,
                 collection_key: None,
                 bytes,
                 url: &attachment.url,

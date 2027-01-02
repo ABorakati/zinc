@@ -19,7 +19,7 @@ use zn_core::connector::handlers::{
 use zn_core::connector::session::{global_sessions, SerializedSession};
 use zn_core::connector::sessions::{cancel_session, is_cancelled, session_items, trash_session};
 use zn_core::connector::state::{global_state, is_valid_key_token, set_wasm_clock_ms};
-use zn_core::connector::targets::{resolve_target, ResolvedTarget};
+use zn_core::connector::targets::{leave_group_selection, resolve_target, ResolvedTarget};
 use zn_core::connector::ui::handle_ui_api_at;
 use zn_core::db::keys::in_tx;
 use zn_core::error::{CoreError, CoreResult};
@@ -538,6 +538,7 @@ pub fn connector_request(env: &Env<'_>, req: &ApiRequest) -> Option<ApiResponse>
     }
     if is_selection_method(method) {
         refresh_selection(env);
+        leave_group_selection(env.db, global_state());
     }
     let before_rowid = if is_attachment_creating_method(method) {
         max_item_rowid(env.db)
@@ -1397,6 +1398,26 @@ mod tests {
             .get_str("path")
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn a_save_stays_in_my_library_while_a_group_is_open() {
+        let _g = serial();
+        let db = library();
+        db.execute_batch(
+            "INSERT INTO libraries(id, type, group_id, name, editable, files_editable) VALUES(2, 'group', 98, 'Lab', 1, 1);
+             INSERT INTO collections(key, name, library_id) VALUES('GROUPCO1', 'Papers', 2);",
+        )
+        .unwrap();
+        let fs = MemFs::default();
+        let e = env(&db, &fs);
+        let open = json!({ "kind": "collection", "key": "GROUPCO1" });
+        assert_eq!(connector_request(&e, &req("POST", "/api/ui/selection", Some(open))).unwrap().status, 200);
+        let save = json!({ "sessionID": "BR-G1", "items": [article("Kept private")] });
+        assert_eq!(connector_request(&e, &req("POST", "/connector/saveItems", Some(save))).unwrap().status, 201);
+        let rows = db.query_rows("SELECT library_id FROM items WHERE title = 'Kept private'", &[]).unwrap();
+        assert_eq!(rows[0].get_i64("library_id"), Some(1));
+        SELECTION_FROM_UI.store(false, Ordering::Relaxed);
     }
 
     #[test]

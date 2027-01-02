@@ -528,6 +528,44 @@ pub fn copy_items_with_fs(
     Ok(copier.report)
 }
 
+/// Moves a top-level item with its notes and files into another library, as Zotero does when the user picks another
+/// library after a save: the original is erased, and nothing links to it. Returns the old and the new key of the item
+/// and of each child. Files that the library does not take are erased too. After an error, the original is still there.
+pub fn move_item_with_fs(
+    db: &dyn SqlBackend,
+    fs: &dyn FsBackend,
+    key: &str,
+    library_id: i64,
+    env: &AddFileEnv,
+) -> CoreResult<Vec<(String, String)>> {
+    assert_writable(db, library_id)?;
+    let Some(source) = sources(db, "i.parent_key IS NULL AND i.key = ?", key)?.into_iter().next() else {
+        return Err(CoreError::http(404, "item not found"));
+    };
+    assert_writable(db, source.library_id)?;
+    let everything = CopyOptions { notes: true, agent_files: true };
+    let mut copier = Copier::new(db, fs, library_id, everything, env)?;
+    copier.all_or_nothing(|copier| {
+        let Some(copy) = copier.copy_one(&source, None)? else {
+            return Err(CoreError::http(403, "the library does not take this file"));
+        };
+        for child in sources(db, "i.parent_key = ?", key)? {
+            copier.copy_one(&child, Some(&copy))?;
+        }
+        if copier.report.files_missing > 0 {
+            return Err(CoreError::http(409, "a file of the item is not on this computer"));
+        }
+        // Copying links the two. A link that the original holds is erased with it.
+        if source.library_id != USER_LIBRARY {
+            for made in &copier.made {
+                edit_links(db, &made.copy, Vec::clear)?;
+            }
+        }
+        copier.erase(key)
+    })?;
+    Ok(copier.made.into_iter().map(|made| (made.original, made.copy)).collect())
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "copy_to_library/tests.rs"]
 mod tests;

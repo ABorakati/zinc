@@ -733,6 +733,7 @@ mod tests {
             Some(&src_path.to_string_lossy()),
             &StoreOpts {
                 parent_key: Some(&fr_key),
+                library_id: None,
                 collection_key: None,
                 bytes: pdf_bytes,
                 url: "https://example.org/quokka.pdf",

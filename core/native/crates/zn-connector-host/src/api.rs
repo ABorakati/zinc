@@ -3146,6 +3146,7 @@ mod tests {
             Some(&db_str),
             &StoreOpts {
                 parent_key: Some(&item_key),
+                library_id: None,
                 collection_key: None,
                 bytes: pdf_bytes,
                 url: "https://example.org/a.pdf",

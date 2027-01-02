@@ -1,57 +1,65 @@
-//! Save targets as the Connector sees them: tree-view IDs `"L1"` and `"C<collectionKey>"` (`core/src/connector/targets.ts`).
+//! Save targets as the Connector sees them: tree-view IDs `"L<library>"` and `"C<collectionKey>"` (`core/src/connector/targets.ts`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::connector::state::ConnectorState;
-use zn_base::error::CoreResult;
+use crate::connector::state::{ConnectorState, SelectionKind, UiSelection};
+use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::SqlBackend;
 use zn_db::db::collections::{get_collection, list_collections, Collection};
-use zn_db::db::libraries::{get_library, library_of_collection, USER_LIBRARY};
+use zn_db::db::libraries::{get_library, library_of_collection, list_libraries, Library, USER_LIBRARY};
 use zn_db::db::tags::list_tags;
 
-pub const LIBRARY_ID: i64 = 1;
-pub const LIBRARY_TARGET: &str = "L1";
 pub const LIBRARY_NAME: &str = "My Library";
 
-/// The collection the UI currently has selected, or `None` (library / unfiled / trash / saved search / gone / group).
-pub fn selected_collection(
-    db: &dyn SqlBackend,
-    state: &ConnectorState,
-) -> CoreResult<Option<Collection>> {
-    let s = state.get_selection();
-    let Some(key) = s.key.as_deref() else {
-        return Ok(None);
-    };
-    if s.kind != crate::connector::state::SelectionKind::Collection || key.is_empty() {
-        return Ok(None);
-    }
-    let lib = library_of_collection(db, key)?;
-    if lib.is_some_and(|l| l != USER_LIBRARY) {
-        return Ok(None);
-    }
-    get_collection(db, key)
+/// Where a save goes: a library, and a collection in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveTarget {
+    pub library: Library,
+    pub collection: Option<Collection>,
 }
 
-/// The name of the group library the UI has open when that is why saves go to My Library, else `None`.
-pub fn group_selection(db: &dyn SqlBackend, state: &ConnectorState) -> CoreResult<Option<String>> {
-    let s = state.get_selection();
-    let Some(key) = s.key.as_deref() else {
-        return Ok(None);
-    };
-    if s.kind != crate::connector::state::SelectionKind::Collection || key.is_empty() {
-        return Ok(None);
+impl SaveTarget {
+    pub fn id(&self) -> String {
+        target_id_for(self.library.id, self.collection.as_ref().map(|c| c.key.as_str()))
     }
-    let lib = library_of_collection(db, key)?;
-    if let Some(l) = lib.filter(|&l| l != USER_LIBRARY) {
-        let name = get_library(db, l)?
-            .map(|g| g.name)
-            .unwrap_or_else(|| "a group library".to_owned());
-        Ok(Some(name))
-    } else {
-        Ok(None)
+
+    pub fn collection_key(&self) -> Option<&str> {
+        self.collection.as_ref().map(|c| c.key.as_str())
     }
+}
+
+fn takes_items(library: &Library) -> bool {
+    library.editable && !library.removed
+}
+
+fn library(db: &dyn SqlBackend, id: i64) -> CoreResult<Library> {
+    get_library(db, id)?.ok_or_else(|| CoreError::http(404, format!("no library {id}")))
+}
+
+/// The library the UI has open, and the collection when one is selected.
+fn open_target(db: &dyn SqlBackend, state: &ConnectorState) -> CoreResult<SaveTarget> {
+    let selection = state.get_selection();
+    if selection.kind == SelectionKind::Collection
+        && let Some(key) = selection.key.as_deref()
+        && let Some(collection) = get_collection(db, key)?
+    {
+        let id = library_of_collection(db, key)?.unwrap_or(USER_LIBRARY);
+        return Ok(SaveTarget { library: library(db, id)?, collection: Some(collection) });
+    }
+    let open = selection.library_id.map(|id| get_library(db, id)).transpose()?.flatten();
+    Ok(SaveTarget { library: open.map_or_else(|| library(db, USER_LIBRARY), Ok)?, collection: None })
+}
+
+/// Where a save goes now: what the UI has open, or My Library when that library takes no items (or, with
+/// `with_file`, no files).
+pub fn save_target(db: &dyn SqlBackend, state: &ConnectorState, with_file: bool) -> CoreResult<SaveTarget> {
+    let open = open_target(db, state)?;
+    if takes_items(&open.library) && (open.library.files_editable || !with_file) {
+        return Ok(open);
+    }
+    Ok(SaveTarget { library: library(db, USER_LIBRARY)?, collection: None })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,56 +80,48 @@ impl TargetError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTarget {
     Ok {
+        library_id: i64,
         collection_key: Option<String>,
-        redirected: bool,
     },
     Err(TargetError),
 }
 
-/// Parse a target ID (`"L1"`, `"C<key>"`) sent by the extension.
+/// Parse a target ID (`"L<library>"`, `"C<collection key>"`) sent by the extension.
 pub fn resolve_target(db: &dyn SqlBackend, id: Option<&str>) -> CoreResult<ResolvedTarget> {
-    let Some(id) = id else {
+    let id = id.unwrap_or_default();
+    let (library_id, collection_key) = if let Some(key) = id.strip_prefix('C').filter(|key| !key.is_empty()) {
+        let Some(library_id) = library_of_collection(db, key)? else {
+            return Ok(ResolvedTarget::Err(TargetError::CollectionNotFound));
+        };
+        (library_id, Some(key.to_owned()))
+    } else if let Some(library_id) = id.strip_prefix('L').and_then(|id| id.parse().ok()) {
+        (library_id, None)
+    } else {
         return Ok(ResolvedTarget::Err(TargetError::InvalidTarget));
     };
-    if id.len() < 2 {
+    let Some(library) = get_library(db, library_id)? else {
         return Ok(ResolvedTarget::Err(TargetError::InvalidTarget));
-    }
-    if let Some(rest) = id.strip_prefix('L') {
-        let _ = rest;
-        return if id == LIBRARY_TARGET {
-            Ok(ResolvedTarget::Ok {
-                collection_key: None,
-                redirected: false,
-            })
-        } else {
-            Ok(ResolvedTarget::Err(TargetError::InvalidTarget))
-        };
-    }
-    if let Some(key) = id.strip_prefix('C') {
-        if get_collection(db, key)?.is_none() {
-            return Ok(ResolvedTarget::Err(TargetError::CollectionNotFound));
-        }
-        // A group collection (e.g. one the UI had open): save to My Library rather than fail.
-        let lib = library_of_collection(db, key)?;
-        return if lib.is_some_and(|l| l != USER_LIBRARY) {
-            Ok(ResolvedTarget::Ok {
-                collection_key: None,
-                redirected: true,
-            })
-        } else {
-            Ok(ResolvedTarget::Ok {
-                collection_key: Some(key.to_owned()),
-                redirected: false,
-            })
-        };
-    }
-    Ok(ResolvedTarget::Err(TargetError::InvalidTarget))
+    };
+    // A group that has become read-only since the list was shown: save to My Library rather than fail.
+    Ok(if takes_items(&library) {
+        ResolvedTarget::Ok { library_id, collection_key }
+    } else {
+        ResolvedTarget::Ok { library_id: USER_LIBRARY, collection_key: None }
+    })
 }
 
-pub fn target_id_for(collection_key: Option<&str>) -> String {
+pub fn target_id_for(library_id: i64, collection_key: Option<&str>) -> String {
     match collection_key.filter(|s| !s.is_empty()) {
         Some(k) => format!("C{k}"),
-        None => LIBRARY_TARGET.to_owned(),
+        None => format!("L{library_id}"),
+    }
+}
+
+/// Forget the selection when it is in a group. The popup of the Zinc Web extension lists only My Library, so its saves
+/// must not end up in a group that others can read.
+pub fn leave_group_selection(db: &dyn SqlBackend, state: &ConnectorState) {
+    if !open_target(db, state).is_ok_and(|target| target.library.id == USER_LIBRARY) {
+        state.set_selection_typed(UiSelection::default());
     }
 }
 
@@ -158,13 +158,20 @@ pub struct SelectedCollectionResponse {
     pub tags: BTreeMap<String, Vec<TagEntry>>,
 }
 
-/// The body of `/connector/getSelectedCollection`: the selected target plus the library/collection tree and tags.
-pub fn selected_collection_response(
-    db: &dyn SqlBackend,
-    state: &ConnectorState,
-) -> CoreResult<SelectedCollectionResponse> {
-    let sel = selected_collection(db, state)?;
-    let all = list_collections(db, USER_LIBRARY)?;
+fn library_name(library: &Library) -> String {
+    if library.id == USER_LIBRARY { LIBRARY_NAME.to_owned() } else { library.name.clone() }
+}
+
+/// A library and its collections, each below its parent.
+fn library_targets(db: &dyn SqlBackend, library: &Library, recent: &HashSet<String>) -> CoreResult<Vec<TargetEntry>> {
+    let entry = |id: String, name: String, level: usize| TargetEntry {
+        recent: recent.contains(&id).then_some(true),
+        id,
+        name,
+        files_editable: library.files_editable,
+        level,
+    };
+    let all = list_collections(db, library.id)?;
     let all_keys: HashSet<&str> = all.iter().map(|c| c.key.as_str()).collect();
     let mut children: HashMap<Option<&str>, Vec<&Collection>> = HashMap::new();
     for c in &all {
@@ -172,75 +179,51 @@ pub fn selected_collection_response(
         children.entry(p).or_default().push(c);
     }
 
-    let recent = state.recent_target_ids();
-    let mut targets = vec![TargetEntry {
-        id: LIBRARY_TARGET.to_owned(),
-        name: LIBRARY_NAME.to_owned(),
-        files_editable: true,
-        level: 0,
-        recent: recent.contains(LIBRARY_TARGET).then_some(true),
-    }];
-
-    fn walk<'a>(
-        parent: Option<&'a str>,
-        level: usize,
-        children: &HashMap<Option<&'a str>, Vec<&'a Collection>>,
-        recent: &HashSet<String>,
-        seen: &mut HashSet<String>,
-        targets: &mut Vec<TargetEntry>,
-    ) {
-        let Some(list) = children.get(&parent) else {
-            return;
-        };
-        for c in list {
-            if !seen.insert(c.key.clone()) {
-                continue;
-            }
-            let id = format!("C{}", c.key);
-            let is_recent = recent.contains(&id).then_some(true);
-            targets.push(TargetEntry {
-                id,
-                name: c.name.clone(),
-                files_editable: true,
-                level,
-                recent: is_recent,
-            });
-            walk(
-                Some(c.key.as_str()),
-                level + 1,
-                children,
-                recent,
-                seen,
-                targets,
-            );
+    let mut targets = vec![entry(target_id_for(library.id, None), library_name(library), 0)];
+    let mut seen = HashSet::new();
+    let below = |parent: Option<&str>, level: usize| {
+        children.get(&parent).into_iter().flatten().rev().map(|c| (*c, level)).collect::<Vec<_>>()
+    };
+    let mut open = below(None, 1);
+    while let Some((collection, level)) = open.pop() {
+        if seen.insert(collection.key.as_str()) {
+            targets.push(entry(target_id_for(library.id, Some(&collection.key)), collection.name.clone(), level));
+            open.extend(below(Some(&collection.key), level + 1));
         }
     }
+    Ok(targets)
+}
 
-    let mut seen = HashSet::new();
-    walk(None, 1, &children, &recent, &mut seen, &mut targets);
+/// The body of `/connector/getSelectedCollection`: where a save goes now, and the collections and tags of every
+/// library that takes items.
+pub fn selected_collection_response(
+    db: &dyn SqlBackend,
+    state: &ConnectorState,
+) -> CoreResult<SelectedCollectionResponse> {
+    let open = open_target(db, state)?;
+    let target = save_target(db, state, false)?;
+    let notice = (target.library.id != open.library.id)
+        .then(|| format!("You cannot edit \"{}\": items are saved to {LIBRARY_NAME}.", open.library.name));
 
-    let group = group_selection(db, state)?;
-    let notice =
-        group.map(|g| format!("\"{g}\" is a group library: items are saved to {LIBRARY_NAME}."));
+    let recent = state.recent_target_ids();
+    let mut targets = Vec::new();
     let mut tags = BTreeMap::new();
-    let tag_list = list_tags(db, USER_LIBRARY)?
-        .into_iter()
-        .map(|t| TagEntry { tag: t.tag })
-        .collect();
-    tags.insert(LIBRARY_TARGET.to_owned(), tag_list);
+    for library in list_libraries(db, false)?.iter().filter(|library| takes_items(library)) {
+        targets.extend(library_targets(db, library, &recent)?);
+        let used = list_tags(db, library.id)?.into_iter().map(|t| TagEntry { tag: t.tag }).collect();
+        tags.insert(target_id_for(library.id, None), used);
+    }
 
+    let library_name = library_name(&target.library);
     Ok(SelectedCollectionResponse {
         notice,
-        library_id: LIBRARY_ID,
-        library_name: LIBRARY_NAME.to_owned(),
+        library_id: target.library.id,
         library_editable: true,
-        files_editable: true,
+        files_editable: target.library.files_editable,
         editable: true,
-        id: sel.as_ref().map(|c| format!("C{}", c.key)),
-        name: sel
-            .as_ref()
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| LIBRARY_NAME.to_owned()),
+        id: target.collection.as_ref().map(|_| target.id()),
+        name: target.collection.as_ref().map_or_else(|| library_name.clone(), |c| c.name.clone()),
+        library_name,
         targets,
         tags,
     })
@@ -302,15 +285,15 @@ mod tests {
         assert_eq!(
             resolve_target(&db, Some("L1")).unwrap(),
             ResolvedTarget::Ok {
+                library_id: 1,
                 collection_key: None,
-                redirected: false
             }
         );
         assert_eq!(
             resolve_target(&db, Some("CCOLLAAA1")).unwrap(),
             ResolvedTarget::Ok {
+                library_id: 1,
                 collection_key: Some("COLLAAA1".into()),
-                redirected: false
             }
         );
         assert_eq!(
@@ -347,8 +330,8 @@ mod tests {
         assert_eq!(
             resolve_target(&db, Some("CGROUPCOL1")).unwrap(),
             ResolvedTarget::Ok {
+                library_id: 1,
                 collection_key: None,
-                redirected: true
             }
         );
     }

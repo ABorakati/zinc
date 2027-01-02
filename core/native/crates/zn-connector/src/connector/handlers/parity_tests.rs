@@ -836,6 +836,7 @@ fn attachment_resolver_returns_the_attached_title_and_reports_failure_as_text() 
             None,
             &StoreOpts {
                 parent_key: Some(key),
+                library_id: None,
                 collection_key: None,
                 bytes: &[1, 2, 3],
                 url: "https://oa.example/paper.pdf",
@@ -1128,4 +1129,191 @@ fn a_snapshot_session_never_fetches_loopback_file_or_foreign_urls() {
     assert!(fx.http.calls.borrow().is_empty());
     let page = find_top(&fx.db, "An example page").unwrap();
     assert!(children(&fx.db, &key_of(&page)).is_empty());
+}
+
+// ---------------------------------------------------------------- group libraries
+
+/// A group with a collection below another one. Returns its library id.
+fn add_group(fx: &Fx, editable: bool, files_editable: bool) -> i64 {
+    let group = GroupInfo { group_id: 777, name: "Lab".into(), editable, files_editable, version: 1 };
+    let id = upsert_group_library(&fx.db, &group).unwrap().id;
+    fx.db
+        .execute_batch(&format!(
+            "INSERT INTO collections(key, name, library_id) VALUES('GROUPCO1', 'Papers', {id});
+             INSERT INTO collections(key, name, parent_key, library_id) VALUES('GROUPCO2', 'Theory', 'GROUPCO1', {id});"
+        ))
+        .unwrap();
+    id
+}
+
+/// `type title` of every item of a library, sorted.
+fn items_in(fx: &Fx, library_id: i64) -> Vec<String> {
+    let sql = "SELECT item_type || ' ' || COALESCE(title, '') AS t FROM items WHERE library_id = ? AND deleted = 0 ORDER BY t";
+    let rows = fx.db.query_rows(sql, &[SqlValue::Integer(library_id)]).unwrap();
+    rows.iter().map(|row| row.get_str("t").unwrap().trim().to_owned()).collect()
+}
+
+fn paper(session: &str) -> Value {
+    let item = json!({ "id": "p1", "itemType": "journalArticle", "title": "A paper", "attachments": [], "notes": [] });
+    save_body(vec![item], session)
+}
+
+fn send_pdf(fx: &Fx, session: &str, parent: &str, title: &str) -> ApiResponse {
+    let meta = json!({ "sessionID": session, "parentItemID": parent, "id": title, "title": title, "url": "https://example.org/a.pdf" });
+    fx.send(raw_req(
+        "/connector/saveAttachment",
+        b"%PDF-1.4 a",
+        &[("Content-Type", "application/pdf"), ("X-Metadata", &meta.to_string())],
+    ))
+}
+
+#[test]
+fn the_targets_are_the_collections_of_every_library_that_takes_items() {
+    let fx = Fx::new("zn-par-gtargets");
+    let group = add_group(&fx, true, false);
+    let root = format!("L{group}");
+    fx.select(json!({ "kind": "library", "libraryId": group }));
+    let answer = json_of(&fx.post("/connector/getSelectedCollection", json!({})));
+    assert_eq!(answer["libraryID"], group);
+    assert_eq!((&answer["id"], &answer["name"], &answer["libraryName"]), (&Value::Null, &json!("Lab"), &json!("Lab")));
+    assert_eq!((&answer["filesEditable"], answer.get("notice")), (&json!(false), None));
+    let targets: Vec<_> = answer["targets"].as_array().unwrap().iter().map(|t| {
+        (t["id"].as_str().unwrap(), t["level"].as_i64().unwrap(), t["filesEditable"].as_bool().unwrap())
+    }).collect();
+    assert_eq!(targets[0], ("L1", 0, true));
+    assert_eq!(targets[targets.len() - 3..], [(root.as_str(), 0, false), ("CGROUPCO1", 1, false), ("CGROUPCO2", 2, false)]);
+    assert!(answer["tags"].get("L1").is_some() && answer["tags"].get(&root).is_some());
+
+    fx.select(json!({ "kind": "collection", "key": "GROUPCO2" }));
+    let answer = json_of(&fx.post("/connector/getSelectedCollection", json!({})));
+    assert_eq!((&answer["id"], &answer["name"], &answer["libraryName"]), (&json!("CGROUPCO2"), &json!("Theory"), &json!("Lab")));
+
+    // A read-only group is not offered, and saves go to My Library.
+    make_read_only(&fx);
+    let answer = json_of(&fx.post("/connector/getSelectedCollection", json!({})));
+    assert_eq!((&answer["id"], &answer["libraryID"]), (&Value::Null, &json!(1)));
+    assert!(answer["notice"].as_str().unwrap().contains("Lab"));
+    assert!(answer["targets"].as_array().unwrap().iter().all(|t| t["id"] != root.as_str() && t["id"] != "CGROUPCO1"));
+}
+
+fn make_read_only(fx: &Fx) {
+    fx.db.execute("UPDATE libraries SET editable = 0 WHERE group_id = 777", &[]).unwrap();
+}
+
+#[test]
+fn saves_go_into_the_group_that_is_open() {
+    let fx = Fx::new("zn-par-gsave");
+    let group = add_group(&fx, true, true);
+    fx.select(json!({ "kind": "library", "libraryId": group }));
+    assert_eq!(fx.post("/connector/saveItems", paper("G1")).status, 201);
+    assert_eq!(send_pdf(&fx, "G1", "p1", "PDF").status, 201);
+    let page = json!({ "sessionID": "G2", "url": "https://example.org/p", "title": "Page" });
+    assert_eq!(fx.post("/connector/saveSnapshot", page).status, 201);
+    let import = raw_req("/connector/import?session=G3", b"TY  - JOUR\nTI  - Imported\nER  - \n", &[]);
+    assert_eq!(fx.send(import).status, 201);
+    let meta = json!({ "sessionID": "G4", "title": "Alone", "url": "https://example.org/b.pdf" }).to_string();
+    let pdf = [("Content-Type", "application/pdf"), ("X-Metadata", meta.as_str())];
+    assert_eq!(fx.send(raw_req("/connector/saveStandaloneAttachment", b"%PDF-1.4 b", &pdf)).status, 201);
+    assert_eq!(
+        items_in(&fx, group),
+        ["attachment Alone", "attachment PDF", "journalArticle A paper", "journalArticle Imported", "webpage Page"]
+    );
+    assert!(items_in(&fx, 1).is_empty());
+
+    fx.select(json!({ "kind": "collection", "key": "GROUPCO2" }));
+    assert_eq!(fx.post("/connector/saveItems", save_body(vec![article()], "G5")).status, 201);
+    assert_eq!(find_top(&fx.db, TITLE).unwrap().collections, ["GROUPCO2"]);
+    assert!(items_in(&fx, 1).is_empty());
+}
+
+#[test]
+fn another_library_as_the_target_moves_the_save_with_its_files_and_the_users_note() {
+    let fx = Fx::new("zn-par-gmove");
+    let group = add_group(&fx, true, true);
+    assert_eq!(fx.post("/connector/saveItems", paper("M1")).status, 201);
+    assert_eq!(send_pdf(&fx, "M1", "p1", "First").status, 201);
+    let update = |target: &str, note: &str| {
+        let body = json!({ "sessionID": "M1", "target": target, "tags": ["new"], "note": note });
+        assert_eq!(fx.post("/connector/updateSession", body).status, 200);
+    };
+    update("L1", "mine");
+    let before = key_of(&find_top(&fx.db, "A paper").unwrap());
+
+    update("CGROUPCO1", "mine");
+    assert!(items_in(&fx, 1).is_empty());
+    let moved = find_top(&fx.db, "A paper").unwrap();
+    assert_eq!((moved.collections.as_slice(), tags_of(&moved)), (&["GROUPCO1".to_owned()][..], vec![pair("new", 0)]));
+    assert_ne!(key_of(&moved), before);
+    assert!(moved.data["relations"].as_object().is_none_or(|r| r.is_empty()));
+
+    // A file that arrives later goes to the paper in the group, and the user's note stays one note.
+    assert_eq!(send_pdf(&fx, "M1", "p1", "Second").status, 201);
+    update("CGROUPCO1", "changed");
+    let kids = children(&fx.db, &key_of(&moved));
+    let notes: Vec<_> = kids.iter().filter(|k| k.item_type == "note" && k.deleted == 0).map(|k| k.d["note"].clone()).collect();
+    assert_eq!(notes, ["<p>changed</p>"]);
+    let files = fx.db.query_rows("SELECT path FROM attachments ORDER BY path", &[]).unwrap();
+    assert_eq!(files.len(), 2);
+    let storage = fx._dir.0.join("storage");
+    let paths = files.iter().map(|row| std::path::Path::new(row.get_str("path").unwrap()));
+    assert!(paths.clone().all(|path| path.is_file() && path.starts_with(&storage)), "{:?}", paths.collect::<Vec<_>>());
+    let session = fx.sessions.get("M1").unwrap();
+    assert!(session.lock().unwrap().get_item("Second").is_some(), "the Connector asks for the file by its own id");
+
+    update("L1", "changed");
+    assert!(items_in(&fx, group).is_empty());
+    assert_eq!(items_in(&fx, 1).len(), 4);
+}
+
+#[test]
+fn a_group_without_files_gets_the_item_and_a_read_only_group_gets_nothing() {
+    let fx = Fx::new("zn-par-gnofiles");
+    let group = add_group(&fx, true, false);
+    fx.select(json!({ "kind": "library", "libraryId": group }));
+    assert_eq!(fx.post("/connector/saveItems", paper("N1")).status, 201);
+    assert_eq!(send_pdf(&fx, "N1", "p1", "PDF").status, 200);
+    let page = json!({ "sessionID": "N3", "url": "https://example.org/p", "title": "Page" });
+    assert_eq!(fx.post("/connector/saveSnapshot", page).status, 201);
+    let copy = json!({ "sessionID": "N3", "snapshotContent": "<p>p</p>", "url": "https://example.org/p", "title": "Copy" });
+    assert_eq!(fx.post("/connector/saveSingleFile", copy).status, 200);
+    assert_eq!(items_in(&fx, group), ["journalArticle A paper", "webpage Page"]);
+
+    // A PDF alone needs a library that takes files. It stays when the group is picked afterwards.
+    let meta = json!({ "sessionID": "N2", "title": "Alone", "url": "https://example.org/b.pdf" }).to_string();
+    let pdf = [("Content-Type", "application/pdf"), ("X-Metadata", meta.as_str())];
+    assert_eq!(fx.send(raw_req("/connector/saveStandaloneAttachment", b"%PDF-1.4 b", &pdf)).status, 201);
+    let target = format!("L{group}");
+    let update = json!({ "sessionID": "N2", "target": target, "tags": ["qubits"] });
+    assert_ne!(fx.post("/connector/updateSession", update).status, 200);
+    assert_eq!(items_in(&fx, 1), ["attachment Alone"]);
+    let tagged = "SELECT i.title FROM items i JOIN item_tags t ON t.item_key = i.key WHERE t.tag = 'qubits'";
+    assert_eq!(fx.db.query_rows(tagged, &[]).unwrap().len(), 1, "the tags are there all the same");
+
+    make_read_only(&fx);
+    assert_eq!(fx.post("/connector/saveItems", save_body(vec![article()], "N4")).status, 201);
+    assert!(items_in(&fx, 1).contains(&format!("journalArticle {TITLE}")));
+    assert_eq!(items_in(&fx, group).len(), 2);
+}
+
+/// The linked files folder is for My Library only: the members of a group could not open a linked file.
+#[test]
+fn a_file_goes_into_the_linked_files_folder_but_not_in_a_group() {
+    let fx = Fx::new("zn-par-glinked");
+    let group = add_group(&fx, true, true);
+    let linked = fx._dir.0.join("Papers");
+    let config = json!({ "storage": { "dir": linked, "linked": true, "auto": true } });
+    std::fs::write(fx._dir.0.join("zotero-next.config.json"), config.to_string()).unwrap();
+    let save = |selection: Value, title: &str| {
+        fx.select(selection);
+        let url = format!("https://example.org/{title}.pdf");
+        let meta = json!({ "sessionID": title, "title": title, "url": url }).to_string();
+        let pdf = [("Content-Type", "application/pdf"), ("X-Metadata", meta.as_str())];
+        assert_eq!(fx.send(raw_req("/connector/saveStandaloneAttachment", PDF, &pdf)).status, 201);
+        let sql = "SELECT a.path FROM attachments a JOIN items i ON i.key = a.item_key WHERE i.title = ?";
+        PathBuf::from(fx.db.query_rows(sql, &[SqlValue::Text(title.to_owned())]).unwrap()[0].get_str("path").unwrap())
+    };
+    let mine = save(json!({ "kind": "library" }), "mine");
+    assert!(mine.starts_with(&linked), "{mine:?}");
+    let shared = save(json!({ "kind": "library", "libraryId": group }), "shared");
+    assert!(shared.starts_with(fx._dir.0.join("storage")), "{shared:?}");
 }

@@ -13,7 +13,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{create_item, CreateItemOptions};
 use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
 use zn_test_fixtures::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
-use zn_ui_state::ActiveTab;
+use zn_ui_state::{ActiveTab, LibraryView};
 use zn_ui_tests::ZnTestHarness;
 use zn_ui_webview::percent_encode_query_value;
 
@@ -166,6 +166,51 @@ fn the_citation_key_check_does_not_hide_an_outside_change(cx: &mut TestAppContex
     let toasts: Vec<String> =
         h.state.read_with(cx, |st, _| st.toasts.iter().map(|t| t.title.to_string()).collect());
     assert_eq!(toasts, ["Library updated externally"]);
+}
+
+/// The browser saves into the group that is open in the window, and another library picked in the browser moves the
+/// paper there.
+#[gpui::test]
+fn the_browser_saves_into_the_group_that_is_open(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("connector-group").expect("seed fixture");
+    let group = "INSERT INTO libraries(id, type, group_id, name, editable, files_editable) VALUES(2, 'group', 98, 'Lab', 1, 1);
+                 INSERT INTO collections(key, name, library_id) VALUES('LABCOLL1', 'Papers', 2);";
+    fixture.open_db().expect("open library").execute_batch(group).expect("group");
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("mount ZnTestHarness");
+        let base = format!("http://127.0.0.1:{}", h.state.read(cx).service_status.connector_port);
+        let post = |path: &str, body: Value| {
+            let request = http_agent().post(&format!("{base}/connector/{path}")).header("Content-Type", "application/json");
+            let answer = request.send(body.to_string()).expect("request");
+            assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            serde_json::from_str::<Value>(&answer.into_body().read_to_string().unwrap()).unwrap_or_default()
+        };
+        let titles = |cx: &mut gpui::App, library: i64, view: LibraryView| {
+            h.state.update(cx, |st, cx| {
+                st.poll_service_events(cx);
+                st.switch_library(library, view, cx);
+                st.reload_items_sync();
+                st.items.iter().map(|item| item.title.to_string()).collect::<Vec<_>>()
+            })
+        };
+        let before = titles(cx, 1, LibraryView::MyLibrary);
+
+        assert!(titles(cx, 2, LibraryView::MyLibrary).is_empty());
+        let target = post("getSelectedCollection", json!({}));
+        assert_eq!((&target["libraryID"], &target["libraryName"]), (&json!(2), &json!("Lab")));
+        post("saveItems", json!({ "sessionID": "S1", "items": [{ "id": "a", "itemType": "book", "title": "From the web" }] }));
+        assert_eq!(titles(cx, 2, LibraryView::MyLibrary), ["From the web"]);
+        assert_eq!(titles(cx, 1, LibraryView::MyLibrary), before);
+
+        titles(cx, 2, LibraryView::Collection("LABCOLL1".into()));
+        assert_eq!(post("getSelectedCollection", json!({}))["id"], "CLABCOLL1");
+
+        post("updateSession", json!({ "sessionID": "S1", "target": "L1", "tags": [], "note": "" }));
+        assert!(titles(cx, 2, LibraryView::MyLibrary).is_empty());
+        assert_eq!(titles(cx, 1, LibraryView::MyLibrary).len(), before.len() + 1);
+        post("updateSession", json!({ "sessionID": "S1", "target": "CLABCOLL1", "tags": [], "note": "" }));
+        assert_eq!(titles(cx, 2, LibraryView::Collection("LABCOLL1".into())), ["From the web"]);
+    });
 }
 
 fn http_agent() -> ureq::Agent {

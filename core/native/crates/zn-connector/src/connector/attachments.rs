@@ -199,6 +199,8 @@ pub fn attachment_file_name(
 #[derive(Debug, Clone)]
 pub struct StoreOpts<'a> {
     pub parent_key: Option<&'a str>,
+    /// Where a file without a parent goes. `None`: the library of the collection, or My Library.
+    pub library_id: Option<i64>,
     pub collection_key: Option<&'a str>,
     pub bytes: &'a [u8],
     pub url: &'a str,
@@ -207,7 +209,7 @@ pub struct StoreOpts<'a> {
     pub filename: Option<&'a str>,
 }
 
-fn resolve_storage_context(
+pub(super) fn resolve_storage_context(
     db_file: Option<&str>,
     files_cfg: Option<&FilesConfig>,
     storage_cfg: Option<&StorageView>,
@@ -294,7 +296,7 @@ pub fn store_web_attachment_with(
     } else if let Some(ck) = collection_key {
         library_of_collection(db, ck)?.unwrap_or(USER_LIBRARY)
     } else {
-        USER_LIBRARY
+        opts.library_id.unwrap_or(USER_LIBRARY)
     };
     assert_writable(db, lib)?;
     assert_files_writable(db, lib)?;
@@ -349,7 +351,11 @@ pub fn store_web_attachment_with(
         key = generate_key();
     }
 
-    let (f_cfg, s_view) = resolve_storage_context(db_file, files_cfg, storage_cfg);
+    let (f_cfg, mut s_view) = resolve_storage_context(db_file, files_cfg, storage_cfg);
+    if lib != USER_LIBRARY {
+        // Groups have no linked files.
+        s_view.dir = None;
+    }
     let own_dir = own_storage_dir(db_file);
     let target = storage_target_for_with(
         db,
@@ -633,6 +639,7 @@ mod tests {
             Some(&db_str),
             &StoreOpts {
                 parent_key: Some(parent_key),
+                library_id: None,
                 collection_key: None,
                 bytes: pdf,
                 url: "https://www.bmj.com/x.pdf",
