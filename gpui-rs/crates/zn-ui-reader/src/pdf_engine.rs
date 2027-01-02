@@ -1559,8 +1559,9 @@ fn with_vello_resources<R>(f: impl FnOnce(&mut Resources) -> R) -> R {
 }
 
 /// Render one page from an already-parsed [`Pdf`] directly on CPU (`vello_cpu` SIMD) without
-/// recording or probing a GPU display list. Used by the tile fallback path when the caller
-/// already holds a [`crate::hayro_render::DisplayList`] with `gpu_fallback_reason().is_some()`.
+/// recording or probing a GPU display list. Used by the previews in the item pane, and by the
+/// tile fallback path when the caller already holds a [`crate::hayro_render::DisplayList`] with
+/// `gpu_fallback_reason().is_some()`.
 fn rasterize_parsed_pdf_page_bgra_cpu(
     pdf: &Pdf,
     page_index: usize,
@@ -1732,10 +1733,9 @@ fn rasterize_parsed_pdf_page_bgra(
     }
 }
 
-/// Shared single-page BGRA8 rasterizer over any zero-copy [`PdfData`] backing
-/// (`Arc<Vec<u8>>` or `Arc<memmap2::Mmap>`), using GPU `vello` compute shaders by default
-/// with automatic seamless fallback to `hayro_render` (`vello_cpu` SIMD), and applying
-/// perceptual Oklab photo-preserving Dark Mode / Sepia at paint & whole-image classification time.
+/// Single-page BGRA8 rasterizer over any zero-copy [`PdfData`] backing (`Arc<Vec<u8>>` or
+/// `Arc<memmap2::Mmap>`), for the previews in the item pane. Always on the CPU, which is faster than
+/// the GPU for a single picture of a page.
 #[cfg(not(target_arch = "wasm32"))]
 fn rasterize_pdf_data_page_bgra(
     data: PdfData,
@@ -1748,7 +1748,7 @@ fn rasterize_pdf_data_page_bgra(
     let password_owned = password.map(str::to_owned);
     catch_unwind(AssertUnwindSafe(move || {
         let pdf = Pdf::new_with_password(data, password_owned.as_deref().unwrap_or("")).ok()?;
-        rasterize_parsed_pdf_page_bgra(&pdf, page_index, scale, rotation, appearance)
+        rasterize_parsed_pdf_page_bgra_cpu(&pdf, page_index, scale, rotation, appearance)
     }))
     .ok()
     .flatten()
@@ -2719,7 +2719,7 @@ pub fn pdf_page_sizes_from_path(path: &std::path::Path) -> Option<Vec<(f32, f32)
 
 /// Memory-map `path` read-only and rasterize `page_index` at `scale` (device px / pt) with
 /// `rotation` and `appearance` directly into a GPUI [`RenderImage`] (BGRA8) without copying the
-/// entire PDF into a heap `Vec<u8>`.
+/// entire PDF into a heap `Vec<u8>`. Always on the CPU.
 ///
 /// Both the memory mapping and OS file handle are strictly dropped before returning so Windows
 /// callers can rename or delete the file immediately afterwards.

@@ -14,6 +14,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Faster previews (#167, @alberti42):** the preview of a PDF in the item pane is drawn two to three times as fast, measured on a Mac with Apple Silicon. The text under a highlight also stays readable in it now.
 - **Search while you type:** the quick search by title, creator and year shows results after every letter, and no longer waits for a pause in typing. The spinner only appears when a search takes longer. Common words such as "the" are found in about half the time.
 - **Less memory for large files:** Zinc sends files to zotero.org and gets them from there piece by piece. Before, it held the whole file in memory, twice for an upload.
 - **Less work when you sync with Zotero on the same computer:** for a few changed papers, Zinc no longer reads the whole Zotero library.
