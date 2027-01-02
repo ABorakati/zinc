@@ -6,7 +6,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{App, AsyncApp, Context, Task, WeakEntity};
+use gpui::{App, Context, Task};
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_ui_state::backend::item_fields::{
     CreatorSuggestion, FieldValueSuggestion, METADATA_SUGGESTION_LIMIT, is_autosuggest_field,
@@ -73,10 +76,9 @@ impl ItemPaneView {
         read: fn(&dyn zn_base::traits::SqlBackend, i64, &str) -> Vec<T>,
         cx: &mut Context<Self>,
     ) {
-        let (library, path) = {
-            let s = self.state.read(cx);
-            (s.library_id, s.db_path_for_readonly())
-        };
+        let library = self.state.read(cx).library_id;
+        #[cfg(not(target_arch = "wasm32"))]
+        let path = self.state.read(cx).db_path_for_readonly();
         let source = (library, field.to_owned());
         let wanted = list(self);
         // The values from the last edit of the same field stay until the new ones are there.
@@ -84,24 +86,26 @@ impl ItemPaneView {
             wanted.set(Vec::new());
             wanted.source = Some(source);
         }
-        let Some(path) = path else {
-            let values = read(self.state.read(cx).db(), library, field);
-            list(self).set(values);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = path {
+            let field = field.to_owned();
+            let job = cx.background_executor().spawn(async move {
+                RusqliteBackend::open_readonly(&path).ok().map(|db| read(&db, library, &field))
+            });
+            let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                if let Some(values) = job.await {
+                    let _ = this.update(cx, |this, cx| {
+                        list(this).set(values);
+                        cx.notify();
+                    });
+                }
+            });
+            list(self)._read = Some(task);
             return;
-        };
-        let field = field.to_owned();
-        let job = cx.background_executor().spawn(async move {
-            RusqliteBackend::open_readonly(&path).ok().map(|db| read(&db, library, &field))
-        });
-        let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            if let Some(values) = job.await {
-                let _ = this.update(cx, |this, cx| {
-                    list(this).set(values);
-                    cx.notify();
-                });
-            }
-        });
-        list(self)._read = Some(task);
+        }
+        // Demo libraries, and the browser version, which has no threads.
+        let values = read(self.state.read(cx).db(), library, field);
+        list(self).set(values);
     }
 
     /// Library values matching what is typed in an auto-suggested metadata field (such as
