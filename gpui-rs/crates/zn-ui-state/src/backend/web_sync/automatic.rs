@@ -8,15 +8,17 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::Context;
+use zn_services::{FullSyncSummary, load_sync_conflicts_since};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::{USER_LIBRARY, library_by_group_id};
 use zn_http_fetch::live_updates::{LiveNews, LiveUpdates, ZOTERO_STREAM};
 use zn_sync::websync::library::web_versions;
-use zn_sync::websync::state::{SyncModeName, get_state, sync_mode};
+use zn_sync::websync::state::{SyncModeName, get_state, set_state, sync_mode};
 
 use super::super::AppState;
+use super::native::describe_summary;
 use super::{WebSyncError, WebSyncErrorKind, precheck};
-use crate::types::{SyncPartner, SyncState};
+use crate::types::{SyncPartner, SyncState, ToastKind};
 
 /// Lets the window and the list appear first.
 const START_DELAY: Duration = Duration::from_secs(5);
@@ -32,6 +34,9 @@ const FIRST_RETRY: Duration = Duration::from_secs(60);
 const LONGEST_RETRY: Duration = Duration::from_secs(30 * 60);
 /// A longer wait than this in an answer from zotero.org is taken for a mistake.
 const LONGEST_SERVER_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// In `sync_state`: the number of the newest conflict before the sync that ran while Zinc quit. Nobody saw the later ones.
+const CONFLICTS_SEEN: &str = "web_conflicts_seen_before_quit";
 
 /// How a sync ended, as far as the next automatic one is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,10 +263,12 @@ impl AppState {
             self.web_sync.live = None;
             return;
         }
+        if !std::mem::replace(&mut self.web_sync.looked_for_conflicts, true) {
+            self.show_conflicts_of_last_quit(cx);
+        }
         let account = self.zotero_sync_account();
         self.read_live_news(account.user_id, now);
-        if account.settings.push && (account.can_write || account.writable_groups > 0) {
-            let (newest, _) = unsent_changes(&*self.db, None, account.can_write);
+        if let Some(newest) = self.newest_unsent_change() {
             self.web_sync.schedule.note_changes(newest, now);
         }
         if !self.web_sync.schedule.sync_due(now) {
@@ -291,6 +298,85 @@ impl AppState {
         }
         self.plan_next_sync(Ending::Failed, cx);
         cx.notify();
+    }
+
+    /// 0 for none, and `None` when this computer does not send changes.
+    fn newest_unsent_change(&self) -> Option<i64> {
+        let account = self.zotero_sync_account();
+        (account.settings.push && (account.can_write || account.writable_groups > 0))
+            .then(|| unsent_changes(&*self.db, None, account.can_write).0)
+    }
+
+    /// Zinc is about to quit: whether [`Self::sync_before_quit`] has something to do. After a failed sync there is most
+    /// likely no network, so it does not try again.
+    pub fn should_sync_before_quit(&self) -> bool {
+        self.syncs_automatically()
+            && self.newest_unsent_change().is_some_and(|newest| {
+                self.web_sync.running || (newest > 0 && self.web_sync.schedule.failures == 0)
+            })
+    }
+
+    /// Send the changes that still wait for [`CHANGE_DELAY`]. Says whether a sync runs, so that quitting can wait for its
+    /// end. `tried` is the newest change that was sent this way, 0 at first: one that zotero.org refuses is not sent again.
+    pub fn sync_before_quit(&mut self, tried: &mut i64, cx: &mut Context<Self>) -> bool {
+        self.web_sync.looked_for_conflicts = true;
+        if self.web_sync.running || self.web_sync.schedule.failures > 0 {
+            return self.web_sync.running;
+        }
+        let newest = self.newest_unsent_change().unwrap_or(0);
+        if newest > *tried {
+            *tried = newest;
+            self.web_sync.schedule.checked_at = None;
+            self.web_sync.schedule.next_at = Some(cx.background_executor().now());
+            self.poll_automatic_sync(cx);
+        }
+        self.web_sync.running
+    }
+
+    /// The window is gone, so the conflicts of the sync that [`Self::sync_before_quit`] waits for are shown at the next
+    /// start. `false`: an earlier note says so already.
+    pub fn show_conflicts_at_next_start(&mut self) -> bool {
+        let new = matches!(get_state(&*self.db, CONFLICTS_SEEN), Ok(None));
+        if new {
+            self.note_conflicts_seen(Some(&self.web_sync.newest_conflict_before.to_string()));
+        }
+        new
+    }
+
+    /// The person opened Zinc again before [`Self::sync_before_quit`] was through, so it does not quit, and the window
+    /// shows the conflicts. `noted` is what [`Self::show_conflicts_at_next_start`] said.
+    pub fn stays_after_all(&mut self, noted: bool) {
+        if noted {
+            self.note_conflicts_seen(None);
+        } else {
+            self.web_sync.looked_for_conflicts = false;
+        }
+    }
+
+    fn note_conflicts_seen(&self, newest: Option<&str>) {
+        if let Err(error) = set_state(&*self.db, CONFLICTS_SEEN, newest) {
+            eprintln!("zinc-gpui: could not note which conflicts were shown: {error}");
+        }
+        self.services.acknowledge_db_self_write();
+    }
+
+    /// The sync before the last quit ran without a window: ask now about the conflicts it found.
+    fn show_conflicts_of_last_quit(&mut self, cx: &mut Context<Self>) {
+        let Ok(Some(seen)) = get_state(&*self.db, CONFLICTS_SEEN) else {
+            return;
+        };
+        self.note_conflicts_seen(None);
+        let Ok(seen) = seen.parse() else { return };
+        let conflicts = load_sync_conflicts_since(&*self.db, seen, USER_LIBRARY);
+        if conflicts.is_empty() {
+            return;
+        }
+        for conflict in &conflicts {
+            self.services.push_sync_conflict(conflict.clone());
+        }
+        self.sync_conflicts = self.services.sync_conflicts();
+        let text = describe_summary(&FullSyncSummary { conflicts, ..Default::default() });
+        self.toast(zn_i18n::t(zn_i18n::MsgId::StateWebSyncLibrarySynced).to_string(), Some(text), ToastKind::Info, cx);
     }
 
     /// Listen for changes on zotero.org, unless Zinc does so already with this key.

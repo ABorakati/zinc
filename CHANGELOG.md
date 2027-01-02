@@ -18,6 +18,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **No message after every change when you sync with Zotero on this computer:** Zinc showed "Synced with Zotero" each time it wrote a change into Zotero or read one. Now it syncs quietly and tells you only when something goes wrong, or when you choose **Sync Now**.
 - **Full-text and semantic search look where you are:** in a collection, with a tag or in the Trash, they find only the papers there, like the other kinds of search. Before, they always searched the whole library.
 - **Zinc asks before a single paper goes to the Trash (#154, @alberti42):** also before an attachment or a note. Until now it asked only for several papers in the list, so one wrong key was enough. Press `Enter` to confirm. **Settings > General > Ask before moving to the Trash** turns this off, and `Shift+Delete` never asks.
+- **Your last changes reach your other computers (#156, @alberti42):** when you change something and quit within a few seconds, Zinc closes its window at once, sends the change to zotero.org in the background, and then ends. Until now it was sent at the next start. Without a network Zinc ends after at most 10 seconds, and sends the change next time. If that sync finds a conflict, Zinc asks about it at the next start.
 
 ### Fixed
 

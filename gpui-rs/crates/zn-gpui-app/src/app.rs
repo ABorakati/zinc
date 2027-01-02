@@ -6108,7 +6108,7 @@ impl ZincApp {
                 st.edge_cite_sidebar_width,
             )
         };
-        if is_demo || is_automation_or_test || !edge_enabled {
+        if is_demo || is_automation_or_test || !edge_enabled || crate::last_sync::is_waiting(cx) {
             self.close_edge_cite_windows(cx);
             return;
         }
@@ -6203,6 +6203,9 @@ impl ZincApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sync_integration_dialog_window(&mut self, cx: &mut Context<Self>) {
+        if crate::last_sync::is_waiting(cx) {
+            return;
+        }
         let (pending, picker_pinned) = {
             let st = self.state.read(cx);
             let pending = match st.open_dialog.clone() {
@@ -6434,8 +6437,7 @@ impl ZincApp {
                     self.close_integration_dialog_window(cx);
                     self.stop_global_hotkey();
                     self.stop_tray();
-                    zn_ui_theme::telemetry::mark_clean_exit();
-                    cx.quit();
+                    cx.defer(crate::last_sync::quit);
                     return;
                 }
             }

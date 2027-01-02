@@ -1608,8 +1608,10 @@ fn wire_main_window(
                             quit_after_background_handoff(cx);
                             true
                         } else {
+                            // This ends Zinc, but not on a Mac.
                             if !cfg!(target_os = "macos") {
                                 close_auxiliary_windows(cx);
+                                crate::last_sync::wait(cx);
                             }
                             true
                         }
@@ -2712,6 +2714,7 @@ fn finish_startup_with_state(
     };
     let started_in_tray = initial_tray.is_some() && !launch.focus_dialog;
 
+    cx.set_global(crate::last_sync::LastSync::new(app_state.clone(), explicit_quit.clone()));
     let app_state_view = app_state.clone();
     let explicit_quit_view = explicit_quit.clone();
     let setup = main_setup.clone();
@@ -2901,9 +2904,7 @@ fn finish_startup_with_state(
                 });
             })
             .detach();
-            // Tests that drive the real app must not sync by themselves.
-            let sync_automatically = std::env::var_os("ZN_AUTOMATION").is_none()
-                && std::env::var("ZN_SYNC").ok().as_deref() != Some("0");
+            let sync_automatically = crate::last_sync::syncs_by_itself();
             let check = move |cx: &mut App| {
                 zn_ui_theme::hot_call(|| {
                     state_poll.update(cx, |st, cx| {
@@ -3365,8 +3366,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
             cx.on_action(move |_: &Quit, cx| {
                 zn_ui_theme::hot_call(|| {
                     quit_flag_action.store(true, std::sync::atomic::Ordering::SeqCst);
-                    telemetry::mark_clean_exit();
-                    cx.quit();
+                    cx.defer(crate::last_sync::quit);
                 });
             });
             let quit_flag_app = explicit_quit.clone();
