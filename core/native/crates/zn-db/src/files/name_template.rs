@@ -13,6 +13,8 @@ use zn_base::schema::{canonical_field, field_for, item_type_schemas};
 
 use super::zotmoov::{PatternMeta, sanitize_file_name, truncate_word_boundary};
 
+pub mod parts;
+
 /// The name that a file gets without another setting: "Smith et al. - 2020 - Quiet rooms".
 pub const DEFAULT_FILE_NAME: &str =
     r#"{{ firstCreator truncate="50" suffix=" - " }}{{ year suffix=" - " }}{{ title truncate="100" }}"#;
@@ -53,6 +55,11 @@ pub(super) fn expand(template: &str, paper: &PatternMeta) -> String {
     out.text
 }
 
+/// The text that a part of a template gives for a paper, with `/` between folders.
+pub fn preview(template: &str, paper: &PatternMeta) -> String {
+    expand(template, paper).replace(FOLDER, "/")
+}
+
 // ------------------------------------------------------------------ parsing
 
 #[derive(Debug)]
@@ -91,6 +98,13 @@ fn parse(template: &str) -> Result<Vec<Part<'_>>, String> {
     }
 }
 
+enum Step<'a> {
+    Part(Part<'a>),
+    /// `elseif`, `else` or `endif`
+    Word(&'a str),
+    End,
+}
+
 struct Parser<'a> {
     rest: &'a str,
 }
@@ -100,37 +114,43 @@ impl<'a> Parser<'a> {
     fn parts(&mut self) -> Result<(Vec<Part<'a>>, Option<&'a str>), String> {
         let mut parts = Vec::new();
         loop {
-            let (text, statement) = match self.rest.split_once("{{") {
-                Some((text, statement)) => (text, Some(statement)),
-                None => (self.rest, None),
-            };
-            if text.contains("{%") {
-                return Err("{{ … }} and {%…} cannot be used together".to_owned());
+            match self.step()? {
+                Step::Part(part) => parts.push(part),
+                Step::Word(word) => return Ok((parts, Some(word))),
+                Step::End => return Ok((parts, None)),
             }
-            if text.contains("}}") {
-                return Err("}} without {{".to_owned());
-            }
-            if !text.is_empty() {
-                parts.push(Part::Text(text));
-            }
-            let Some(statement) = statement else {
-                self.rest = "";
-                return Ok((parts, None));
-            };
-            self.rest = statement.trim_start();
-            if let Some(text) = self.quoted()? {
-                parts.push(Part::Text(text));
+        }
+    }
+
+    /// The text before the next `{{`, or the statement that begins here.
+    fn step(&mut self) -> Result<Step<'a>, String> {
+        let end = self.rest.find("{{").unwrap_or(self.rest.len());
+        let (text, rest) = self.rest.split_at(end);
+        if text.contains("{%") {
+            return Err("{{ … }} and {%…} cannot be used together".to_owned());
+        }
+        if text.contains("}}") {
+            return Err("}} without {{".to_owned());
+        }
+        if !text.is_empty() {
+            self.rest = rest;
+            return Ok(Step::Part(Part::Text(text)));
+        }
+        if !self.take("{{") {
+            return Ok(Step::End);
+        }
+        if let Some(text) = self.quoted()? {
+            self.close()?;
+            return Ok(Step::Part(Part::Text(text)));
+        }
+        match self.word() {
+            "if" => Ok(Step::Part(self.branches()?)),
+            word @ ("elseif" | "else" | "endif") => Ok(Step::Word(word)),
+            "" => Err("a name is missing in {{ }}".to_owned()),
+            name => {
+                let call = self.call(name)?;
                 self.close()?;
-                continue;
-            }
-            match self.word() {
-                "if" => parts.push(self.branches()?),
-                word @ ("elseif" | "else" | "endif") => return Ok((parts, Some(word))),
-                "" => return Err("a name is missing in {{ }}".to_owned()),
-                name => {
-                    parts.push(Part::Value(self.call(name)?));
-                    self.close()?;
-                }
+                Ok(Step::Part(Part::Value(call)))
             }
         }
     }

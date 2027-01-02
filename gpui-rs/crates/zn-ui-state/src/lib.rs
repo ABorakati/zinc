@@ -49,7 +49,7 @@ pub use zn_connector::additems::copy_to_library::existing::{Keep, PartKind};
 pub use zn_connector::additems::copy_to_library::{CopyOptions, CopyTarget};
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::attachment_files::{
-    AttachmentFilesJob, AttachmentFilesOutcome, PatternExamples, attachment_files_job,
+    AttachmentFilesJob, AttachmentFilesOutcome, PaperNames, attachment_files_job,
     attachment_files_writable, attachment_storage_view,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -181,7 +181,7 @@ pub fn universal_cite_format_label(fmt: UniversalCiteFormat) -> zn_i18n::SharedT
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_db::files::storage::{BaseDirInfo, BaseDirMode, DEFAULT_AGENT_FOLDER, StoragePatch, StorageView};
 #[cfg(not(target_arch = "wasm32"))]
-pub use zn_db::files::{name_template::DEFAULT_FILE_NAME, zotmoov::validate_pattern};
+pub use zn_db::files::{name_template::{DEFAULT_FILE_NAME, parts as name_parts}, zotmoov::validate_pattern};
 pub use zn_search::search::fts::SearchHit;
 pub use zn_search::search::query::MatchedIn;
 pub use zn_search::semantic::store::HybridSearchHit;

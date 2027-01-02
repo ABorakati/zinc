@@ -1505,6 +1505,8 @@ impl AppState {
         // `<library folder>/styles` is searched like the app's own styles folder.
         #[cfg(not(target_arch = "wasm32"))]
         maintenance_extra::register_library_styles(&db_path, is_demo);
+        #[cfg(not(target_arch = "wasm32"))]
+        zn_db::files::zotmoov::make_citation_keys_with(zn_zport::bbt_rpc::ensure_key);
 
         let (
             prefs,

@@ -1,6 +1,6 @@
-//! Settings > Files: the patterns for file names and subfolders, with examples from the library.
+//! Settings > Files: the names of files and folders, with examples from the library.
 
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext as _, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_settings::SettingsView;
@@ -9,6 +9,11 @@ use zn_ui_state::{AppState, DEFAULT_FILE_NAME, StoragePatch};
 const FILE_NAME: &str = "text-input File name";
 const PAPERS: &str = "text-input Subfolder for papers";
 const AI_NOTES: &str = "text-input Subfolder for AI notes";
+
+/// The names of elements live as long as the program.
+fn leaked(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
 
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,
@@ -60,7 +65,7 @@ fn open_in<'a, V: gpui::Render>(
     let state = cx.new(|_| app);
     state.update(cx, |s, cx| {
         s.open_settings(Some("files"), cx);
-        s.settings_query = "file name patterns".to_owned();
+        s.settings_query = "file folder names template".to_owned();
     });
     let shown = state.clone();
     let (view, cx) = cx.add_window_view(move |_, cx| make(shown, cx));
@@ -75,6 +80,39 @@ impl Rig<'_> {
     fn click(&mut self, name: &'static str) {
         let place = self.cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is not shown"));
         self.cx.simulate_click(place.center(), Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    /// Choose the entry `at` in the list of names of a setting. The last one is "Own format…".
+    fn choose(&mut self, setting: usize, at: usize) {
+        self.click(leaked(format!("file-pattern-{setting}")));
+        self.click(leaked(format!("file-pattern-{setting}-opt-{at}")));
+    }
+
+    /// Go to the template of the three settings.
+    fn show_templates(&mut self) {
+        for (setting, own_format) in [6, 5, 3].into_iter().enumerate() {
+            self.choose(setting, own_format);
+            self.click(leaked(format!("pattern-text-{setting}")));
+        }
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        if keys.ends_with("enter") {
+            self.cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() });
+        }
+        self.cx.run_until_parked();
+    }
+
+    fn drag(&mut self, from: &'static str, to: &'static str) {
+        let [from, to] = [from, to].map(|name| self.cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is not shown")).center());
+        self.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        for at in [from + point(px(8.), px(1.)), to] {
+            self.cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::default());
+            self.cx.run_until_parked();
+        }
+        self.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
         self.cx.run_until_parked();
     }
 
@@ -107,12 +145,13 @@ fn each_pattern_shows_what_it_gives_for_a_paper(cx: &mut TestAppContext) {
     // Nothing is set: the default name of the newest paper.
     assert!(rig.shows("pattern-result Smith - 2020 - Quiet rooms.pdf"));
     assert!(rig.shows("pattern-result No subfolder"));
-    assert!(rig.shows("pattern-result AGENTS Smith 2020 Quiet rooms/AGENTS.md"));
+    assert!(rig.shows("pattern-result AGENTS Smith 2020 Quiet rooms/"));
 
+    rig.show_templates();
     // The results follow the typing. The AI notes are not put into the subfolder for papers. Nothing is saved yet.
     rig.type_in(PAPERS, "{%a}/{%y}");
     assert!(rig.shows("pattern-result Smith/2020/"));
-    assert!(rig.shows("pattern-result AGENTS Smith 2020 Quiet rooms/AGENTS.md"));
+    assert!(rig.shows("pattern-result AGENTS Smith 2020 Quiet rooms/"));
     assert_eq!(rig.saved()[1], "");
 
     // Leaving the field saves it.
@@ -169,14 +208,15 @@ fn a_mistake_is_shown_and_not_saved(cx: &mut TestAppContext) {
     add_paper(&fixture, "NEWER001", "Smith", 2020, "Quiet rooms");
     let mut rig = open(cx, &fixture);
 
+    rig.show_templates();
     rig.type_in(PAPERS, "{%a");
-    assert!(rig.shows("pattern-result Not saved: unfinished placeholder"));
+    assert!(rig.shows("pattern-mistake Not saved: unfinished placeholder"));
     rig.cx.simulate_keystrokes("enter");
     rig.click(FILE_NAME);
     assert_eq!(rig.saved()[1], "");
 
     rig.type_in(FILE_NAME, "{{ autor }}");
-    assert!(rig.shows("pattern-result Not saved: unknown name: autor"));
+    assert!(rig.shows("pattern-mistake Not saved: unknown name: autor"));
     rig.type_in(FILE_NAME, r#"{{ authors max="1" }} {{ volume prefix="vol. " }}"#);
     assert!(rig.shows("pattern-result Smith.pdf"));
     rig.click(PAPERS);
@@ -187,13 +227,14 @@ fn a_mistake_is_shown_and_not_saved(cx: &mut TestAppContext) {
     assert!(rig.shows("pattern-result Smith - 2020 - Quiet rooms.pdf"));
     rig.click(PAPERS);
     assert_eq!(rig.saved()[0], DEFAULT_FILE_NAME);
+    assert!(!rig.shows(FILE_NAME), "the default is one of the names in the list");
     rig.type_in(AI_NOTES, "Notes {%y}");
-    rig.click(FILE_NAME);
+    rig.click(PAPERS);
     assert_eq!(rig.saved()[2], "Notes {%y}");
     rig.type_in(AI_NOTES, "");
-    rig.click(FILE_NAME);
+    rig.click(PAPERS);
     assert_eq!(rig.saved()[2], zn_ui_state::DEFAULT_AGENT_FOLDER);
-    assert!(rig.shows("pattern-result AGENTS Smith 2020 Quiet rooms/AGENTS.md"));
+    assert!(rig.shows("pattern-result AGENTS Smith 2020 Quiet rooms/"));
 }
 
 /// "Apply ZotMoov defaults" changes the pattern while the field shows the old one.
@@ -202,6 +243,7 @@ fn a_pattern_changed_elsewhere_is_not_overwritten(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("file-patterns-elsewhere").unwrap();
     add_paper(&fixture, "NEWER001", "Smith", 2020, "Quiet rooms");
     let mut rig = open(cx, &fixture);
+    rig.show_templates();
     rig.type_in(PAPERS, "{%a}");
     rig.click(FILE_NAME);
     assert_eq!(rig.saved()[1], "{%a}");
@@ -215,6 +257,14 @@ fn a_pattern_changed_elsewhere_is_not_overwritten(cx: &mut TestAppContext) {
     rig.click(PAPERS);
     rig.click(FILE_NAME);
     assert_eq!(rig.saved()[1], "{%y}");
+
+    // Another program writes the settings while a text is not saved yet. This window does not hear of it.
+    rig.type_in(PAPERS, "{%a}");
+    let patch = StoragePatch { subfolder: Some("{%t}".to_owned()), ..Default::default() };
+    zn_db::files::storage::set_storage(fixture.db_path_str().ok(), &patch).unwrap();
+    rig.click(FILE_NAME);
+    assert_eq!(rig.saved()[1], "{%t}");
+    assert!(rig.shows("pattern-result Quiet rooms/"));
 }
 
 #[gpui::test]
@@ -224,6 +274,7 @@ fn an_example_can_be_copied_but_not_changed(cx: &mut TestAppContext) {
     let mut rig = open(cx, &fixture);
     let key = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
 
+    rig.show_templates();
     rig.click("text-input e.g., Subfolder for papers");
     rig.cx.simulate_input("x");
     rig.cx.simulate_keystrokes(&format!("{key}-a {key}-x backspace"));
@@ -244,6 +295,7 @@ fn a_field_that_is_left_shows_what_was_saved(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("file-patterns-left").unwrap();
     add_paper(&fixture, "NEWER001", "Smith", 2020, "Quiet rooms");
     let (mut rig, app) = open_in(cx, &fixture, zn_gpui_app::ZincApp::new);
+    rig.show_templates();
     for (pattern, result) in [
         ("{%y}", "pattern-result 2020/"),
         ("{%a}", "pattern-result Smith/"),
@@ -263,4 +315,181 @@ fn a_field_that_is_left_shows_what_was_saved(cx: &mut TestAppContext) {
     rig.type_in(FILE_NAME, "{%t");
     app.update(rig.cx, |app, cx| app.flush_pending_edits(cx));
     assert_eq!(rig.saved()[0], "{%t}", "a pattern with a mistake is not saved");
+}
+
+#[gpui::test]
+fn a_name_is_chosen_from_the_list(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("file-patterns-list").unwrap();
+    add_paper(&fixture, "NEWER001", "Smith", 2020, "Quiet rooms");
+    let mut rig = open(cx, &fixture);
+    assert!(!rig.shows(FILE_NAME), "no template is shown before one asks for it");
+
+    rig.choose(0, 1);
+    assert!(rig.saved()[0].starts_with("{{ year"));
+    assert!(rig.shows("pattern-result 2020 - Smith - Quiet rooms.pdf"));
+    rig.choose(1, 2);
+    assert_eq!(rig.saved()[1], r#"{{ creators max="1" }}/{{ year }}"#);
+    assert!(rig.shows("pattern-result Smith/2020/"));
+
+    // The citation key is the one in the item pane. It was made from the formula, and then it is pinned.
+    rig.choose(0, 5);
+    assert_eq!(rig.saved()[0], "{{ citationKey }}");
+    let key = rig.cx.read(|cx| rig.state.read(cx).bbt_key_info("NEWER001")).unwrap().0;
+    assert!(key.starts_with("smith"), "{key}");
+    assert!(rig.shows(leaked(format!("pattern-result {key}.pdf"))));
+    rig.state.update(rig.cx, |s, cx| s.bbt_pin_citekey("NEWER001", Some("myKey"), cx));
+    rig.cx.run_until_parked();
+    assert!(rig.shows("pattern-result myKey.pdf"));
+
+    // A click beside the list and Escape close it and change nothing.
+    rig.click("file-pattern-0");
+    assert!(rig.shows("file-pattern-0-opt-0"));
+    rig.click("settings-example-paper");
+    assert!(!rig.shows("file-pattern-0-opt-0"));
+    rig.click("file-pattern-0");
+    rig.click("file-pattern-0");
+    assert!(!rig.shows("file-pattern-0-opt-0"), "a second click closes the list");
+    rig.click("file-pattern-0");
+    rig.press("escape");
+    assert!(!rig.shows("file-pattern-0-opt-0"));
+    assert_eq!(rig.saved()[0], "{{ citationKey }}");
+
+    // With the keyboard: the first entry is the default.
+    rig.click("file-pattern-0");
+    rig.press("down enter");
+    assert_eq!(rig.saved()[0], DEFAULT_FILE_NAME);
+}
+
+#[gpui::test]
+fn a_name_is_put_together_from_parts(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("file-patterns-parts").unwrap();
+    add_paper(&fixture, "NEWER001", "Smith", 2020, "Quiet rooms");
+    let mut rig = open(cx, &fixture);
+
+    // Looking at the parts changes nothing.
+    rig.choose(0, 6);
+    assert!(rig.shows("name-part-0-2"));
+    assert_eq!(rig.saved()[0], DEFAULT_FILE_NAME);
+
+    // The year goes to the front, and the separators stay where they were.
+    rig.drag("name-part-0-1", "name-part-0-0");
+    assert!(rig.shows("pattern-result 2020 - Smith - Quiet rooms.pdf"));
+    assert_eq!(
+        rig.saved()[0],
+        r#"{{ year suffix=" - " }}{{ firstCreator truncate="50" suffix=" - " }}{{ title truncate="100" }}"#
+    );
+    rig.press("shift-right shift-right");
+    assert!(rig.shows("pattern-result Smith - Quiet rooms - 2020.pdf"), "the part keeps the focus");
+    rig.press("shift-left shift-left shift-tab");
+
+    // Options of the authors: only the first one, with a space behind.
+    rig.press("tab tab enter");
+    assert!(rig.shows("name-part-panel"));
+    rig.click("name-part-which-1");
+    rig.click("name-part-option-1");
+    rig.click("name-part-option-1-opt-1");
+    assert!(rig.shows("pattern-result 2020 - Smith Quiet rooms.pdf"));
+    assert!(rig.shows("name-part-panel"), "a choice leaves the options open");
+    let first = rig.saved()[0].clone();
+    assert!(first.contains(r#"{{ authors max="1" truncate="50" suffix=" " }}"#), "{first}");
+
+    // A text of one's own. What the template cannot hold is refused.
+    rig.click("name-part-option-1");
+    rig.click("name-part-option-1-opt-6");
+    rig.type_in("text-input Text after", "/");
+    assert!(rig.shows("pattern-mistake This text cannot contain / or \\."));
+    rig.type_in("text-input Text after", "\"'");
+    assert!(rig.shows("pattern-mistake This text cannot contain both \" and '."));
+    rig.type_in("text-input Text after", " wrote ");
+    assert!(rig.shows("pattern-result 2020 - Smith wrote Quiet rooms.pdf"));
+    rig.press("escape");
+    assert!(!rig.shows("name-part-panel"));
+    assert!(rig.saved()[0].contains(r#"suffix=" wrote ""#));
+
+    // Remove and add.
+    rig.press("delete");
+    assert!(rig.shows("pattern-result 2020 - Quiet rooms.pdf"));
+    rig.click("name-part-add-0");
+    rig.click("name-part-add-0-opt-7");
+    assert!(rig.shows("name-part-0-2"));
+    assert!(rig.saved()[0].ends_with(r#"{{ title truncate="100" suffix=" - " }}{{ citationKey }}"#), "{}", rig.saved()[0]);
+
+    // A title that is cut.
+    rig.click("name-part-0-1");
+    rig.type_in("text-input Shorten to", "7");
+    rig.click("name-part-0-0");
+    assert!(rig.shows("name-part-panel"), "a click on another part opens that one");
+    assert!(rig.saved()[0].contains(r#"{{ title truncate="7""#));
+    rig.click("name-part-remove");
+    rig.press("delete");
+    rig.press("delete");
+    assert!(rig.shows("name-part-0-0") && !rig.shows("name-part-0-1"), "the last part of a file name stays");
+
+    rig.click("pattern-default-0");
+    assert_eq!(rig.saved()[0], DEFAULT_FILE_NAME);
+    assert!(!rig.shows("name-part-0-0"));
+
+    // Folders, and a fixed text that is saved when Zinc leaves the page.
+    rig.choose(1, 5);
+    rig.click("name-part-add-1");
+    rig.click("name-part-add-1-opt-2");
+    rig.click("name-part-add-1");
+    rig.click("name-part-add-1-opt-12");
+    rig.click("name-part-add-1");
+    rig.click("name-part-add-1-opt-11");
+    rig.cx.simulate_input("50% read");
+    rig.cx.run_until_parked();
+    assert!(rig.shows("pattern-result 2020/50% read/"));
+    rig.state.update(rig.cx, |s, cx| {
+        s.settings_query.clear();
+        s.open_settings(Some("general"), cx);
+    });
+    rig.cx.run_until_parked();
+    assert_eq!(rig.saved()[1], r#"{{ year }}/{{ "50% read" }}"#);
+}
+
+#[gpui::test]
+fn a_template_that_the_parts_cannot_show_stays_as_it_is(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("file-patterns-only-text").unwrap();
+    add_paper(&fixture, "NEWER001", "Smith", 2020, "Quiet rooms");
+    let condition = "{{ year }}{{ if volume }} ({{ volume }}){{ endif }}";
+    let patch = StoragePatch {
+        file_pattern: Some(condition.to_owned()),
+        subfolder: Some("{%a}/{%y}".to_owned()),
+        ..Default::default()
+    };
+    zn_db::files::storage::set_storage(fixture.db_path_str().ok(), &patch).unwrap();
+    let mut rig = open(cx, &fixture);
+    assert!(rig.shows(FILE_NAME) && rig.shows(PAPERS) && rig.shows("pattern-only-text"));
+    assert!(rig.shows("pattern-result 2020.pdf") && rig.shows("pattern-result Smith/2020/"));
+
+    // Looking at everything changes nothing.
+    rig.click(FILE_NAME);
+    rig.click(PAPERS);
+    rig.choose(0, 6);
+    rig.choose(1, 5);
+    rig.press("enter");
+    assert_eq!(&rig.saved()[..2], [condition, "{%a}/{%y}"]);
+    assert!(!rig.shows("pattern-parts-0"), "there is no way to the parts");
+
+    // A text that the parts can show has one.
+    rig.type_in(FILE_NAME, "{{  year  }}, {{title}}");
+    rig.click("pattern-parts-0");
+    assert!(rig.shows("name-part-0-2") && !rig.shows(FILE_NAME));
+    assert_eq!(rig.saved()[0], "{{  year  }}, {{title}}");
+}
+
+/// The library is not asked again for each picture of the page, only after something changed.
+#[gpui::test]
+fn the_examples_are_read_once(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("file-patterns-read-once").unwrap();
+    add_paper(&fixture, "NEWER001", "Smith", 2020, "Quiet rooms");
+    let mut rig = open(cx, &fixture);
+    rig.show_templates();
+    fixture.open_db().unwrap().execute("UPDATE items SET year = 1999", &[]).unwrap();
+    rig.type_in(FILE_NAME, "{{ year }}");
+    assert!(rig.shows("pattern-result 2020.pdf"));
+    rig.state.update(rig.cx, |_, cx| cx.notify());
+    rig.cx.run_until_parked();
+    assert!(rig.shows("pattern-result 1999.pdf"));
 }

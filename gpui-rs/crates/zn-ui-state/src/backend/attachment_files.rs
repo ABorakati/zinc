@@ -20,29 +20,79 @@ mod native {
     use zn_db::db::items::{RelatedItem, patch_item};
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_db::files::name_template::DEFAULT_FILE_NAME;
     use zn_db::files::storage::{
         BaseDirInfo, BaseDirMode, FilesConfig, MovePlan, MoveReport, StoragePatch, StorageView,
-        base_dir_info, planned_name, read_config, set_base_dir, set_storage, storage_view, storage_view_with,
+        base_dir_info, read_config, set_base_dir, set_storage, storage_view, storage_view_with,
         zotero_base_pref,
     };
     use zn_db::files::zotmoov::{
-        AttachNewestRequest, OrganizeAction, OrganizeRequest, PatternOptions, RenamedFile, attach_newest,
-        expand_pattern, meta_of_item, plan_organize, run_organize, run_rename,
+        AttachNewestRequest, OrganizeAction, OrganizeRequest, PatternMeta, PatternOptions, RenamedFile, attach_newest,
+        expand_pattern, file_name_of, meta_of_item, plan_organize, run_organize, run_rename,
     };
 
     use crate::types::{ActiveDialog, ToastKind};
 
     use super::super::AppState;
 
-    /// What the patterns in the settings give for one paper.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PatternExamples {
+    /// The names that the files of one paper get. It was read once, so trying a pattern asks the library nothing.
+    #[derive(Debug, Clone)]
+    pub struct PaperNames {
+        key: String,
+        meta: PatternMeta,
+        undefined_str: String,
+        strip_diacritics: bool,
+    }
+
+    impl PaperNames {
+        /// A paper that exists only to show names before the library has one.
+        pub fn sample() -> Self {
+            const TITLE: &str = "Quiet rooms";
+            let author = |last: &str| serde_json::json!({ "creatorType": "author", "firstName": "Ann", "lastName": last });
+            let meta = PatternMeta {
+                item_type: "journalArticle".to_owned(),
+                author: "Smith".to_owned(),
+                creators_summary: "Smith et al.".to_owned(),
+                year: "2026".to_owned(),
+                title: TITLE.to_owned(),
+                citekey: Some("smith2026quiet".to_owned()),
+                collection_path: Some(vec!["Physics".to_owned()]),
+                data: serde_json::json!({
+                    "title": TITLE,
+                    "creators": [author("Smith"), author("Lee"), author("Jones")],
+                    "journalAbbreviation": "Phys. Rev. A",
+                    "volume": "114",
+                }),
+                ..Default::default()
+            };
+            Self { key: "SMITH026".to_owned(), meta, undefined_str: String::new(), strip_diacritics: false }
+        }
+
         /// `None`: the paper has nothing to make a name from, and the file keeps its own.
-        pub file_name: Option<String>,
-        /// Empty without a pattern for subfolders.
-        pub subfolder: String,
-        /// The file with the AI notes, in its folders.
-        pub ai_notes: String,
+        pub fn file_name(&self, pattern: &str) -> Option<String> {
+            let name = |pattern: &str| file_name_of(pattern, &self.meta, &self.undefined_str, self.strip_diacritics);
+            name(pattern).or_else(|| name(DEFAULT_FILE_NAME)).map(|name| format!("{name}.pdf"))
+        }
+
+        /// Empty without a folder.
+        pub fn folders(&self, pattern: &str) -> String {
+            let options = PatternOptions {
+                undefined_str: Some(self.undefined_str.clone()),
+                strip_diacritics: self.strip_diacritics,
+            };
+            expand_pattern(pattern, &self.meta, &options).join("/")
+        }
+
+        /// The folder for the AI notes, which every paper has.
+        pub fn ai_notes(&self, pattern: &str) -> String {
+            let folders = self.folders(pattern);
+            if folders.is_empty() { self.key.clone() } else { folders }
+        }
+
+        /// What one part of a template gives.
+        pub fn preview(&self, template: &str) -> String {
+            zn_db::files::name_template::preview(template, &self.meta)
+        }
     }
 
     /// One background job's outcome, flattened to the numbers the toast needs.
@@ -417,24 +467,15 @@ mod native {
             }
         }
 
-        /// The names that the patterns in `view` give to the files of a paper.
-        pub fn pattern_examples(&self, paper: &str, view: &StorageView) -> Option<PatternExamples> {
-            let naming = StorageView { rename: true, ..view.clone() };
-            let meta = meta_of_item(&*self.db, Some(paper), None).ok()?;
-            let options = PatternOptions {
-                undefined_str: Some(view.undefined_str.clone()),
+        /// The names that the files of a paper get with the settings in `view`.
+        pub fn paper_names(&self, paper: &str, view: &StorageView) -> Option<PaperNames> {
+            // Brings the citation key up to date, as the item pane does.
+            self.bbt_key_info(paper);
+            Some(PaperNames {
+                key: paper.to_owned(),
+                meta: meta_of_item(&*self.db, Some(paper), None).ok()?,
+                undefined_str: view.undefined_str.clone(),
                 strip_diacritics: view.strip_diacritics,
-            };
-            let mut ai_notes = expand_pattern(&view.agent_folder, &meta, &options);
-            if ai_notes.is_empty() {
-                ai_notes.push(paper.to_owned());
-            }
-            ai_notes.push("AGENTS.md".to_owned());
-            let file = planned_name(&*self.db, &naming, "file.pdf", Some(paper)).ok()?;
-            Some(PatternExamples {
-                file_name: file.renamed.then_some(file.name),
-                subfolder: expand_pattern(&view.subfolder, &meta, &options).join("/"),
-                ai_notes: ai_notes.join("/"),
             })
         }
 
@@ -1194,7 +1235,7 @@ pub struct AttachmentFilesOutcome {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{PatternExamples, attachment_files_job, attachment_files_writable, attachment_storage_view};
+pub use native::{PaperNames, attachment_files_job, attachment_files_writable, attachment_storage_view};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {

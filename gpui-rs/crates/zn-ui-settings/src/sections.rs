@@ -1364,9 +1364,9 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         id: "files.patterns",
         section: SectionId::Files,
         group: Some("File Names"),
-        label: "Subfolder and file name patterns",
-        description: Some("Folders and file names made from an item's author, year, title, and collection."),
-        keywords: &["rename", "pattern", "subfolder", "folder", "file name", "author", "year", "title", "zotmoov", "ai notes", "agents"],
+        label: "File and folder names",
+        description: Some("Zinc makes these names from the authors, year, title and other details of a paper."),
+        keywords: &["rename", "pattern", "subfolder", "folder", "file name", "author", "year", "title", "zotmoov", "ai notes", "agents", "template", "citation key"],
     },
     #[cfg(not(target_arch = "wasm32"))]
     SettingMeta {

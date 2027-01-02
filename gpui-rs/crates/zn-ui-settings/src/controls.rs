@@ -1,6 +1,6 @@
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Role, SharedString, StatefulInteractiveElement, Styled, Toggled, Window, anchored, deferred,
+    Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Toggled, Window, anchored, deferred,
     div, px,
 };
 use zn_ui_theme::{
@@ -573,30 +573,9 @@ fn dropdown<T: Copy + 'static>(
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
-    let hover_bg = theme.accent;
-    let trigger_ring = focus_ring_shadows(theme);
-    let trigger = div()
-        .id(dropdown_id)
-        .debug_selector(move || dropdown_id.into())
-        .tab_index(0)
-        .role(Role::ComboBox)
-        .aria_label(current_label.clone())
-        .aria_expanded(is_open)
-        .flex()
-        .flex_row_dir(theme.dir)
+    let trigger = dropdown_trigger(dropdown_id, current_label.clone(), is_open, theme)
         .h(px(theme.fixed_height(28.)))
         .w(px(width_px))
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .rounded(px(theme.radius_md))
-        .border_1()
-        .border_color(if is_open { theme.ring } else { theme.input })
-        .bg(theme.background)
-        .px(px(8.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(with_alpha(hover_bg, 0.55)))
-        .focus_visible(move |s| s.shadow(trigger_ring))
         .on_click(move |_ev, window, cx| on_toggle(window, cx))
         .child(
             div()
@@ -623,83 +602,13 @@ fn dropdown<T: Copy + 'static>(
 
     // At least as wide as the trigger, and as wide as its widest entry: a label never runs
     // into its hint.
-    let mut menu = div()
-        .id(SharedString::from(format!("{dropdown_id}-menu")))
-        .role(Role::ListBox)
-        .occlude()
-        .min_w(px(width_px.max(DROPDOWN_MENU_MIN_W)))
-        .max_h(px(280.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap(px(1.))
-        .rounded(px(theme.radius_lg))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.popover)
-        .p(px(4.))
-        .shadow(theme.raised_shadow());
-
+    let mut menu = dropdown_menu(dropdown_id, theme).min_w(px(width_px.max(DROPDOWN_MENU_MIN_W)));
     for (idx, (value, label, hint)) in options.iter().cloned().enumerate() {
-        let active = is_active(value);
         let cb = on_select.clone();
-        let opt_ring = focus_ring_shadows(theme);
-        let mut item = div()
-            .id(SharedString::from(format!("{dropdown_id}-opt-{idx}")))
-            .tab_index(0)
-            .role(Role::ListBoxOption)
-            .aria_label(label.clone())
-            .aria_selected(active)
-            .flex()
-            .flex_none()
-            .flex_row_dir(theme.dir)
-            .items_center()
-            .justify_between()
-            .gap(px(16.))
-            .rounded(px(theme.radius_md))
-            .px(px(8.))
-            .py(px(5.))
-            .cursor_pointer()
-            .when(active, |d| d.bg(theme.accent))
-            .hover(move |s| s.bg(hover_bg))
-            .focus_visible(move |s| s.shadow(opt_ring))
-            .on_click(move |_ev, window, cx| cb(value, window, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row_dir(theme.dir)
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(if active {
-                        icon("check", 13., theme.primary).into_any_element()
-                    } else {
-                        div().size(px(13.)).flex_none().into_any_element()
-                    })
-                    .child(
-                        div()
-                            .text_size(px(12.5 * theme.scale))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(theme.popover_foreground)
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            );
-        if let Some(h) = hint {
-            item = item.child(
-                div()
-                    .flex_none()
-                    .text_size(px(11. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .whitespace_nowrap()
-                    .child(h),
-            );
-        }
-        menu = menu.child(item);
+        let id = SharedString::from(format!("{dropdown_id}-opt-{idx}"));
+        menu = menu.child(
+            dropdown_option(id, label, hint, is_active(value), theme).on_click(move |_ev, window, cx| cb(value, window, cx)),
+        );
     }
 
     // A zero-size point at the trigger's logical end corner; the menu hangs from it, drawn after
@@ -722,6 +631,134 @@ fn dropdown<T: Copy + 'static>(
             )),
     );
     wrapper
+}
+
+/// The field of a dropdown, without its text and its arrows.
+pub(crate) fn dropdown_trigger(
+    id: impl Into<SharedString>,
+    label: SharedString,
+    is_open: bool,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
+    let (id, hover_bg, ring) = (id.into(), theme.accent, focus_ring_shadows(theme));
+    let selector = id.to_string();
+    div()
+        .id(id)
+        .debug_selector(move || selector)
+        .tab_index(0)
+        .role(Role::ComboBox)
+        .aria_label(label)
+        .aria_expanded(is_open)
+        .flex()
+        .flex_row_dir(theme.dir)
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .rounded(px(theme.radius_md))
+        .border_1()
+        .border_color(if is_open { theme.ring } else { theme.input })
+        .bg(theme.background)
+        .px(px(8.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(with_alpha(hover_bg, 0.55)))
+        .focus_visible(move |s| s.shadow(ring))
+}
+
+/// The box of a dropdown's menu, for [`dropdown_option`]s.
+pub(crate) fn dropdown_menu(dropdown_id: &str, theme: &ThemeTokens) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("{dropdown_id}-menu")))
+        .role(Role::ListBox)
+        .occlude()
+        .max_h(px(280.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .rounded(px(theme.radius_lg))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .p(px(4.))
+        .shadow(theme.raised_shadow())
+}
+
+/// An entry of a menu: a check mark for the current one, its label, and a hint at the end.
+pub(crate) fn dropdown_option(
+    id: SharedString,
+    label: SharedString,
+    hint: Option<SharedString>,
+    active: bool,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
+    dropdown_option_with(id, label, hint, None, active, theme)
+}
+
+/// [`dropdown_option`] with a symbol while it is not the current one.
+pub(crate) fn dropdown_option_with(
+    id: SharedString,
+    label: SharedString,
+    hint: Option<SharedString>,
+    symbol: Option<&str>,
+    active: bool,
+    theme: &ThemeTokens,
+) -> Stateful<Div> {
+    let hover_bg = theme.accent;
+    let ring = focus_ring_shadows(theme);
+    let selector = id.to_string();
+    let text = div()
+        .min_w_0()
+        .truncate()
+        .text_size(px(12.5 * theme.scale))
+        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .text_color(theme.popover_foreground)
+        .whitespace_nowrap()
+        .child(label.clone());
+    div()
+        .id(id)
+        .debug_selector(move || selector)
+        .tab_index(0)
+        .role(Role::ListBoxOption)
+        .aria_label(match &hint {
+            Some(hint) => format!("{label}, {hint}").into(),
+            None => label,
+        })
+        .aria_selected(active)
+        .flex()
+        .flex_none()
+        .flex_row_dir(theme.dir)
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .rounded(px(theme.radius_md))
+        .px(px(8.))
+        .py(px(5.))
+        .cursor_pointer()
+        .when(active, |d| d.bg(theme.accent))
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(move |s| s.shadow(ring))
+        .child(
+            div()
+                .flex()
+                .flex_row_dir(theme.dir)
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(match symbol {
+                    _ if active => icon("check", 13., theme.primary).into_any_element(),
+                    Some(symbol) => icon(symbol, 13., theme.muted_foreground).into_any_element(),
+                    None => div().size(px(13.)).flex_none().into_any_element(),
+                })
+                .child(text),
+        )
+        .children(hint.map(|hint| {
+            div()
+                .flex_none()
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .whitespace_nowrap()
+                .child(hint)
+        }))
 }
 
 #[cfg(test)]

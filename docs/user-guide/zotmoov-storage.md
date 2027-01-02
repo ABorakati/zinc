@@ -29,20 +29,50 @@ The ZotMoov setup (also reachable later with **Apply ZotMoov defaults**) sets:
 
 **Attachment storage location** is a choice between **Zinc's folder** (the built-in layout, `storage/<KEY>/` next to the library file) and **Choose folder...**. When you choose your own folder you can also set:
 
-- **File name**: the name that a file gets when you rename it from the metadata of its paper, and that new files get with **Rename new attachments from the parent item**. Default: authors, year and title, such as `Smith et al. - 2020 - Quiet rooms.pdf`. If you empty the field, Zinc puts the default back.
-- **Subfolder for papers**: sorts files into subfolders inside the storage folder. Empty means no subfolders. Each `/` begins a new folder, for example `{{ creators max="1" }}/{{ year }}` for a folder per first author and then per year. It must be relative to the storage folder, and the result can never leave the folder.
+- **File name**: the name that a file gets when you rename it from the metadata of its paper, and that new files get with **Rename new attachments from the parent item**. Default: authors, year and title, such as `Smith et al. - 2020 - Quiet rooms.pdf`.
+- **Subfolder for papers**: sorts files into subfolders inside the storage folder, for example a folder for each author and in it one for each year. Default: no subfolder.
 - **Subfolder for AI notes**: the folder that the [AI notes](mcp.md#ai-notes) of a paper get inside the folder to which you copy or move them. Default: `AGENTS`, the first author, the year and the title. When two papers give the same name, the second folder ends in `(2)`.
 
-  See [Templates for names](#templates-for-names) for what you can write in these fields.
-
-  Below each of these three patterns, Zinc shows the name that it gives to one paper of your library, also while you type. At first this is the selected paper, or the newest one when none is selected; **Change…** lets you find another one. Zinc saves a pattern when you press Enter, leave the field or quit. A pattern with a mistake is not saved, and Zinc shows what is wrong.
+  See [Names of files and folders](#names-of-files-and-folders) for how to choose them.
 - A switch for whether new files are **linked files** in that folder (like ZotMoov) or imported files kept in that folder.
 
 A linked attachment points at a file on disk instead of copying it into the library, so you can open the same folder from other programs. The related setting **Linked attachment base directory** stores linked paths relative to a folder, so they survive moving that folder; see the settings reference.
 
-## Templates for names
+## Names of files and folders
 
-The three fields above use the syntax of [Zotero's file name templates](https://www.zotero.org/support/file_renaming), so you can copy your template from Zotero. The default for file names is:
+In **Settings > Files & Storage**, under **File and folder names**, each of the three settings shows the name that it gives to one paper of your library. At first this is the selected paper, or the newest one when none is selected; **Change…** lets you find another one.
+
+Click a name to choose another one from the list:
+
+| File name | What it is |
+| --- | --- |
+| `Smith et al. - 2026 - Quiet rooms.pdf` | Authors, year and title, the default |
+| `2026 - Smith et al. - Quiet rooms.pdf` | The same with the year first |
+| `2026 Smith-Jones.pdf` | The year, and the first and the last author |
+| `Phys. Rev. A 2026 114 Smith.pdf` | The journal, year, volume and first author |
+| `Quiet rooms.pdf` | Only the title |
+| `smith2026quiet.pdf` | The citation key that Zinc shows for the paper, pinned or made from your [Better BibTeX](better-bibtex.md) formula |
+
+A detail that a paper does not have is left out. When nothing is left for the name of a file, it gets the default name: a paper without a citation key, for example, is named after its authors, year and title.
+
+### Your own format
+
+**Own format…** at the end of the list shows the parts of the name in a row.
+
+- **Move a part**: drag it, or press Shift with the left or right arrow key. The separators between the parts stay in their places.
+- **Change a part**: click it. You can shorten it, and choose the text before and after it. For authors, you choose whether the name has the short form ("Smith et al."), the first author, the last one, both, or all of them. **Authors, else editors** takes the editors of a book that has no authors.
+- **Add a part**: click **Add**. **Fixed text** is the same for every paper, and **New folder** begins a folder in the folder before it.
+- **Remove a part**: click it and choose **Remove**, or press Delete.
+
+A text that you write yourself is saved when you press Enter, leave its field or quit. It cannot contain `/`, or both `"` and `'`. **Back to default** brings the usual name back.
+
+## Templates for experts
+
+Zinc saves every name as a template, in the syntax of [Zotero's file name templates](https://www.zotero.org/support/file_renaming). You do not need to know it. But with **Edit as text**, below the parts of your own format, you can write one, or paste the template that you use in Zotero. **Show as parts** brings you back.
+
+Some templates can do more than the parts can show, for example those with a condition of their own. Zinc then shows the text and says why. It never changes such a template by itself. A template with a mistake is not saved, and Zinc shows what is wrong. If you empty the field, Zinc puts the default back.
+
+The default for file names is:
 
 ```
 {{ firstCreator truncate="50" suffix=" - " }}{{ year suffix=" - " }}{{ title truncate="100" }}
@@ -57,7 +87,7 @@ A name in `{{ }}` stands for a value of the paper. Everything else stays as you 
 | `authorsCount`, `editorsCount`, `creatorsCount` | How many there are |
 | `year`, `title`, `publicationTitle`, `journalAbbreviation`, `volume`, `issue`, `pages`, `DOI`, … | Every field of a paper, under the name that Zotero gives it |
 | `itemType` | `journalArticle`, or `Journal Article` with `localize="true"` |
-| `citationKey` | The citation key |
+| `citationKey` | The citation key that Zinc shows for the paper |
 | `collectionPath` | The collection, with a folder for each collection above it. Only Zinc knows this one, and it has no options except `prefix` and `suffix`. |
 
 | Option | What it does |
@@ -86,7 +116,7 @@ Some parts of Zotero's syntax do not work in Zinc: `attachmentTitle`, `timeZone`
 
 ### Older patterns
 
-Before, these fields used the patterns of ZotMoov, such as `{%a}/{%y}`. They still work, but not together with `{{ }}` in one field.
+Before, these settings used the patterns of ZotMoov, such as `{%a}/{%y}`. They still work, and Zinc shows them as text. They cannot stand together with `{{ }}` in one field.
 
 When a paper has no author, year, title or journal, `{%a}`, `{%y}`, `{%t}` and `{%j}` write "Unknown author", "undated", "Untitled" or "No publication". The new names write nothing. You can add such a text yourself: `{{ if year }}{{ year }}{{ else }}undated{{ endif }}`.
 

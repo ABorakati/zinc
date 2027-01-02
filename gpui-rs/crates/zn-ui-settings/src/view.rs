@@ -1212,6 +1212,8 @@ impl SettingsView {
                 }
             }
             this.disk_reads = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            this.file_patterns.library_changed();
             // Skip work and re-renders while the Settings tab is hidden.
             let (visible, open, section) = {
                 let s = state.read(cx);
@@ -1683,6 +1685,8 @@ impl SettingsView {
         self.open_dropdown = None;
         #[cfg(not(target_arch = "wasm32"))]
         self.watched_folders.close_menus();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.file_patterns.close(cx);
         self.confirm_uninstall_plugin = None;
         self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
         self.state.update(cx, |s, cx| {

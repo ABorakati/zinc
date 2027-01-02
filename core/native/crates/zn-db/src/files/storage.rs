@@ -14,7 +14,7 @@ use zn_base::error::{CoreError, CoreResult};
 use crate::db::attachments::is_agent_file;
 use crate::files::name_template::DEFAULT_FILE_NAME;
 use crate::files::zotmoov::{
-    PATTERN_HELP, PatternOptions, clean_segment, expand_pattern, meta_of_item, name_from_paper,
+    PATTERN_HELP, PatternOptions, clean_segment, expand_pattern, meta_for_names, name_from_paper,
     strip_accents, validate_pattern,
 };
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
@@ -2254,7 +2254,8 @@ pub fn storage_target_for_with(
         return Ok(own());
     }
 
-    let meta = meta_of_item(db, req.parent_key.as_deref(), req.collection_key.as_deref())?;
+    let paper = req.parent_key.as_deref().unwrap_or_default();
+    let meta = meta_for_names(db, paper, req.collection_key.as_deref(), &s.subfolder)?;
     let sub_segs = expand_pattern(
         &s.subfolder,
         &meta,
@@ -3186,16 +3187,19 @@ pub fn plan_relocate(
             };
         } else {
             let dest_str = dest.as_deref().unwrap();
-            let meta = meta_of_item(db, parent_key, opts.collection_key.as_deref())?;
+            // An agent file must keep its name, which is the same for every paper: a folder tells them apart.
+            let agent_file_of = parent_key.filter(|_| is_agent_file(&name));
+            let agent_folder = if agent_file_of.is_some() { s.agent_folder.as_str() } else { "" };
+            let patterns = format!("{subfolder}{agent_folder}");
+            let paper = parent_key.unwrap_or_default();
+            let meta = meta_for_names(db, paper, opts.collection_key.as_deref(), &patterns)?;
             let pattern_options = PatternOptions {
                 undefined_str: Some(s.undefined_str.clone()),
                 strip_diacritics: s.strip_diacritics,
             };
             let mut segs = expand_pattern(&subfolder, &meta, &pattern_options);
-            // An agent file must keep its name, which is the same for every paper: a folder tells them apart.
-            let agent_file_of = parent_key.filter(|_| is_agent_file(&name));
             if let Some(paper) = agent_file_of {
-                let folder = expand_pattern(&s.agent_folder, &meta, &pattern_options);
+                let folder = expand_pattern(agent_folder, &meta, &pattern_options);
                 segs.extend(if folder.is_empty() { vec![paper.to_owned()] } else { folder });
             }
             let mut pb = PathBuf::from(dest_str);

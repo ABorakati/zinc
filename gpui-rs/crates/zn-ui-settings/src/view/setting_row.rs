@@ -2825,7 +2825,7 @@ impl SettingsView {
             }
             #[cfg(not(target_arch = "wasm32"))]
             "files.patterns" => {
-                self.file_patterns.render_row(meta, last, &snap.disk.attachment_storage, theme, cx)
+                self.file_patterns.render_row(meta, last, &snap.disk.attachment_storage, self.pane_px, theme, cx)
             }
             #[cfg(not(target_arch = "wasm32"))]
             "files.auto" => {

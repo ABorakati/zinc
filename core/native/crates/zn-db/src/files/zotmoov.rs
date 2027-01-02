@@ -2,6 +2,7 @@
 //! (`core/src/files/{pattern,organize}.ts` and `baseNameFor` from `maintenance/rename-files.ts`).
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -251,25 +252,27 @@ pub fn pattern_file_name(
     let Some(pk) = parent_key.filter(|k| !k.is_empty()) else {
         return Ok(None);
     };
-    let meta = meta_of_item(db, Some(pk), None)?;
+    let meta = meta_for_names(db, pk, None, pattern)?;
+    Ok(file_name_of(pattern, &meta, undefined_str, strip_diacritics))
+}
+
+/// [`pattern_file_name`] for a paper that was read before.
+pub fn file_name_of(pattern: &str, meta: &PatternMeta, undefined_str: &str, strip_diacritics: bool) -> Option<String> {
     if name_template::is_template(pattern) {
-        let name = sanitize_file_name(&name_template::expand(pattern, &meta), false);
+        let name = sanitize_file_name(&name_template::expand(pattern, meta), false);
         let name = if strip_diacritics { strip_accents(&name) } else { name };
-        return Ok((!name.is_empty()).then_some(name));
+        return (!name.is_empty()).then_some(name);
     }
     let segs = expand_pattern(
         pattern,
-        &meta,
+        meta,
         &PatternOptions {
             undefined_str: Some(undefined_str.to_owned()),
             strip_diacritics,
         },
     );
-    if segs.is_empty() {
-        return Ok(None);
-    }
     let name = sanitize_file_name(&segs.join(" "), false);
-    Ok((!name.is_empty()).then_some(name))
+    (!name.is_empty()).then_some(name)
 }
 
 /// The file name that the settings give to a file of this paper, without extension.
@@ -786,6 +789,30 @@ fn collection_path_of(
     Ok(names)
 }
 
+/// Makes the citation key of a paper when it has none yet, or an old one. The formula for the keys is in a crate above
+/// this one.
+pub type MakeCitationKey = fn(&dyn SqlBackend, &str) -> CoreResult<()>;
+static MAKE_CITATION_KEY: OnceLock<MakeCitationKey> = OnceLock::new();
+
+/// Without this, a file that is named in the moment when its paper is added finds no citation key.
+pub fn make_citation_keys_with(make: MakeCitationKey) {
+    // Every library that is opened says the same.
+    let _ = MAKE_CITATION_KEY.set(make);
+}
+
+/// [`meta_of_item`] with a citation key that is up to date, when the pattern asks for one.
+pub(crate) fn meta_for_names(
+    db: &dyn SqlBackend,
+    item_key: &str,
+    collection_key: Option<&str>,
+    pattern: &str,
+) -> CoreResult<PatternMeta> {
+    if let Some(make) = MAKE_CITATION_KEY.get().filter(|_| pattern.contains("citationKey") || pattern.contains("%b")) {
+        make(db, item_key)?;
+    }
+    meta_of_item(db, Some(item_key), collection_key)
+}
+
 fn extract_extra_citekey(extra: &str) -> Option<String> {
     for line in extra.lines() {
         if let Some(rest) = line.strip_prefix("Citation Key:") {
@@ -808,7 +835,9 @@ pub fn meta_of_item(
         return Ok(PatternMeta::default());
     };
     let rows = db.query_rows(
-        "SELECT item_type, title, creators_summary, year, publication, data, date_added FROM items WHERE key = ?",
+        "SELECT item_type, title, creators_summary, year, publication, data, date_added,
+                (SELECT k.key FROM bbt_keys k WHERE k.item_key = items.key) AS citation_key
+         FROM items WHERE key = ?",
         &[SqlValue::Text(key.to_owned())],
     )?;
     let Some(row) = rows.first() else {
@@ -902,12 +931,12 @@ pub fn meta_of_item(
         meta.volume = Some(str_field("volume"));
         meta.issue = Some(str_field("issue"));
         meta.pages = Some(str_field("pages"));
-        let ck = str_field("citationKey");
-        meta.citekey = Some(if !ck.is_empty() {
-            ck
-        } else {
-            extract_extra_citekey(&str_field("extra")).unwrap_or_default()
-        });
+        // The stored key is the one that Zinc shows: pinned, or made from the formula in the settings.
+        let stored = row.get_str("citation_key").map(str::to_owned).filter(|key| !key.is_empty());
+        meta.citekey = stored
+            .or_else(|| Some(str_field("citationKey")).filter(|key| !key.is_empty()))
+            .or_else(|| extract_extra_citekey(&str_field("extra")))
+            .or_else(|| Some(String::new()));
         let (mo, day) = month_day_of(d.get("date").and_then(Value::as_str));
         meta.month = Some(mo);
         meta.day = Some(day);

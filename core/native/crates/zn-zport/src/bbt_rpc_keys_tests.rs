@@ -13,7 +13,7 @@ use zn_db::db::items::{list_items, ListOptions};
 
 use super::test_support::*;
 use super::{
-    FLUSH_CHUNK, TAKEN_SQL, ensure_keys, fill_stored_citation_keys, flush_dirty,
+    FLUSH_CHUNK, TAKEN_SQL, ensure_key, ensure_keys, fill_stored_citation_keys, flush_dirty,
     flush_dirty_with_progress, formula_version,
     get_bbt_settings, items_for_citekey, refresh_keys,
 };
@@ -812,4 +812,55 @@ fn items_that_never_had_a_key_get_one_when_asked() {
     assert_eq!(flush_dirty(&db).expect("flush"), 0);
 
     assert_eq!(key_of(&db, "OLDITEM1").as_deref(), Some("liOldBook1990"));
+}
+
+// ---------------------------------------------------------------- file names
+
+/// A file is named with the key that Zinc shows, also in the moment when its paper is added.
+#[test]
+fn a_file_name_has_the_citation_key_of_its_paper() {
+    use zn_db::files::zotmoov::{make_citation_keys_with, name_from_paper, pattern_file_name};
+
+    make_citation_keys_with(ensure_key);
+    let db = mem();
+    let name = |key: &str| pattern_file_name(&db, "{{ citationKey }}", Some(key), "undefined", false).unwrap();
+    add_item(&db, "ITM00001", smith(), D1);
+    add_item(&db, "ITM00002", smith(), D2);
+    assert_eq!(name("ITM00001").as_deref(), Some(KEY_A));
+    assert_eq!(count(&db, "SELECT count(*) AS n FROM bbt_keys", &[]), 1, "the other papers can wait");
+    assert_eq!(name("ITM00001"), key_of(&db, "ITM00001"));
+    assert_eq!(name("ITM00002"), key_of(&db, "ITM00002"), "two papers that would get the same key");
+    assert_ne!(name("ITM00001"), name("ITM00002"));
+
+    let pinned_in = |field: &str, text: &str| {
+        let mut data = smith();
+        data[field] = json!(text);
+        data
+    };
+    add_item(&db, "ITM00003", pinned_in("extra", "note\nCitation Key: inExtra2026\nmore"), D3);
+    add_item(&db, "ITM00004", pinned_in("extra", "citation-key: other2026"), D3);
+    add_item(&db, "ITM00005", pinned_in("citationKey", "own:2026"), D3);
+    assert_eq!(name("ITM00003").as_deref(), Some("inExtra2026"));
+    assert_eq!(name("ITM00004"), key_of(&db, "ITM00004"));
+    assert_eq!(key_of(&db, "ITM00005").as_deref(), Some("own:2026"));
+    assert_eq!(name("ITM00005").as_deref(), Some("own2026"), "a file name cannot have a colon");
+
+    // A new pin is used at once, and a paper without anything for the formula still has a key.
+    db.execute(
+        "UPDATE items SET data = json_set(data, '$.citationKey', 'pinnedNow') WHERE key = 'ITM00001'",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(name("ITM00001").as_deref(), Some("pinnedNow"));
+    add_item(&db, "ITM00006", json!({ "itemType": "document" }), D3);
+    assert!(name("ITM00006").is_some_and(|name| Some(name) == key_of(&db, "ITM00006")));
+
+    // Without any key, as with a formula that cannot run, the file gets the usual name.
+    db.execute_batch("DELETE FROM bbt_keys; PRAGMA query_only = 1").unwrap();
+    assert_eq!(name("ITM00002"), None);
+    let settings = zn_db::files::storage::storage_view(&Default::default(), None, None);
+    let settings = zn_db::files::storage::StorageView { file_pattern: "{{ citationKey }}".to_owned(), ..settings };
+    let usual = pattern_file_name(&db, zn_db::files::name_template::DEFAULT_FILE_NAME, Some("ITM00002"), "", false).unwrap();
+    assert!(usual.is_some());
+    assert_eq!(name_from_paper(&db, &settings, Some("ITM00002")).unwrap(), usual);
 }

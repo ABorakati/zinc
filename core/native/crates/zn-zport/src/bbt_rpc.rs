@@ -507,6 +507,23 @@ pub fn ensure_keys(db: &dyn SqlBackend, item_keys: &[String]) -> CoreResult<()> 
     Ok(())
 }
 
+/// Makes the key of one item, when it has none or changed since. The caller can be inside a transaction. The other
+/// items that wait for their key keep waiting.
+pub fn ensure_key(db: &dyn SqlBackend, item_key: &str) -> CoreResult<()> {
+    let waits = db.query_rows(
+        "SELECT 1 FROM items WHERE key = ?1 AND (EXISTS(SELECT 1 FROM bbt_dirty WHERE item_key = ?1)
+           OR NOT EXISTS(SELECT 1 FROM bbt_keys WHERE item_key = ?1))",
+        &[SqlValue::Text(item_key.to_owned())],
+    )?;
+    if waits.is_empty() || cannot_write(db) {
+        return Ok(());
+    }
+    let s = get_bbt_settings(db)?;
+    let compiled = compile(&s.citekey_format).ok();
+    sync_one(db, item_key, &s, &formula_version(&s), compiled.as_ref(), &formula_config_from_settings(&s), false)?;
+    Ok(())
+}
+
 pub fn get_key_infos(
     db: &dyn SqlBackend,
     item_keys: &[String],
