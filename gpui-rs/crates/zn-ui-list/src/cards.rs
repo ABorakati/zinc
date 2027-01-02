@@ -1807,8 +1807,8 @@ pub(crate) fn render_cards_view(
         }
         let compact_density = st.card_density == CardDensity::Compact;
         let show_loading_skeleton = (st.view == LibraryView::Duplicates && st.duplicates_loading)
-            || (st.search_pending && st.items.is_empty());
-        let dim_for_search = st.search_pending && !st.items.is_empty();
+            || st.awaits_first_rows();
+        let dim_for_search = st.search_is_slow() && !st.items.is_empty();
         let key = crate::RowCacheKey::from_state(st);
         let mut rows_rebuilt = false;
         let mut deferred_reload = false;

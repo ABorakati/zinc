@@ -95,7 +95,7 @@ mod cite_jobs;
 pub mod cite_search;
 mod collections_ops;
 mod filter_query;
-pub use filter_query::FILTER_QUERY_DEBOUNCE;
+pub use filter_query::{FILTER_QUERY_DEBOUNCE, SEARCH_IS_SLOW};
 mod list_load;
 pub use list_load::load_children_for_parents;
 mod notifications;
@@ -449,6 +449,10 @@ pub struct AppState {
     pub saved_search_prompt_save: bool,
     /// `true` from a keystroke in the search box until its results are on screen.
     pub search_pending: bool,
+    /// The results have been awaited for so long that the list shows it.
+    pub search_slow: bool,
+    /// Counts the waits, so that the timer of an earlier one does not count for a later one.
+    search_waits: u64,
     /// Unified list load, sidebar reload, hydration, tags, and duplicates coordination state.
     list_load: list_load::ListLoadState,
     /// Searches the typing path has started (tests: several quick keystrokes must run one).
@@ -1825,6 +1829,8 @@ impl AppState {
                 zn_search::searches::types::SearchResultLevel::TopLevelItems,
             saved_search_prompt_save: false,
             search_pending: false,
+            search_slow: false,
+            search_waits: 0,
             list_load: list_load::ListLoadState::default(),
             filter_query_runs: 0,
             qmode: prefs.qmode,

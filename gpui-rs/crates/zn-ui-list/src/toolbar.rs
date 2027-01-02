@@ -133,7 +133,7 @@ pub fn render_toolbar(
     let qmode = st.qmode;
     let has_query = !st.filter_query.is_empty();
     let has_adv_search = st.active_advanced_search.is_some();
-    let search_pending = st.search_pending;
+    let search_slow = st.search_is_slow();
     let view_mode = this.view_mode(cx);
 
     let pane_width = effective_pane_width(this, window);
@@ -289,8 +289,7 @@ pub fn render_toolbar(
                 .child(search_input.clone()),
         );
 
-    // Shown from the first keystroke until the results are in, so a short wait looks intended.
-    if search_pending {
+    if search_slow {
         search_box = search_box.child(
             div()
                 .id("toolbar-search-busy")

@@ -1,6 +1,7 @@
-//! Typing in the quick search box: each character shows at once, a run of quick keystrokes
-//! searches once (after the pause, for the last text), and the busy flag the toolbar spinner
-//! follows is set from the first keystroke until the results are on screen.
+//! Typing in the quick search box: each character shows at once. The normal mode searches after
+//! every letter; in the heavy modes a run of quick keystrokes searches once (after the pause, for
+//! the last text). The busy flag is set from the first keystroke until the results are on screen,
+//! and the toolbar spinner follows it only when that takes long.
 //!
 //! The seeded library is file-backed, so the search runs on a read-only connection in the
 //! background. `data/library.sqlite` is never touched.
@@ -12,7 +13,7 @@ use gpui::{
     TestAppContext, VisualTestContext,
 };
 use zn_ui_list::ItemsPaneView;
-use zn_ui_state::{AppState, QuickSearchMode, FILTER_QUERY_DEBOUNCE};
+use zn_ui_state::{AppState, QuickSearchMode, FILTER_QUERY_DEBOUNCE, SEARCH_IS_SLOW};
 use zn_test_fixtures::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
 
 /// Longer than a typist's gap between two characters, shorter than the pause.
@@ -29,7 +30,7 @@ struct Rig<'a> {
     _env: EnvIsolationGuard,
 }
 
-fn rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
+fn rig<'a>(cx: &'a mut TestAppContext, label: &str, mode: QuickSearchMode) -> Rig<'a> {
     let fixture = TempLibraryFixture::seeded(label).expect("seed temp library");
     let env = EnvIsolationGuard::enter(Some(&fixture));
     let app_state =
@@ -47,9 +48,7 @@ fn rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
         _env: env,
     };
     // Reloads the list at once, so the whole library is on screen.
-    r.state.update(r.cx, |st, cx| {
-        st.set_qmode(QuickSearchMode::TitleCreatorYear, cx)
-    });
+    r.state.update(r.cx, |st, cx| st.set_qmode(mode, cx));
     r.all_items = r.items().len();
     assert!(r.all_items >= 4, "the seeded library has several items");
     r.redraw();
@@ -98,6 +97,25 @@ impl Rig<'_> {
         self.cx.read(|cx| self.state.read(cx).search_pending)
     }
 
+    fn slow(&self) -> bool {
+        self.cx.read(|cx| self.state.read(cx).search_is_slow())
+    }
+
+    /// Put `text` in the search box, and let nothing else happen yet.
+    fn set_text(&mut self, text: &str) {
+        self.state.update(self.cx, |st, cx| st.type_filter_query(text.to_owned(), cx));
+    }
+
+    /// Put `text` in the search box and stop at the moment when its search has started.
+    fn start_search(&mut self, text: &str) {
+        let runs = self.runs();
+        self.set_text(text);
+        while self.runs() == runs {
+            assert!(self.cx.executor().tick(), "the search starts without a pause");
+        }
+        assert!(self.pending(), "the search still runs");
+    }
+
     fn rows_revision(&self) -> u64 {
         self.cx.read(|cx| self.state.read(cx).list_rows_revision())
     }
@@ -138,8 +156,71 @@ fn assert_search_results(r: &Rig<'_>) {
 }
 
 #[gpui::test]
+fn the_normal_mode_shows_results_after_every_letter(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "quick-search-at-once", QuickSearchMode::TitleCreatorYear);
+    for (letter, ch) in WORD.chars().enumerate() {
+        r.cx.simulate_input(&ch.to_string());
+        r.cx.run_until_parked();
+        r.redraw();
+        assert!(!r.pending(), "the results are in without a pause");
+        assert_eq!(r.runs() as usize, letter + 1);
+        assert!(!r.slow(), "no spinner for a short search");
+    }
+    assert_eq!(r.box_text(), WORD);
+    assert_search_results(&r);
+}
+
+#[gpui::test]
+fn only_the_newest_text_is_searched_after_a_slow_search(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "quick-search-newest", QuickSearchMode::TitleCreatorYear);
+    let rows = r.rows_revision();
+    r.start_search("p");
+    for text in ["pa", "pat", "zzzz", WORD] {
+        r.set_text(text);
+    }
+    assert_eq!(r.rows_revision(), rows);
+    r.cx.run_until_parked();
+    assert_eq!(r.runs(), 2, "one search for the first letter and one for the newest text");
+    assert_eq!(r.rows_revision(), rows + 1, "the outdated results never came on screen");
+    assert!(!r.pending());
+    assert_search_results(&r);
+
+    // The box is cleared, or the mode changed, while a search runs.
+    r.start_search("pate");
+    r.set_text("");
+    r.cx.run_until_parked();
+    assert_eq!(r.items().len(), r.all_items);
+    r.start_search("pate");
+    r.state.update(r.cx, |st, cx| st.set_qmode(QuickSearchMode::Everything, cx));
+    r.cx.run_until_parked();
+    assert!(!r.pending());
+    assert_search_results(&r);
+
+    // The search box still works after that.
+    r.state.update(r.cx, |st, cx| st.set_qmode(QuickSearchMode::TitleCreatorYear, cx));
+    r.set_text("zzzz");
+    r.cx.run_until_parked();
+    assert!(!r.pending());
+    assert_eq!(r.items().len(), 0);
+}
+
+#[gpui::test]
+fn the_list_shows_that_it_waits_only_when_it_takes_long(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "quick-search-slow", QuickSearchMode::Everything);
+    r.set_text(WORD);
+    r.cx.executor().advance_clock(SEARCH_IS_SLOW - Duration::from_millis(20));
+    r.cx.run_until_parked();
+    assert!(r.pending() && !r.slow());
+    r.cx.executor().advance_clock(Duration::from_millis(30));
+    r.cx.run_until_parked();
+    assert!(r.pending() && r.slow());
+    r.wait_for_results();
+    assert!(!r.slow());
+}
+
+#[gpui::test]
 fn quick_keystrokes_show_at_once_and_search_once_after_the_pause(cx: &mut TestAppContext) {
-    let mut r = rig(cx, "quick-search-typing");
+    let mut r = rig(cx, "quick-search-typing", QuickSearchMode::Everything);
     let mut typed = String::new();
     let rows = r.rows_revision();
     for ch in WORD.chars() {
@@ -174,7 +255,7 @@ fn quick_keystrokes_show_at_once_and_search_once_after_the_pause(cx: &mut TestAp
 
 #[gpui::test]
 fn the_list_stays_where_it_was_scrolled_to_until_the_results_are_in(cx: &mut TestAppContext) {
-    let mut r = rig(cx, "quick-search-scroll");
+    let mut r = rig(cx, "quick-search-scroll", QuickSearchMode::Everything);
     r.cx.simulate_event(ScrollEvent {
         position: point(px(500.), px(200.)),
         delta: ScrollDelta::Pixels(point(px(0.), px(-150.))),
@@ -208,7 +289,7 @@ fn the_list_stays_where_it_was_scrolled_to_until_the_results_are_in(cx: &mut Tes
 
 #[gpui::test]
 fn enter_searches_at_once_and_clearing_resets_at_once(cx: &mut TestAppContext) {
-    let mut r = rig(cx, "quick-search-enter-and-clear");
+    let mut r = rig(cx, "quick-search-enter-and-clear", QuickSearchMode::Everything);
     r.type_text(WORD);
     assert!(r.pending());
     assert_eq!(r.runs(), 0);
@@ -246,7 +327,7 @@ fn the_list_of_a_new_tab_also_stays_until_the_results_are_in(cx: &mut TestAppCon
             ItemsPaneView::for_new_tab("tab".to_owned(), &library, window, cx)
         });
     state.update(vcx, |st, cx| {
-        st.set_qmode(QuickSearchMode::TitleCreatorYear, cx)
+        st.set_qmode(QuickSearchMode::Everything, cx)
     });
     vcx.simulate_resize(size(px(1000.), px(600.)));
     vcx.run_until_parked();

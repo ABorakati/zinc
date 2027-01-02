@@ -1660,7 +1660,7 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             if self.background_reads_ok() {
                 let my_gen = self.semantic.query_gen;
-                self.search_pending = true;
+                self.wait_for_results(cx);
                 cx.notify();
 
                 let query_owned = trimmed.to_owned();
@@ -1729,7 +1729,7 @@ impl AppState {
             {
                 self.semantic.query_gen = self.semantic.query_gen.wrapping_add(1);
                 let my_gen = self.semantic.query_gen;
-                self.search_pending = true;
+                self.wait_for_results(cx);
                 cx.notify();
 
                 let query_owned = trimmed.to_owned();
@@ -1796,7 +1796,7 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         if self.background_reads_ok() {
             let my_gen = self.semantic.query_gen;
-            self.search_pending = true;
+            self.wait_for_results(cx);
             cx.notify();
 
             let query_owned = trimmed.to_owned();

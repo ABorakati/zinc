@@ -111,7 +111,7 @@ pub(crate) fn render_results(
         (st.fulltext_hits.len(), st.fulltext_total)
     };
 
-    let pending = st.search_pending;
+    let (pending, slow) = (st.search_pending, st.search_is_slow());
     let list = if count == 0 && this.new_tab.is_some() {
         if !pending {
             return crate::new_tab::render_empty(this, theme, cx);
@@ -141,7 +141,7 @@ pub(crate) fn render_results(
             result_card(&state, index, new_tab.as_ref(), &card_theme, cx)
         };
         let scrollbar = render_results_scrollbar(this, theme, cx);
-        scrolling_list(this, gpui::list(this.results_list.clone(), card), scrollbar, stretch, pending, theme, cx)
+        scrolling_list(this, gpui::list(this.results_list.clone(), card), scrollbar, stretch, slow, theme, cx)
     };
 
     let formatted = format_number(total);

@@ -4,6 +4,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_int};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{
@@ -55,6 +57,16 @@ impl RusqliteBackend {
         };
         db.execute_batch("PRAGMA busy_timeout = 2000; PRAGMA cache_size = -8192;")?;
         Ok(db)
+    }
+
+    /// From now on, every query fails soon after `stop` is set: for a search whose result nobody wants any more.
+    pub fn stop_when(&self, stop: Arc<AtomicBool>) -> CoreResult<()> {
+        /// So few that they take about a millisecond even when each reads a whole item.
+        const STEPS: c_int = 1000;
+        self.conn
+            .borrow_mut()
+            .progress_handler(STEPS, Some(move || stop.load(Ordering::Relaxed)))
+            .map_err(|e| CoreError::Sql(e.to_string()))
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
@@ -787,6 +799,17 @@ impl SqlBackend for RusqliteBackend {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_ends_early_once_its_stop_is_set() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        db.stop_when(Arc::clone(&stop)).unwrap();
+        let count = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) SELECT count(*) AS c FROM n";
+        assert_eq!(db.query_rows(count, &[]).unwrap()[0].get_i64("c"), Some(100_000));
+        stop.store(true, Ordering::Relaxed);
+        assert!(db.query_rows(count, &[]).is_err());
+    }
 
     #[test]
     fn query_rows_shares_column_names_and_binds_params_without_cloning() {

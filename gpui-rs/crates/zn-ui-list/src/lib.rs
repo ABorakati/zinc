@@ -179,6 +179,7 @@ struct ListObserveSnapshot {
     /// Counts up during the first sync, while nothing else in the list changes.
     first_items_message: Option<String>,
     search_pending: bool,
+    search_slow: bool,
     duplicates_loading: bool,
     duplicate_count: i64,
     duplicate_groups_len: usize,
@@ -410,6 +411,7 @@ impl ListObserveSnapshot {
             storage_quota_exceeded: st.storage_quota_exceeded.clone(),
             first_items_message: st.first_items_message(),
             search_pending: st.search_pending,
+            search_slow: st.search_is_slow(),
             duplicates_loading: st.duplicates_loading,
             duplicate_count: st.duplicate_count,
             duplicate_groups_len: st.duplicate_groups.len(),

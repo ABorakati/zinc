@@ -1,19 +1,24 @@
 //! The quick search box while the user types.
 //!
 //! Every keystroke updates `filter_query` at once, so the box shows each character without delay.
-//! The list query itself waits until typing pauses ([`FILTER_QUERY_DEBOUNCE`]), runs on a
-//! read-only connection off the UI thread, and its result is applied only if no newer query or
-//! reload has started since (`search_generation`). `search_pending` is `true` from the first
-//! keystroke until the results are on screen; the toolbar shows a spinner while it is.
-//! The browser build has no second connection: it waits the same pause, then queries on the UI
-//! thread.
+//! The list query runs on a read-only connection off the UI thread, and its result is applied only
+//! if no newer query or reload has started since (`generation`). The normal mode searches after every
+//! letter; the others wait until typing pauses ([`FILTER_QUERY_DEBOUNCE`]). Only one typed query
+//! runs at a time: a new letter stops it, and the newest text is searched as soon as it has ended.
+//! `search_pending` is `true` from the first keystroke until the results are on screen. The spinner
+//! and the dimmed list follow `search_slow`, so that they do not flicker with every letter.
+//! The browser build has no second connection: it waits for the pause in every mode, then queries
+//! on the UI thread.
 
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::AppContext as _;
 
-/// How long typing must pause before the list is searched.
+/// How long typing must pause before the list is searched, in the modes that do not search after every letter.
 pub const FILTER_QUERY_DEBOUNCE: Duration = Duration::from_millis(180);
+
+/// How long the results may take before the list shows that it waits for them.
+pub const SEARCH_IS_SLOW: Duration = Duration::from_millis(150);
 
 /// First page size on `wasm32`, where the remaining pages hydrate cooperatively across frames.
 #[cfg(target_arch = "wasm32")]
@@ -96,8 +101,8 @@ impl SearchScope {
         }
         let keys: Vec<&str> = hits.iter().map(&key).collect();
         let read = list_items_with_keys(db, &keys, &self.rows).unwrap_or_default();
-        let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
-        let (rows, _) = list_load::in_order(&keys, [], read);
+        let order = list_load::RowOrder::new(keys.into_iter().map(str::to_owned).collect());
+        let (rows, _) = list_load::in_order(&order, [Vec::new(), Vec::new()], read);
         let listed: HashSet<&str> = rows.iter().map(|item| item.key.as_str()).collect();
         hits.retain(|hit| listed.contains(key(hit)));
         rows
@@ -145,14 +150,14 @@ pub(super) enum LoadedRows {
     /// Rows from the first one on, and the total of the view.
     First(Vec<ItemSummary>, i64),
     /// The whole view: the order of its items, and those that were not in memory or have changed.
-    Order { keys: Vec<String>, read: Vec<ItemSummary> },
+    Order { order: list_load::RowOrder, read: Vec<ItemSummary> },
 }
 
 impl LoadedRows {
     fn first_key(&self) -> Option<&str> {
         match self {
             Self::First(items, _) => items.first().map(|item| item.key.as_str()),
-            Self::Order { keys, .. } => keys.first().map(String::as_str),
+            Self::Order { order, .. } => order.first.as_deref(),
         }
     }
 
@@ -174,18 +179,17 @@ pub(super) fn parents_of(db: &dyn SqlBackend, keys: &[String]) -> Vec<String> {
 /// Reads the order of the view and only the items that are not `known`. `None` when so many are missing that a first
 /// page shows sooner.
 fn read_what_changed(db: &dyn SqlBackend, opts: &ListOptions, known: list_load::KnownRows, all: bool) -> Option<LoadedRows> {
-    let list_load::KnownRows { mut keys, changed } = known;
+    let list_load::KnownRows { keys, mut changed } = known;
     // The row of an item shows its files and notes as well.
-    for key in parents_of(db, &changed).iter().chain(&changed) {
-        keys.remove(key);
-    }
+    changed.extend(parents_of(db, &changed));
+    let changed: HashSet<String> = changed.into_iter().collect();
     let order = list_item_keys(db, opts).ok()?;
-    let missing: Vec<&str> = order.iter().map(String::as_str).filter(|key| !keys.contains(*key)).collect();
+    let missing: Vec<&str> = order.iter().map(String::as_str).filter(|key| !keys.contains(*key) || changed.contains(*key)).collect();
     if !all && missing.len() as i64 > opts.limit.unwrap_or(ITEM_PAGE_SIZE) {
         return None;
     }
     let read = list_items_with_keys(db, &missing, opts).ok()?;
-    Some(LoadedRows::Order { keys: order, read })
+    Some(LoadedRows::Order { order: list_load::RowOrder::new(order), read })
 }
 
 /// Run `query` on `db`. Pure with respect to `AppState`, so it may run on any thread.
@@ -605,8 +609,8 @@ impl AppState {
             self.run_hybrid_semantic_search(&text, cx);
         } else if self.async_ui_ops_ok() {
             let generation = self.list_load.begin_list_load();
-            self.search_pending = true;
-            self.spawn_filter_query(generation, Duration::ZERO, cx);
+            self.wait_for_results(cx);
+            self.spawn_filter_query(generation, Duration::ZERO, false, cx);
         } else {
             self.reload_changed_items_sync();
             #[cfg(target_arch = "wasm32")]
@@ -666,7 +670,51 @@ impl AppState {
         .detach();
     }
 
-    /// The search box changed to `q`. The text is kept at once; the list follows after a pause.
+    /// The list now waits for results. If they take long, it shows that, too.
+    pub(super) fn wait_for_results(&mut self, cx: &mut Context<Self>) {
+        if self.search_pending {
+            return;
+        }
+        self.search_pending = true;
+        self.search_slow = false;
+        self.search_waits = self.search_waits.wrapping_add(1);
+        let wait = self.search_waits;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(SEARCH_IS_SLOW).await;
+            let _ = this.update(cx, |st, cx| {
+                if st.search_pending && st.search_waits == wait {
+                    st.search_slow = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The results are so slow that the list shows it.
+    pub fn search_is_slow(&self) -> bool {
+        self.search_pending && self.search_slow
+    }
+
+    /// Nothing is listed because the rows are still to come, and not because the last search found nothing.
+    pub fn awaits_first_rows(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        let found_nothing = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let found_nothing = !self.search_slow && self.shows_list_of_this_view();
+        self.search_pending && self.items.is_empty() && !found_nothing
+    }
+
+    /// How long typing must pause before the text is searched. The normal mode reads on another thread and is cheap.
+    /// All fields and tags take three to four times as long.
+    fn typing_pause(&self) -> Duration {
+        match self.qmode {
+            QuickSearchMode::TitleCreatorYear if self.background_reads_ok() => Duration::ZERO,
+            _ => FILTER_QUERY_DEBOUNCE,
+        }
+    }
+
+    /// The search box changed to `q`. The text is kept at once; the list follows after [`Self::typing_pause`].
     /// Clearing the box (or a change that leaves the search the same) does not wait.
     pub fn type_filter_query(&mut self, q: String, cx: &mut Context<Self>) {
         if q == self.filter_query {
@@ -686,10 +734,10 @@ impl AppState {
         self.clear_pending_library_reload();
         self.filter_query = q;
         let generation = self.list_load.begin_typed_search();
-        self.search_pending = true;
-        self.spawn_filter_query(generation, FILTER_QUERY_DEBOUNCE, cx);
+        self.wait_for_results(cx);
+        self.spawn_filter_query(generation, self.typing_pause(), true, cx);
         if !was_pending {
-            // The spinner and the clear button appear; later keystrokes change nothing else.
+            // The clear button appears; later keystrokes change nothing else.
             cx.notify();
         }
     }
@@ -699,27 +747,46 @@ impl AppState {
         if !self.search_pending {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.list_load.running_search.as_ref().is_some_and(|search| self.list_load.is_current(search.generation)) {
+            return;
+        }
         let generation = self.list_load.begin_typed_search();
-        self.spawn_filter_query(generation, Duration::ZERO, cx);
+        self.spawn_filter_query(generation, Duration::ZERO, true, cx);
     }
 
     /// Wait `delay`, then run the query for `generation` (unless a newer one replaced it) and
-    /// apply its result (unless one replaced it meanwhile).
-    fn spawn_filter_query(&mut self, generation: u64, delay: Duration, cx: &mut Context<Self>) {
+    /// apply its result (unless one replaced it meanwhile). A `typed` query waits for the typed query that still
+    /// runs, and then runs only if it is the newest.
+    fn spawn_filter_query(&mut self, mut generation: u64, delay: Duration, typed: bool, cx: &mut Context<Self>) {
         self.outdate_semantic_search();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            let job = this
-                .update(cx, |st, cx| st.start_filter_query(generation, cx))
-                .ok()
-                .flatten();
-            let Some(job) = job else {
-                return;
-            };
-            let result = job.await;
-            let _ = this.update(cx, |st, cx| st.apply_filter_query(generation, result, cx));
+            loop {
+                let job = this
+                    .update(cx, |st, cx| st.start_filter_query(generation, typed, cx))
+                    .ok()
+                    .flatten();
+                let Some(job) = job else {
+                    return;
+                };
+                let result = job.await;
+                let waiting = this.update(cx, |st, cx| {
+                    st.apply_filter_query(generation, result, cx);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if typed {
+                        st.list_load.running_search = None;
+                        return st.list_load.waiting_search.take();
+                    }
+                    None
+                });
+                let Ok(Some(newest)) = waiting else {
+                    return;
+                };
+                generation = newest;
+            }
         })
         .detach();
     }
@@ -731,9 +798,14 @@ impl AppState {
     fn start_filter_query(
         &mut self,
         generation: u64,
+        typed: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Task<Option<list_load::ListLoadOutcome>>> {
         if !self.list_load.is_current(generation) {
+            return None;
+        }
+        if typed && self.list_load.running_search.is_some() {
+            self.list_load.waiting_search = Some(generation);
             return None;
         }
         self.filter_query_runs += 1;
@@ -749,8 +821,13 @@ impl AppState {
         }
         let req = self.build_list_load_request(generation, self.reordered_items_query(), false, true);
         let db_path = req.db_path.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        if typed {
+            self.list_load.running_search = Some(list_load::RunningSearch { generation, stop: Arc::clone(&stop) });
+        }
         Some(cx.background_spawn(async move {
             let db = RusqliteBackend::open_readonly(&db_path).ok()?;
+            db.stop_when(stop).ok()?;
             Some(list_load::execute_list_load(&db, req))
         }))
     }
@@ -759,6 +836,7 @@ impl AppState {
     fn start_filter_query(
         &mut self,
         generation: u64,
+        _typed: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Task<Option<list_load::ListLoadOutcome>>> {
         if !self.list_load.is_current(generation) {
@@ -876,7 +954,9 @@ impl AppState {
         }
         let primary_before = self.primary_selected.clone();
         let changed = {
-            let listed = listed_keys(&self.items);
+            let selected: HashSet<&str> =
+                self.selected_keys.iter().chain(&self.primary_selected).map(String::as_str).collect();
+            let listed = self.items.iter().map(|item| item.key.as_str()).filter(|key| selected.contains(key)).collect();
             prune_selection(&mut self.selected_keys, &mut self.primary_selected, &listed)
         };
         if changed {

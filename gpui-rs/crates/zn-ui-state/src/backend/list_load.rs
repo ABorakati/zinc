@@ -76,8 +76,17 @@ pub(super) struct ListLoadState {
     changed: ChangedItems,
     /// A reload without a `Context` outdated the results of the semantic search: the next poll searches again.
     pub(super) search_semantically_again: bool,
+    /// The typed search that is being read now. There is never more than one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) running_search: Option<RunningSearch>,
+    /// The typed search that starts once the running one has ended: always the newest text.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) waiting_search: Option<u64>,
     /// Rows that a search took out of the list, so that they need not be read again without it.
     hidden_rows: Vec<ItemSummary>,
+    /// The keys of the items in the list and of `hidden_rows`, and the [`AppState::items_revision`] they belong to.
+    /// A search only moves rows between the two, so the next one need not collect the keys again.
+    known_keys: std::cell::RefCell<Option<(u64, Arc<HashSet<String>>)>>,
     /// When `true`, the next finished list query selects the first returned row (view/library switch).
     pub(super) select_first_after_query: bool,
     #[cfg(target_arch = "wasm32")]
@@ -103,6 +112,12 @@ pub(super) struct ListLoadState {
     children_changed_at: HashMap<String, u64>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct RunningSearch {
+    pub(super) generation: u64,
+    pub(super) stop: Arc<AtomicBool>,
+}
+
 impl ListLoadState {
     /// Advance the single list generation counter and cancel any running background hydration.
     pub(super) fn begin_list_load(&mut self) -> u64 {
@@ -114,7 +129,12 @@ impl ListLoadState {
     /// running load, but the rows on screen stay as they are for now.
     pub(super) fn begin_typed_search(&mut self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
-        self.cancel_hydration();
+        {
+            self.cancel_hydration();
+            if let Some(search) = &self.running_search {
+                search.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         self.generation = self.generation.wrapping_add(1);
         self.generation
     }
@@ -163,8 +183,21 @@ enum ChangedItems {
 
 /// The rows in memory, for a load that reads only the others.
 pub(super) struct KnownRows {
-    pub(super) keys: HashSet<String>,
+    pub(super) keys: Arc<HashSet<String>>,
     pub(super) changed: Vec<String>,
+}
+
+/// Where each item of a view goes. Made on the thread that reads it, so that the UI thread only moves the rows.
+pub(super) struct RowOrder {
+    pub(super) first: Option<String>,
+    places: HashMap<String, usize>,
+}
+
+impl RowOrder {
+    pub(super) fn new(keys: Vec<String>) -> Self {
+        let first = keys.first().cloned();
+        Self { first, places: keys.into_iter().enumerate().map(|(at, key)| (key, at)).collect() }
+    }
 }
 
 /// How group buckets should be computed for a [`filter_query::ItemsQuery::List`] request.
@@ -214,17 +247,19 @@ pub(super) struct ListLoadOutcome {
 }
 
 /// Run one [`ListLoadRequest`] against `db`. Pure with respect to `AppState`.
-/// The items in the order of `keys`: from `read`, or else from `known`. Then the known ones that are not in `keys`.
+/// The items in `order`: from `read`, or else from `known`. Then the known ones that are not in it.
 pub(super) fn in_order(
-    keys: &[String],
-    known: impl IntoIterator<Item = ItemSummary>,
+    order: &RowOrder,
+    known: [Vec<ItemSummary>; 2],
     read: Vec<ItemSummary>,
 ) -> (Vec<ItemSummary>, Vec<ItemSummary>) {
-    let mut others = Vec::new();
-    let places: HashMap<&str, usize> = keys.iter().enumerate().map(|(at, key)| (key.as_str(), at)).collect();
-    let mut items: Vec<Option<ItemSummary>> = keys.iter().map(|_| None).collect();
-    for item in known.into_iter().chain(read) {
-        if let Some(&at) = places.get(item.key.as_str()) {
+    let count = known.iter().map(Vec::len).sum::<usize>() + read.len();
+    // A large library has tens of megabytes of rows here: growing step by step would copy them several times.
+    let mut others = Vec::with_capacity(count.saturating_sub(order.places.len()));
+    let mut items: Vec<Option<ItemSummary>> = Vec::new();
+    items.resize_with(order.places.len(), || None);
+    for item in known.into_iter().flatten().chain(read) {
+        if let Some(&at) = order.places.get(item.key.as_str()) {
             items[at] = Some(item);
         } else {
             others.push(item);
@@ -755,10 +790,20 @@ impl AppState {
             ChangedItems::Any => return None,
         };
         let complete = !self.library_still_loading() && self.items.len() as i64 == self.total_items;
-        (complete && self.known_rows_are_of_use()).then(|| KnownRows {
-            keys: self.items.iter().chain(&self.list_load.hidden_rows).map(|item| item.key.clone()).collect(),
-            changed,
-        })
+        if !complete || !self.known_rows_are_of_use() {
+            return None;
+        }
+        let mut known = self.list_load.known_keys.borrow_mut();
+        let keys = match &*known {
+            Some((revision, keys)) if *revision == self.items_revision => Arc::clone(keys),
+            _ => {
+                let rows = self.items.iter().chain(&self.list_load.hidden_rows);
+                let keys = Arc::new(rows.map(|item| item.key.clone()).collect());
+                *known = Some((self.items_revision, Arc::clone(&keys)));
+                keys
+            }
+        };
+        Some(KnownRows { keys, changed })
     }
 
     /// Call this after a change to these items, or to files and notes with these keys, and then
@@ -815,6 +860,7 @@ impl AppState {
         }
 
         let mut first_detail_loaded: Option<ItemDetail> = None;
+        let mut same_rows = false;
         match outcome.result {
             filter_query::ItemsQueryResult::Fulltext(found) => {
                 if let Some((total, hits, rows)) = found {
@@ -839,12 +885,15 @@ impl AppState {
                         self.items = items;
                         self.list_load.hidden_rows = Vec::new();
                     }
-                    Some(filter_query::LoadedRows::Order { keys, read }) => {
+                    Some(filter_query::LoadedRows::Order { order, read }) => {
+                        same_rows = read.is_empty();
                         let hidden = std::mem::take(&mut self.list_load.hidden_rows);
-                        let known = hidden.into_iter().chain(std::mem::take(&mut self.items));
-                        let (items, others) = in_order(&keys, known, read);
+                        let known = [hidden, std::mem::take(&mut self.items)];
+                        let (items, others) = in_order(&order, known, read);
                         if !self.filter_query.trim().is_empty() {
                             self.list_load.hidden_rows = others;
+                        } else {
+                            same_rows &= others.is_empty();
                         }
                         self.items = items;
                         self.total_items = self.items.len() as i64;
@@ -900,7 +949,14 @@ impl AppState {
             }
         }
 
+        let before = self.items_revision;
         self.bump_items_revision();
+        if same_rows
+            && let Some((revision, _)) = self.list_load.known_keys.get_mut()
+            && *revision == before
+        {
+            *revision = self.items_revision;
+        }
         true
     }
 
@@ -1893,7 +1949,7 @@ impl AppState {
             self.tags.clear();
             self.auto_only_tags.clear();
             self.bump_items_revision();
-            self.search_pending = true;
+            self.wait_for_results(cx);
             self.list_load.select_first_after_query = true;
             self.reload_all_async(cx);
             cx.notify();
