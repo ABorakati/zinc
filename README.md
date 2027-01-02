@@ -287,12 +287,13 @@ From the click on **Add/Edit Citation** in LibreOffice Writer, with **Zotero 11.
 | Short document: citation window on screen | 0.19 s (0.36) | 0.13 s (0.15) |
 | Short document: you can type | 0.21 s (0.37) | 0.16 s (0.17) |
 | Short document: you can type, first time after a start | 0.42 s (0.48) | 0.26 s (0.27) |
-| Short document: the paper you search for is shown | 2.18 s (2.33) | 1.03 s (1.05) |
+| Short document: the paper is shown, from the last letter of the search | 0.74 s (0.77) | 0.11 s (0.14) |
+| Short document: the paper is shown, from the click, typing 12 letters a second | 2.18 s (2.33) | 1.03 s (1.05) |
 | 200 citations: you can type | 0.22 s (0.27) | 0.13 s (0.18) |
 | 200 citations: from Enter until the document is finished | 0.75 s (0.77) | 0.33 s (0.37) |
 | 200 citations: the same for the first citation after a start | 1.54 s (1.62) | 0.39 s (0.45) |
 
-*How measured:* on 2 January 2027 on one Linux computer (X11, LibreOffice 26.8.4). A program clicks, types 12 letters a second and photographs the screen about 600 times a second, in the same way for both apps. Short document: 20 later citations and 5 first ones with Zotero, 10 and 3 with Zinc. 200 citations with a bibliography in APA, 25 pages: 10 and 3 with both. "Finished" is the last message between the app and LibreOffice; both use Zotero's LibreOffice extension. Zinc searches with every letter, and Zotero waits for a pause in typing, which explains most of the difference in the search. Word on Windows was not measured again: its [times](#the-word-add-in) are for Zotero 10.
+*How measured:* on 2 January 2027 on one Linux computer (X11, LibreOffice 26.8.4). A program clicks, types 12 letters a second and photographs the screen about 600 times a second, in the same way for both apps. Short document: 20 later citations and 5 first ones with Zotero, 10 and 3 with Zinc. 200 citations with a bibliography in APA, 25 pages: 10 and 3 with both. "Finished" is the last message between the app and LibreOffice; both use Zotero's LibreOffice extension. For "from the last letter", the whole search is entered at once; in the row below, most of the time is the typing. Zinc searches with every letter, and Zotero waits for a pause. Word on Windows was not measured again: its [times](#the-word-add-in) are for Zotero 10.
 
 ### Zinc on its own
 
