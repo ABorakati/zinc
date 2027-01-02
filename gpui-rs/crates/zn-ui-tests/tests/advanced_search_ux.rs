@@ -200,6 +200,40 @@ fn condition_summary_formats_plain_language_labels() {
         format_condition_summary(&cond("dateAdded", "isInTheLast", "7 days"), &cols),
         "Date Added is in the last 7 days"
     );
+    assert_eq!(format_condition_summary(&cond("DOI", "isEmpty", ""), &cols), "DOI is empty");
+}
+
+#[gpui::test]
+fn is_empty_finds_items_without_a_value(cx: &mut TestAppContext) {
+    let mut r = open_rig(cx, "adv-is-empty");
+    let options = SavedSearchOptions::default();
+    let all = r.cx.read(|cx| r.state.read(cx).total_items);
+    // The number of items found by these conditions in the preview, in the list and as a saved search.
+    let found = |r: &mut Rig, conditions: &[SavedSearchCondition]| {
+        r.state.update(r.cx, |st, cx| {
+            // Saving the last search has opened it.
+            st.view = LibraryView::MyLibrary;
+            st.run_saved_search_now(true, conditions.to_vec(), options, cx);
+        });
+        r.cx.run_until_parked();
+        r.state.update(r.cx, |st, cx| {
+            let shown = st.total_items;
+            assert_eq!(st.preview_saved_search(true, conditions, options, 100).total, shown);
+            st.clear_advanced_search(cx);
+            st.save_saved_search_with_options(None, "Saved", true, conditions.to_vec(), options, cx);
+            st.reload_all_sync();
+            let LibraryView::SavedSearch(key) = st.view.clone() else { panic!("not opened") };
+            assert_eq!(st.saved_search_def(&key).expect("in the database").conditions, conditions);
+            assert_eq!(st.total_items, shown);
+            shown
+        })
+    };
+    let (empty, title) = (cond("DOI", "isEmpty", ""), cond("title", "contains", "a"));
+    let without = found(&mut r, std::slice::from_ref(&empty));
+    let with = found(&mut r, &[cond("DOI", "isNotEmpty", "")]);
+    assert!(without > 0 && with > 0 && without + with == all, "{without} and {with} of {all}");
+    let titled = found(&mut r, std::slice::from_ref(&title));
+    assert!(found(&mut r, &[title, empty]) < titled, "together with another condition");
 }
 
 #[gpui::test]

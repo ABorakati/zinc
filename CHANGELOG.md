@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+
+- **"is empty" and "is not empty" in Advanced Search (#168, @alberti42):** these conditions were left out when a search ran, was shown or saved. A search for papers without a DOI did not run, and together with other conditions they had no effect.
+
 ## [0.10.4] - 2027-01-02
 
 ### Added
