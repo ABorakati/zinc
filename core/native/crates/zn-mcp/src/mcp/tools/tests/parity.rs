@@ -35,6 +35,7 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "get_fulltext",
         "get_item",
         "import_items",
+        "join_backup_files",
         "list_collections",
         "list_items",
         "list_libraries",
@@ -64,8 +65,10 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
     assert!(by["search_library"].annotations.read_only_hint);
     assert!(by["trash_item"].annotations.destructive_hint);
     assert!(!by["add_tags"].annotations.read_only_hint);
-    assert!(by["backup_library"].annotations.destructive_hint);
-    assert!(!by["backup_library"].annotations.read_only_hint);
+    for backup in ["backup_library", "join_backup_files"] {
+        assert!(by[backup].annotations.destructive_hint);
+        assert!(!by[backup].annotations.read_only_hint);
+    }
     // every read tool is read-only and never destructive
     for read in [
         "list_libraries",

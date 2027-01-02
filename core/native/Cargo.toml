@@ -57,7 +57,7 @@ encoding_rs = "0.8.44"
 hayro-interpret = "0.10"
 hayro-syntax = "0.10"
 kurbo = "0.13"
-rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
+rusqlite = { version = "0.44", features = ["bundled", "limits", "modern_sqlite"] }
 wasm-bindgen = "0.2"
 zn-epub = { path = "crates/zn-epub" }
 

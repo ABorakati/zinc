@@ -35,6 +35,7 @@ fn tool_message(name: &str, action: Option<&str>) -> Option<MsgId> {
         ("export_items", None) => MsgId::AskExportItems,
         ("import_items", None) => MsgId::AskImportItems,
         ("backup_library", None) => MsgId::AskBackupLibrary,
+        ("join_backup_files", None) => MsgId::AskJoinBackupFiles,
         _ => return None,
     })
 }
@@ -72,6 +73,8 @@ fn argument_message(name: &str) -> Option<MsgId> {
         "content" => MsgId::AskArgContent,
         "dry_run" | "dryRun" => MsgId::AskArgDryRun,
         "excludeCacheData" => MsgId::AskArgExcludeCacheData,
+        "asTextFiles" => MsgId::AskArgAsTextFiles,
+        "backupFolder" => MsgId::AskArgBackupFolder,
         "in_place" => MsgId::AskArgInPlace,
         "include_bibliography" => MsgId::AskArgIncludeBibliography,
         "input_path" => MsgId::AskArgInputPath,

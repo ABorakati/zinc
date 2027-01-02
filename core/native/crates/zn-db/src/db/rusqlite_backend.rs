@@ -142,6 +142,12 @@ impl RusqliteBackend {
         Ok(db)
     }
 
+    /// From now on, statements cannot open or write any other file (`ATTACH`, `VACUUM INTO`).
+    pub(crate) fn forbid_other_files(&self) -> CoreResult<()> {
+        let limit = self.conn.borrow().set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0);
+        limit.map(|_| ()).map_err(|e| CoreError::Sql(e.to_string()))
+    }
+
     /// Exports a compact, self-contained SQLite 3 image containing all user metadata tables
     /// (`libraries`, `collections`, `items`, `collection_items`, `item_tags`, `attachments`,
     /// `annotations`, `saved_searches`, `bbt_keys`, `tag_colors`, `view_state`, and the `item_ident`

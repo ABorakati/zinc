@@ -720,7 +720,7 @@ pub(crate) fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotation
     }
 }
 
-/// Names of all 36 built-in library tools.
+/// Names of all 37 built-in library tools.
 pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "list_libraries",
     "search_library",
@@ -744,6 +744,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "export_items",
     "import_items",
     "backup_library",
+    "join_backup_files",
     "trash_item",
     "restore_item",
     "get_file_path",
@@ -760,7 +761,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "agent_file_changed",
 ];
 
-/// Return the 36 built-in MCP tool definitions with their exact JSON Schemas and annotations.
+/// Return the 37 built-in MCP tool definitions with their exact JSON Schemas and annotations.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let library_schema = json!({
         "type": "integer",
@@ -1486,7 +1487,7 @@ pub fn call_any_tool(
     ToolResult::fail(format!("Tool {name} not found"))
 }
 
-/// Call one of the 36 built-in library tools.
+/// Call one of the 37 built-in library tools.
 pub fn call_builtin_tool(
     db: &dyn SqlBackend,
     name: &str,
@@ -3546,9 +3547,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_36_tools_with_annotations() {
+    fn lists_all_37_tools_with_annotations() {
         let defs = builtin_tool_defs();
-        assert_eq!(defs.len(), 36);
+        assert_eq!(defs.len(), 37);
         let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         let mut expected = BUILTIN_TOOL_NAMES.to_vec();

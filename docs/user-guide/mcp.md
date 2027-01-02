@@ -48,7 +48,7 @@ The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). I
 
 ### Tools
 
-Zinc ships **36 built-in MCP tools** covering library search and organisation, bulk adding, reference updates and preprint upgrades, notes/collections/tags management, bibliography export and import, a backup of the library, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
+Zinc ships **37 built-in MCP tools** covering library search and organisation, bulk adding, reference updates and preprint upgrades, notes/collections/tags management, bibliography export and import, a backup of the library, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
 
 Read-only (library):
 
@@ -98,7 +98,8 @@ Write (library):
 | `manage_tags` | List, rename/merge, or delete tags across a library (`op`: `list`, `rename`, `delete`). `list` is paged (default 50, max 200) with optional `query` and `automaticOnly` filters. `rename` merges into an existing tag and keeps tag colours. `delete` takes `tags` or `automaticOnly: true` and requires `confirm: true`. |
 | `export_items` | Export selected `itemKeys`, a `collectionKey` (optionally with subcollections), or `wholeLibrary: true` in `bibtex`, `biblatex`, `better-bibtex`, `better-biblatex`, `ris`, `csljson`, `better-csljson`, `csv`, `mods`, or `rdf`. Returns up to 100,000 characters inline (cut between entries), or writes a new file to `outputPath` without overwriting. |
 | `import_items` | Import bibliography entries from inline `content` or a local `filePath` (auto-detects format, optional `collectionKey` or `newCollectionName`, `duplicatePolicy`, and `dryRun`). Skips local attachment paths named in inline text or over HTTP. |
-| `backup_library` | Write the whole library into one file (`outputPath`, ending with `.sqlite`), optionally without the search index and the text extracted from PDFs (`excludeCacheData`). Replaces only an earlier backup, and only when the new one is complete. Marked as destructive because it replaces that file. |
+| `backup_library` | Write the whole library into one file (`outputPath`, ending with `.sqlite`), optionally without the search index and the text extracted from PDFs (`excludeCacheData`). With `asTextFiles` it writes many small text files into the folder `outputPath`, and only those that changed; this needs `excludeCacheData`, because cache data cannot be written this way. Replaces only an earlier backup, and only when the new one is complete. Marked as destructive because it replaces that backup. |
+| `join_backup_files` | Make one library file (`outputPath`, ending with `.sqlite`) from a backup as text files (`backupFolder`), after comparing the checksum of every file. Your library does not change. Replaces only an earlier backup. |
 | `trash_item`, `restore_item` | Move an item to the trash, or bring it back. Marked as destructive, though trashing is recoverable. |
 
 Write (PDF annotation & editing):
