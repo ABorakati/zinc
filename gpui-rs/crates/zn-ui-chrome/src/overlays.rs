@@ -34,6 +34,7 @@ mod backup_dialog;
 mod cite_menus;
 pub mod edge_cite_sidebar;
 pub(crate) mod integration_dialog;
+mod page_suggestion;
 mod plugin_dialog_render;
 mod reference_update_dialog;
 mod trash_confirm_dialog;

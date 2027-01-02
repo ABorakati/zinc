@@ -87,6 +87,15 @@ In a narrow window the button shows only its symbol. To open it with Zinc closed
 
 ![The Citation Manager with one item chosen: the format and style menus, page, prefix and suffix boxes, and the citation ready to paste](../screenshots/citation-manager-light.png)
 
+### Suggesting the page you are reading
+
+If a paper you add to a citation is open in Zinc's PDF reader, Zinc suggests the page on screen under the **Page / Locator** box in the Citation Manager window, the Citation Manager sidebar, and the Word and LibreOffice citation window. Zinc never inserts a page on its own:
+
+- When the PDF carries printed page labels (such as `iv` or `327`), Zinc suggests that label. Otherwise it suggests the file's page number and labels it clearly as the PDF file page.
+- When the same paper is open in more than one place, Zinc follows the active reader tab, the active half of a split view, and the last used window.
+- Click the suggestion once, or press `Down` then `Enter` in the **Page / Locator** box, to accept it. Press `Esc` or start typing to dismiss only the suggestion.
+- Editing a citation that already has a page keeps that page and shows no suggestion over it.
+
 ### Keep it at the side of the screen
 
 Press **Dock** in the Citation Manager, or choose **Keep at the side of the screen** beside its button in Zinc. The shortcut and the button then open the sidebar instead of the window. To have only the tab, turn on **Settings > Cite > Right-edge Citation Manager tab**. A small tab then stays at the right edge of the screen, over every app. Click it to slide out the sidebar, where each item has its own **Insert** and **Copy** buttons.

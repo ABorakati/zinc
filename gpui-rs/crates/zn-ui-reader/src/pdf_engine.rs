@@ -38,6 +38,10 @@ const UNITS_PER_EM: f64 = 1000.0;
 const MAX_OUTLINE_ITEMS: usize = 2_000;
 const MAX_OUTLINE_DEPTH: usize = 16;
 const MAX_NAMED_DESTS: usize = 50_000;
+const MAX_PAGE_LABEL_RANGES: usize = 10_000;
+const MAX_PAGE_LABEL_NODES: usize = 256;
+const MAX_PAGE_LABEL_SCANNED: usize = 20_000;
+const MAX_PAGE_LABEL_PREFIX_CHARS: usize = 64;
 
 /// Page appearance mode (recoloring applied directly during RGBA -> BGRA rasterization).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -506,6 +510,9 @@ pub struct PdfDocumentData {
     pub bytes: Arc<Vec<u8>>,
     pub is_demo: bool,
     pub page_dims: Vec<(f32, f32)>,
+    /// Printed page labels from the PDF's `/PageLabels` number tree, indexed by raw page.
+    /// Empty when the document defines no `/PageLabels`.
+    pub page_labels: Vec<Option<String>>,
     pub page_words: Vec<Vec<TextWord>>,
     pub page_texts: Vec<String>,
     pub outline: Vec<OutlineEntry>,
@@ -673,6 +680,7 @@ impl PdfDocumentData {
             bytes: Arc::clone(&self.bytes),
             is_demo: self.is_demo,
             page_dims: self.page_dims.clone(),
+            page_labels: self.page_labels.clone(),
             page_words,
             page_texts,
             outline: self.outline.clone(),
@@ -773,6 +781,23 @@ impl PdfDocumentData {
 
     pub fn page_count(&self) -> usize {
         self.page_dims.len()
+    }
+
+    /// Printed page label from the PDF's `/PageLabels` number tree for `raw_page`, if present.
+    pub fn printed_page_label(&self, raw_page: usize) -> Option<&str> {
+        self.page_labels
+            .get(raw_page)
+            .and_then(Option::as_deref)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Display label for `raw_page`: the PDF's `/PageLabels` value when present, otherwise the
+    /// 1-based page number of the PDF file.
+    pub fn page_label_or_number(&self, raw_page: usize) -> String {
+        self.printed_page_label(raw_page)
+            .map(str::to_owned)
+            .unwrap_or_else(|| (raw_page + 1).to_string())
     }
 
     pub fn rotated_dims(&self, page_index: usize, rotation: u16) -> (f32, f32) {
@@ -912,10 +937,16 @@ impl PdfDocumentData {
                 .collect()
         };
 
+        let page_labels = catch_unwind(AssertUnwindSafe(|| {
+            extract_page_labels(&parsed, page_dims.len())
+        }))
+        .unwrap_or_default();
+
         Ok(Self {
             bytes,
             is_demo,
             page_dims,
+            page_labels,
             page_words,
             page_texts,
             outline,
@@ -991,11 +1022,16 @@ impl PdfDocumentData {
                 })
                 .collect();
             let page_count = page_dims.len();
+            let page_labels = catch_unwind(AssertUnwindSafe(|| {
+                extract_page_labels(&parsed, page_count)
+            }))
+            .unwrap_or_default();
             let outline = fallback_outline(page_count, title);
             return Ok(Self {
                 bytes,
                 is_demo: false,
                 page_dims,
+                page_labels,
                 page_words: vec![Vec::new(); page_count],
                 page_texts: vec![String::new(); page_count],
                 outline,
@@ -1051,6 +1087,7 @@ impl PdfDocumentData {
                     bytes,
                     is_demo: self.is_demo,
                     page_dims,
+                    page_labels: self.page_labels.clone(),
                     page_words: self.page_words.clone(),
                     page_texts: self.page_texts.clone(),
                     outline: self.outline.clone(),
@@ -1136,6 +1173,7 @@ impl PdfDocumentData {
             bytes,
             is_demo: self.is_demo,
             page_dims,
+            page_labels: self.page_labels.clone(),
             page_words,
             page_texts,
             outline,
@@ -1176,6 +1214,7 @@ impl PdfDocumentData {
             bytes,
             is_demo,
             page_dims,
+            page_labels: Vec::new(),
             page_words,
             page_texts,
             outline,
@@ -1216,6 +1255,7 @@ impl PdfDocumentData {
                 bytes: Arc::new(Vec::new()),
                 is_demo: true,
                 page_dims: vec![(612.0, 792.0), (612.0, 792.0), (612.0, 792.0)],
+                page_labels: Vec::new(),
                 page_words: vec![Vec::new(), Vec::new(), Vec::new()],
                 page_texts: vec![
                     format!("{clean_title}\n\nAbstract\nStandardised perioperative pathways reduce hospital length of stay and postoperative complications following major hepatic resection and liver transplantation."),
@@ -4039,21 +4079,22 @@ impl<'a> OutlineWalker<'a> {
     }
 }
 
-fn decode_pdf_string(bytes: &[u8]) -> String {
+fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let units: Vec<u16> = rest
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        String::from_utf16_lossy(&units).trim().to_owned()
+        String::from_utf16_lossy(&units)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest).into_owned()
     } else {
-        bytes
-            .iter()
-            .map(|&b| b as char)
-            .collect::<String>()
-            .trim()
-            .to_owned()
+        bytes.iter().map(|&b| b as char).collect()
     }
+}
+
+fn decode_pdf_string(bytes: &[u8]) -> String {
+    decode_pdf_text_bytes(bytes).trim().to_owned()
 }
 
 fn extract_outline(pdf: &Pdf) -> Vec<OutlineEntry> {
@@ -4069,6 +4110,239 @@ fn extract_outline(pdf: &Pdf) -> Vec<OutlineEntry> {
         walker.walk(first, 0, &mut visited, &mut out);
     }
     out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageLabelStyle {
+    Decimal,
+    UpperRoman,
+    LowerRoman,
+    UpperAlpha,
+    LowerAlpha,
+    None,
+}
+
+#[derive(Clone, Debug)]
+struct PageLabelRange {
+    start_page: usize,
+    style: PageLabelStyle,
+    prefix: String,
+    start: u32,
+}
+
+fn decode_pdf_label_prefix(bytes: &[u8]) -> String {
+    decode_pdf_text_bytes(bytes)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PAGE_LABEL_PREFIX_CHARS)
+        .collect()
+}
+
+fn format_roman(mut n: u32, uppercase: bool) -> String {
+    if n == 0 || n > 3999 {
+        return n.to_string();
+    }
+    const NUMERALS: &[(u32, &str)] = &[
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut out = String::new();
+    for &(val, sym) in NUMERALS {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+    if uppercase {
+        out
+    } else {
+        out.to_ascii_lowercase()
+    }
+}
+
+fn format_alpha(n: u32, uppercase: bool) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    // ISO 32000-1 §12.4.2: A..Z for 1..26, AA..ZZ for 27..52, AAA..ZZZ for 53..78, etc.
+    let letter_idx = ((n - 1) % 26) as u8;
+    let repeat = (((n - 1) / 26) + 1) as usize;
+    if repeat > 16 {
+        return n.to_string();
+    }
+    let ch = (if uppercase { b'A' } else { b'a' } + letter_idx) as char;
+    std::iter::repeat_n(ch, repeat).collect()
+}
+
+fn format_page_label(range: &PageLabelRange, num: u32) -> String {
+    let mut out = range.prefix.clone();
+    match range.style {
+        PageLabelStyle::Decimal => out.push_str(&num.to_string()),
+        PageLabelStyle::UpperRoman => out.push_str(&format_roman(num, true)),
+        PageLabelStyle::LowerRoman => out.push_str(&format_roman(num, false)),
+        PageLabelStyle::UpperAlpha => out.push_str(&format_alpha(num, true)),
+        PageLabelStyle::LowerAlpha => out.push_str(&format_alpha(num, false)),
+        PageLabelStyle::None => {}
+    }
+    out.trim().to_owned()
+}
+
+fn walk_page_label_tree<'a>(
+    pdf: &'a Pdf,
+    node: &Dict<'a>,
+    depth: usize,
+    out: &mut Vec<PageLabelRange>,
+    seen: &mut HashSet<usize>,
+    scanned: &mut usize,
+) {
+    if depth > 16
+        || out.len() >= MAX_PAGE_LABEL_RANGES
+        || seen.len() >= MAX_PAGE_LABEL_NODES
+        || *scanned >= MAX_PAGE_LABEL_SCANNED
+        || !seen.insert(node.data().as_ptr() as usize)
+    {
+        return;
+    }
+    let xref = pdf.xref();
+    if let Some(nums) = node.get::<Array>("Nums") {
+        let mut it = nums.raw_iter();
+        while let (Some(k), Some(v)) = (it.next(), it.next()) {
+            *scanned += 1;
+            if *scanned > MAX_PAGE_LABEL_SCANNED || out.len() >= MAX_PAGE_LABEL_RANGES {
+                break;
+            }
+            let key_obj = match k {
+                MaybeRef::Ref(r) => xref.get::<Object>(r.into()),
+                MaybeRef::NotRef(o) => Some(o),
+            };
+            let Some(Object::Number(n)) = key_obj else {
+                continue;
+            };
+            let start_i64 = n.as_i64();
+            if start_i64 < 0 {
+                continue;
+            }
+            let Ok(start_page) = usize::try_from(start_i64) else {
+                continue;
+            };
+            let dict = match v {
+                MaybeRef::Ref(r) => xref.get::<Dict>(r.into()),
+                MaybeRef::NotRef(Object::Dict(d)) => Some(d),
+                MaybeRef::NotRef(_) => None,
+            };
+            let Some(dict) = dict else {
+                continue;
+            };
+            let style_name = dict.get::<Name>("S");
+            let style = match style_name.as_ref().map(|n| n.as_str()) {
+                Some("D") => PageLabelStyle::Decimal,
+                Some("R") => PageLabelStyle::UpperRoman,
+                Some("r") => PageLabelStyle::LowerRoman,
+                Some("A") => PageLabelStyle::UpperAlpha,
+                Some("a") => PageLabelStyle::LowerAlpha,
+                _ => PageLabelStyle::None,
+            };
+            let prefix = dict
+                .get::<PdfString>("P")
+                .map(|s| decode_pdf_label_prefix(s.as_bytes()))
+                .unwrap_or_default();
+            let start = dict
+                .get::<i64>("St")
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v >= 1)
+                .unwrap_or(1);
+            out.push(PageLabelRange {
+                start_page,
+                style,
+                prefix,
+                start,
+            });
+        }
+    }
+    if let Some(kids) = node.get::<Array>("Kids") {
+        for raw_kid in kids.raw_iter() {
+            *scanned += 1;
+            if *scanned > MAX_PAGE_LABEL_SCANNED
+                || out.len() >= MAX_PAGE_LABEL_RANGES
+                || seen.len() >= MAX_PAGE_LABEL_NODES
+            {
+                break;
+            }
+            let kid = match raw_kid {
+                MaybeRef::Ref(r) => xref.get::<Dict>(r.into()),
+                MaybeRef::NotRef(Object::Dict(d)) => Some(d),
+                MaybeRef::NotRef(_) => None,
+            };
+            if let Some(kid) = kid {
+                walk_page_label_tree(pdf, &kid, depth + 1, out, seen, scanned);
+            }
+        }
+    }
+}
+
+/// Extract per-page printed labels from the PDF catalog's `/PageLabels` number tree
+/// (ISO 32000-1 §12.4.2). Returns an empty `Vec` when the PDF defines no `/PageLabels`.
+fn extract_page_labels(pdf: &Pdf, page_count: usize) -> Vec<Option<String>> {
+    if page_count == 0 {
+        return Vec::new();
+    }
+    let xref = pdf.xref();
+    let Some(tree) = xref
+        .get::<Dict>(xref.root_id())
+        .and_then(|cat| cat.get::<Dict>("PageLabels"))
+    else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    let mut seen = HashSet::new();
+    let mut scanned = 0usize;
+    walk_page_label_tree(pdf, &tree, 0, &mut ranges, &mut seen, &mut scanned);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_by_key(|r| r.start_page);
+    // Keep the last dictionary when a malformed PDF repeats a starting page key.
+    let mut deduped: Vec<PageLabelRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = deduped.last_mut()
+            && last.start_page == range.start_page
+        {
+            *last = range;
+        } else {
+            deduped.push(range);
+        }
+    }
+
+    let mut labels = vec![None; page_count];
+    let mut r_idx = 0usize;
+    let mut any_label = false;
+    for (page, slot) in labels.iter_mut().enumerate() {
+        while r_idx + 1 < deduped.len() && deduped[r_idx + 1].start_page <= page {
+            r_idx += 1;
+        }
+        let range = &deduped[r_idx];
+        if range.start_page <= page {
+            let offset = (page - range.start_page).min(u32::MAX as usize) as u32;
+            let num = range.start.saturating_add(offset);
+            let formatted = format_page_label(range, num);
+            if !formatted.is_empty() {
+                *slot = Some(formatted);
+                any_label = true;
+            }
+        }
+    }
+    if any_label { labels } else { Vec::new() }
 }
 
 fn fallback_outline(page_count: usize, title: &str) -> Vec<OutlineEntry> {
@@ -5155,6 +5429,150 @@ mod tests {
         assert_eq!(doc.outline[4].title, "5. Appendix");
         assert_eq!(doc.outline[4].page, 1);
         assert!((doc.outline[4].y_frac.unwrap() - 0.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extracts_pdf_page_labels_roman_offset_prefix_alpha_and_kids() {
+        // 8-page synthetic PDF with a two-level /PageLabels number tree (/Kids).
+        let mut out = Vec::<u8>::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize; 14];
+
+        // 1: Catalog with /PageLabels -> 11 0 R
+        offsets[1] = out.len();
+        out.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /PageLabels 11 0 R >>\nendobj\n",
+        );
+        // 2: Pages (8 pages: 3..=10)
+        offsets[2] = out.len();
+        out.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [ 3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R ] /Count 8 >>\nendobj\n",
+        );
+        for obj_id in 3..=10 {
+            offsets[obj_id] = out.len();
+            out.extend_from_slice(
+                format!(
+                    "{obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+        }
+        // 11: /PageLabels root with two /Kids leaves (12 and 13)
+        offsets[11] = out.len();
+        out.extend_from_slice(b"11 0 obj\n<< /Kids [ 12 0 R 13 0 R ] >>\nendobj\n");
+        // 12: page 0 = prefix-only "Cover", pages 1..=3 = lowercase roman i..iii
+        offsets[12] = out.len();
+        out.extend_from_slice(
+            b"12 0 obj\n<< /Nums [ 0 << /P (Cover) >> 1 << /S /r >> ] >>\nendobj\n",
+        );
+        // 13: pages 4..=5 = decimal starting at 327, pages 6..=7 = uppercase alpha "A-Z", "A-AA"
+        offsets[13] = out.len();
+        out.extend_from_slice(
+            b"13 0 obj\n<< /Nums [ 4 << /S /D /St 327 >> 6 << /S /A /P (A-) /St 26 >> ] >>\nendobj\n",
+        );
+
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 14\n0000000000 65535 f \n");
+        for off in &offsets[1..14] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 14 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let doc = PdfDocumentData::from_pdf_bytes(out, false, "PageLabels Test")
+            .expect("synthetic page-labels PDF should load");
+        let expected = ["Cover", "i", "ii", "iii", "327", "328", "A-Z", "A-AA"];
+        for (idx, exp) in expected.iter().enumerate() {
+            assert_eq!(doc.printed_page_label(idx), Some(*exp), "raw page {idx}");
+            assert_eq!(doc.page_label_or_number(idx), *exp, "raw page {idx}");
+        }
+    }
+
+    #[test]
+    fn pdf_without_page_labels_distinguishes_absent_printed_label_from_file_page() {
+        let doc = PdfDocumentData::from_bytes(build_synthetic_demo_pdf("No PageLabels"))
+            .expect("synthetic demo PDF should load");
+        assert_eq!(doc.printed_page_label(0), None);
+        assert_eq!(doc.page_label_or_number(0), "1");
+    }
+
+    #[test]
+    fn handles_hostile_and_damaged_page_labels_safely() {
+        // 3-page PDF with:
+        // - cyclic /Kids self-reference + null + dangling ref BEFORE valid leaves,
+        // - negative /Nums key and /St <= 0 (falls back to 1),
+        // - oversized /P containing control characters.
+        let mut out = Vec::<u8>::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize; 9];
+
+        offsets[1] = out.len();
+        out.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /PageLabels 6 0 R >>\nendobj\n",
+        );
+        offsets[2] = out.len();
+        out.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [ 3 0 R 4 0 R 5 0 R ] /Count 3 >>\nendobj\n",
+        );
+        for obj_id in 3..=5 {
+            offsets[obj_id] = out.len();
+            out.extend_from_slice(
+                format!(
+                    "{obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+        }
+        // 6: /PageLabels root with a cycle (6 0 R), a null entry, a dangling ref (99 0 R), then valid leaves 7 and 8.
+        offsets[6] = out.len();
+        out.extend_from_slice(
+            b"6 0 obj\n<< /Kids [ 6 0 R null 99 0 R 7 0 R 8 0 R ] >>\nendobj\n",
+        );
+        // 7: negative key ignored, bad /St 0 falls back to 1, oversized /P with control chars.
+        let huge_prefix = format!("A\\000\\n\\r{}", "X".repeat(200));
+        offsets[7] = out.len();
+        out.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Nums [ -5 << /S /D >> 0 << /P ({huge_prefix}) /S /D /St 0 >> ] >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+        // 8: valid leaf after broken /Kids entries.
+        offsets[8] = out.len();
+        out.extend_from_slice(b"8 0 obj\n<< /Nums [ 2 << /S /r /St 4 >> ] >>\nendobj\n");
+
+        let xref_off = out.len();
+        out.extend_from_slice(b"xref\n0 9\n0000000000 65535 f \n");
+        for off in &offsets[1..9] {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let doc = PdfDocumentData::from_pdf_bytes(out, false, "Hostile PageLabels")
+            .expect("hostile page-labels PDF should still load");
+        let p0 = doc
+            .printed_page_label(0)
+            .expect("page 0 label should be extracted");
+        assert!(
+            !p0.chars().any(char::is_control),
+            "control chars must be stripped: {p0:?}"
+        );
+        assert!(
+            p0.chars().count() <= MAX_PAGE_LABEL_PREFIX_CHARS + 2,
+            "prefix must be length-capped: len={}",
+            p0.chars().count()
+        );
+        assert!(p0.ends_with('1'), "/St <= 0 must fall back to 1: {p0:?}");
+        assert_eq!(
+            doc.printed_page_label(2),
+            Some("iv"),
+            "valid leaf after broken /Kids entries must not be dropped"
+        );
     }
 
     #[test]

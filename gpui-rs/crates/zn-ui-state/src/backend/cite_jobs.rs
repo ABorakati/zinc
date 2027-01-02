@@ -911,8 +911,11 @@ impl AppState {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_owned);
-        if let Some(ref p) = cleaned_page {
+        if let Some(ref p) = cleaned_page
+            && self.open_reader_page_suggestion_for_item(item_key).is_none()
+        {
             self.set_reader_item_page_label(item_key, p);
+            self.sync_reader_page_registry(cx);
         }
 
         self.spawn_quote_citation_copy(

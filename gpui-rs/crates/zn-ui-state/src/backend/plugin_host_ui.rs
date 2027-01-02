@@ -200,7 +200,7 @@ impl AppState {
                     read_only,
                     selected,
                 );
-                if let Some(label) = self.open_reader_page_label_for_item(&tab.item_key) {
+                if let Some(label) = self.open_reader_page_label_for_tab(&tab.id, &tab.item_key) {
                     snap.page_label = Some(label);
                 }
                 snap.split = split_orient.clone();

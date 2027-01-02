@@ -206,6 +206,7 @@ impl AppState {
             });
             self.active_tab = active;
         }
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 

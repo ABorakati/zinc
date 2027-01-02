@@ -3035,6 +3035,7 @@ mod tests {
             bytes: Arc::new(Vec::new()),
             is_demo: true,
             page_dims: vec![(612.0, 792.0); count],
+            page_labels: Vec::new(),
             page_words: pages,
             page_texts: vec![String::new(); count],
             outline: Vec::new(),

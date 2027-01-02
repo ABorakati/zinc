@@ -25,7 +25,7 @@ pub use zn_base::traits::SqlBackend;
 pub use backend::cite_search::{CiteMatch, CiteQuery, CiteSearch};
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::{LibraryCopyRow, size_in_mb};
-pub use backend::{ChatInfo, ChatPlace, Chats};
+pub use backend::{ChatInfo, ChatPlace, Chats, OpenReaderPageRegistry, ReaderPageSuggestion};
 #[cfg(target_arch = "wasm32")]
 pub use backend::register_web_add_by_identifier_hook;
 #[cfg(target_arch = "wasm32")]

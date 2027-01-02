@@ -105,7 +105,7 @@ impl AppState {
     /// Shows a chat in the sidebar, and moves it there when it is in a tab.
     pub fn show_chat_in_sidebar(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.chats.is_tab(id) {
-            self.drop_chat_tab(id);
+            self.drop_chat_tab(id, cx);
         }
         let Some(chat) = self.chats.get_mut(id) else {
             return;
@@ -130,7 +130,7 @@ impl AppState {
         }
     }
 
-    fn drop_chat_tab(&mut self, id: u64) {
+    fn drop_chat_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         let tab = ActiveTab::Chat(id);
         let was_active = self.active_tab == tab;
         self.pinned_tabs.remove(&tab);
@@ -138,6 +138,7 @@ impl AppState {
         if !self.reconcile_tab_split_after_close(&tab) && was_active {
             self.active_tab = ActiveTab::Library;
         }
+        self.sync_reader_page_registry(cx);
     }
 
     /// Closes a chat. One with a question in it can be opened again like a closed tab.
@@ -151,7 +152,7 @@ impl AppState {
             ChatPlace::Sidebar => false,
         };
         if tab {
-            self.drop_chat_tab(id);
+            self.drop_chat_tab(id, cx);
         }
         self.chats.leave_sidebar(id, ChatPlace::Closed { tab });
         if chat.title.is_empty() {
@@ -206,7 +207,7 @@ impl AppState {
             return;
         }
         for id in self.chats.list.iter().map(|chat| chat.id).collect::<Vec<_>>() {
-            self.drop_chat_tab(id);
+            self.drop_chat_tab(id, cx);
         }
         self.chats.list.clear();
         self.chats.shown = None;

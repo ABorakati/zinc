@@ -15,7 +15,7 @@ use gpui::{
 };
 use zn_ui_state::{
     ActiveDialog, AppState, CitationTab, CiteEngine, CiteMatch, CitePreviewSample, CiteQuery,
-    CiteSearch, ItemSummary, Library, SqlBackend,
+    CiteSearch, ItemSummary, Library, OpenReaderPageRegistry, ReaderPageSuggestion, SqlBackend,
     UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat, UniversalCiteItem, format_key_cluster,
     format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
 };
@@ -30,6 +30,7 @@ use super::cite_menus::{
     render_menu_row,
 };
 use super::edge_cite_sidebar::render_standalone_cite_settings;
+use super::page_suggestion::{PageSuggestionState, render_page_suggestion_popup};
 use super::{MiniJson, dialog_description, dialog_title, parse_mini_json};
 
 /// Preferred native floating window title and initial dimensions `(title, width, height)` for an
@@ -600,6 +601,8 @@ impl IntegrationDialogView {
         })
         .detach();
 
+        cx.observe_global::<OpenReaderPageRegistry>(|_, cx| cx.notify()).detach();
+
         let initial_dialog = state.read(cx).open_dialog.clone();
         let needs_input_focus =
             if let Some(ActiveDialog::IntegrationDialog(ref pending_dlg)) = initial_dialog {
@@ -689,6 +692,11 @@ impl IntegrationDialogView {
             cx.notify();
             return;
         }
+        let state = self.state.clone();
+        if self.integration_dialog.dismiss_active_page_suggestion(&state, cx) {
+            cx.notify();
+            return;
+        }
         if self.integration_dialog.is_universal() && self.state.read(cx).universal_picker_pinned {
             self.integration_dialog.clear_selection_and_query(cx);
             cx.notify();
@@ -752,6 +760,13 @@ impl IntegrationDialogView {
 
     pub fn locator_focus_handle(&self, cx: &App) -> FocusHandle {
         self.integration_dialog.locator_input.read(cx).focus_handle(cx)
+    }
+
+    pub fn active_locator_for_test(&self) -> Option<&str> {
+        self.integration_dialog
+            .active_cluster_idx
+            .and_then(|i| self.integration_dialog.cluster.get(i))
+            .map(|c| c.locator.as_str())
     }
 
     pub fn universal_format(&self) -> UniversalCiteFormat {
@@ -876,6 +891,15 @@ impl Render for IntegrationDialogView {
                 self.needs_input_focus = false;
                 let fh = self.integration_dialog.focus_handle(cx);
                 window.focus(&fh, cx);
+            }
+            if !self
+                .integration_dialog
+                .locator_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                self.integration_dialog.page_suggestions.clear_highlight();
             }
 
             let theme = cx.global::<ThemeTokens>().clone();
@@ -1071,8 +1095,8 @@ pub(crate) struct IntegrationDialogState {
     pub editing_existing: bool,
     pub cluster: Vec<ClusterItem>,
     pub active_cluster_idx: Option<usize>,
-    /// Open-reader page label suggestions keyed by parent item key (`#6015`).
-    pub suggested_locators: HashMap<String, String>,
+    /// Open-reader page suggestion dismissal and highlight state.
+    pub(crate) page_suggestions: PageSuggestionState,
     /// Item keys already cited in the host document (parsed from optional payload `citedKeys`).
     pub cited_keys_from_doc: Vec<String>,
     /// Annotations mode cache and selected annotation chips (`#6037`).
@@ -1137,16 +1161,19 @@ impl IntegrationDialogState {
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
         let locator_input = cx.new(|cx| {
             ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCitePagePlaceholder), cx)
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator))
                 .with_bordered()
                 .with_font_size(12.5)
         });
         let prefix_input = cx.new(|cx| {
             ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCitePrefixPlaceholder), cx)
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::IntLblPrefix))
                 .with_bordered()
                 .with_font_size(12.5)
         });
         let suffix_input = cx.new(|cx| {
             ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteSuffixPlaceholder), cx)
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::IntLblSuffix))
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -1278,9 +1305,18 @@ impl IntegrationDialogState {
                         if let Some(idx) = this.integration_dialog.active_cluster_idx {
                             if let Some(item) = this.integration_dialog.cluster.get_mut(idx) {
                                 match field_kind {
-                                    0 => item.locator = text,
-                                    1 => item.prefix = text,
-                                    _ => item.suffix = text,
+                                    0 => {
+                                        item.locator = text;
+                                        this.integration_dialog.page_suggestions.dismiss_item(item);
+                                    }
+                                    1 => {
+                                        item.prefix = text;
+                                        this.integration_dialog.page_suggestions.clear_highlight();
+                                    }
+                                    _ => {
+                                        item.suffix = text;
+                                        this.integration_dialog.page_suggestions.clear_highlight();
+                                    }
                                 }
                             }
                         }
@@ -1291,8 +1327,20 @@ impl IntegrationDialogState {
                         }
                         cx.notify();
                     }
-                    TextInputEvent::Cancel => this.handle_escape(cx),
+                    TextInputEvent::Cancel => {
+                        this.handle_escape(cx);
+                    }
                     TextInputEvent::Submit(_) => {
+                        if field_kind == 0 {
+                            let state = this.state.clone();
+                            if this
+                                .integration_dialog
+                                .accept_highlighted_page_suggestion(&state, cx)
+                            {
+                                cx.notify();
+                                return;
+                            }
+                        }
                         if this.integration_dialog.is_citation_kind()
                             && !this.integration_dialog.cluster.is_empty()
                         {
@@ -1318,7 +1366,7 @@ impl IntegrationDialogState {
             editing_existing: false,
             cluster: Vec::new(),
             active_cluster_idx: None,
-            suggested_locators: HashMap::new(),
+            page_suggestions: PageSuggestionState::default(),
             cited_keys_from_doc: Vec::new(),
             annotations_cache: Vec::new(),
             annotations_loaded: false,
@@ -1443,7 +1491,7 @@ impl IntegrationDialogState {
                 };
                 self.editing_existing = kind == "citation" && !parsed.items.is_empty();
                 self.cluster = parsed.items;
-                self.suggested_locators.clear();
+                self.page_suggestions.clear();
                 self.cited_keys_from_doc = parsed.cited_keys;
                 self.annotations_cache.clear();
                 self.annotations_loaded = false;
@@ -1463,21 +1511,7 @@ impl IntegrationDialogState {
                 self.search.update(cx, |search, cx| search.keep_ready(state, notes, cx));
                 self.preview_signature = None;
                 self.preview_text = None;
-                {
-                    let st = state.read(cx);
-                    self.selected_browser_library_id = st.library_id;
-                    for item in &self.cluster {
-                        if let Some(ref k) = item.key
-                            && let Some(page) = st.open_reader_page_label_for_item(k)
-                        {
-                            let trimmed = page.trim();
-                            if !trimmed.is_empty() {
-                                self.suggested_locators
-                                    .insert(k.clone(), trimmed.to_owned());
-                            }
-                        }
-                    }
-                }
+                self.selected_browser_library_id = state.read(cx).library_id;
                 self.active_cluster_idx = if self.cluster.is_empty() {
                     None
                 } else {
@@ -1544,6 +1578,7 @@ impl IntegrationDialogState {
     fn select_cluster_item(&mut self, idx: usize, cx: &mut Context<IntegrationDialogView>) {
         if idx < self.cluster.len() {
             self.active_cluster_idx = Some(idx);
+            self.page_suggestions.clear_highlight();
             self.sync_active_item_inputs(cx);
         }
     }
@@ -1582,6 +1617,7 @@ impl IntegrationDialogState {
             self.convert_selected_annotations(state, cx);
         }
         self.picker_mode = mode;
+        self.page_suggestions.clear_highlight();
         let ph = self.search_placeholder_for_mode(mode);
         self.search_input.update(cx, |inp, cx| {
             inp.set_placeholder(ph, cx);
@@ -1606,27 +1642,67 @@ impl IntegrationDialogState {
         }
     }
 
-    fn suggested_locator_for_active(&self) -> Option<String> {
+    fn visible_page_suggestion(
+        &self,
+        state: &Entity<AppState>,
+        cx: &App,
+    ) -> Option<ReaderPageSuggestion> {
+        if !self.is_citation_kind()
+            || self.picker_mode != PickerMode::Citations
+            || (self.is_universal() && !self.universal_format.uses_details())
+        {
+            return None;
+        }
         let item = self.active_cluster_idx.and_then(|i| self.cluster.get(i))?;
         let key = item.key.as_deref()?;
-        self.suggested_locators.get(key).cloned()
+        let live = state.read(cx).resolve_open_reader_page_for_item(key, cx);
+        self.page_suggestions.visible_for(item, live)
     }
 
-    fn apply_suggested_locator_to_active(&mut self, cx: &mut Context<IntegrationDialogView>) {
-        let Some(sug) = self.suggested_locator_for_active() else {
-            return;
-        };
-        if let Some(idx) = self.active_cluster_idx
-            && let Some(item) = self.cluster.get_mut(idx)
-        {
-            item.locator = sug.clone();
-            if item.label.trim().is_empty() {
-                item.label = "page".to_owned();
-            }
+    fn dismiss_active_page_suggestion(&mut self, state: &Entity<AppState>, cx: &App) -> bool {
+        if self.visible_page_suggestion(state, cx).is_none() {
+            self.page_suggestions.clear_highlight();
+            return false;
         }
+        if let Some(item) = self.active_cluster_idx.and_then(|i| self.cluster.get(i)) {
+            return self.page_suggestions.dismiss_item(item);
+        }
+        false
+    }
+
+    fn accept_page_suggestion(
+        &mut self,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) -> bool {
+        let Some(sug) = self.visible_page_suggestion(state, cx) else {
+            return false;
+        };
+        let Some(idx) = self.active_cluster_idx else {
+            return false;
+        };
+        let Some(item) = self.cluster.get_mut(idx) else {
+            return false;
+        };
+        let value = self.page_suggestions.accept(item, &sug);
         self.locator_input
-            .update(cx, |inp, cx| inp.set_text(sug, cx));
+            .update(cx, |inp, cx| inp.set_text(value, cx));
         self.invalidate_preview_cache();
+        if self.is_universal() {
+            self.sync_universal_cluster(state, cx);
+        }
+        true
+    }
+
+    fn accept_highlighted_page_suggestion(
+        &mut self,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) -> bool {
+        if !self.page_suggestions.is_highlighted() {
+            return false;
+        }
+        self.accept_page_suggestion(state, cx)
     }
 
     fn invalidate_preview_cache(&mut self) {
@@ -1654,29 +1730,20 @@ impl IntegrationDialogState {
         state: &Entity<AppState>,
         cx: &mut Context<IntegrationDialogView>,
     ) {
-        let open_page = state.read(cx).open_reader_page_label_for_item(&item.key);
-        self.add_library_item_with_page(item, open_page.as_deref(), cx);
+        self.add_library_item(item, cx);
         self.refresh_library_rank_counts(state, cx);
     }
 
-    fn add_library_item_with_page(
-        &mut self,
-        item: &ItemSummary,
-        open_page: Option<&str>,
-        cx: &mut Context<IntegrationDialogView>,
-    ) {
+    fn add_library_item(&mut self, item: &ItemSummary, cx: &mut Context<IntegrationDialogView>) {
         if let Some(existing_pos) = self
             .cluster
             .iter()
             .position(|c| c.key.as_deref() == Some(item.key.as_str()))
         {
-            if let Some(existing) = self.cluster.get_mut(existing_pos) {
-                apply_suggested_locator(existing, open_page, &mut self.suggested_locators);
-            }
             self.select_cluster_item(existing_pos, cx);
             return;
         }
-        let mut cluster_item = ClusterItem {
+        let cluster_item = ClusterItem {
             key: Some(item.key.clone()),
             existing_idx: None,
             title: item.title.clone(),
@@ -1690,16 +1757,11 @@ impl IntegrationDialogState {
             suppress_author: false,
             author_only: false,
         };
-        apply_suggested_locator(&mut cluster_item, open_page, &mut self.suggested_locators);
+        self.page_suggestions.undismiss_key(&item.key);
         self.cluster.push(cluster_item);
         self.active_cluster_idx = Some(self.cluster.len() - 1);
         self.invalidate_preview_cache();
         self.sync_active_item_inputs(cx);
-    }
-
-    #[allow(dead_code)]
-    fn add_library_item(&mut self, item: &ItemSummary, cx: &mut Context<IntegrationDialogView>) {
-        self.add_library_item_with_page(item, None, cx);
     }
 
     fn toggle_annotation(&mut self, ann: &AnnotationEntry) {
@@ -1730,20 +1792,7 @@ impl IntegrationDialogState {
         }
         let anns = std::mem::take(&mut self.selected_annotations);
         let _ = convert_annotations_to_cluster(&mut self.cluster, &anns);
-        {
-            let st = state.read(cx);
-            for item in &self.cluster {
-                if let Some(ref k) = item.key
-                    && let Some(page) = st.open_reader_page_label_for_item(k)
-                {
-                    let trimmed = page.trim();
-                    if !trimmed.is_empty() {
-                        self.suggested_locators
-                            .insert(k.clone(), trimmed.to_owned());
-                    }
-                }
-            }
-        }
+        self.page_suggestions.clear_highlight();
         self.active_cluster_idx = if self.cluster.is_empty() {
             None
         } else {
@@ -1932,6 +1981,7 @@ impl IntegrationDialogState {
         } else {
             Some(idx.min(self.cluster.len() - 1))
         };
+        self.page_suggestions.clear_highlight();
         self.invalidate_preview_cache();
         self.sync_active_item_inputs(cx);
     }
@@ -1940,7 +1990,7 @@ impl IntegrationDialogState {
         self.cluster.clear();
         self.active_cluster_idx = None;
         self.selected_annotations.clear();
-        self.suggested_locators.clear();
+        self.page_suggestions.clear();
         self.invalidate_preview_cache();
         self.live_copied_text = None;
         self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
@@ -3684,12 +3734,12 @@ impl IntegrationDialogView {
             } else {
                 truncate_chars(active_item.title.trim(), 48)
             };
-            let suggested_loc = self.integration_dialog.suggested_locator_for_active();
-            let sug_applied = suggested_loc
-                .as_deref()
-                .is_some_and(|s| active_item.locator.trim() == s.trim());
-            let sug_hover = with_alpha(theme.primary, 0.12);
-            let mut options_header = div()
+            let visible_sug = self
+                .integration_dialog
+                .visible_page_suggestion(&self.state, cx);
+            let sug_highlighted =
+                visible_sug.is_some() && self.integration_dialog.page_suggestions.is_highlighted();
+            let options_header = div()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -3705,129 +3755,117 @@ impl IntegrationDialogView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .child(zn_ui_theme::tf(
-                        zn_i18n::MsgId::ChromeIntOptionsFor,
-                        &[("name", zn_i18n::Arg::Text(&active_name))],
-                    )),
+                            zn_i18n::MsgId::ChromeIntOptionsFor,
+                            &[("name", zn_i18n::Arg::Text(&active_name))],
+                        )),
                 );
-            if let Some(sug) = suggested_loc {
-                let label = zn_ui_theme::tf(
-                    zn_i18n::MsgId::IntUseOpenPage,
-                    &[("page", zn_i18n::Arg::Text(&sug))],
-                );
-                options_header = options_header.child(
+            let locator_field = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                    let has_visible = this
+                        .integration_dialog
+                        .visible_page_suggestion(&this.state, cx)
+                        .is_some();
+                    if this
+                        .integration_dialog
+                        .page_suggestions
+                        .handle_arrow_key(ev, has_visible)
+                    {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(labeled_mini_input(
+                    zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator).as_ref(),
+                    self.integration_dialog.locator_input.clone(),
+                    theme,
+                ));
+            let mut options_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .rounded(px(theme.radius_lg))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.muted)
+                .p(px(10.))
+                .child(options_header)
+                .child(
                     div()
-                        .id("integration-suggested-locator-pill")
-                        .debug_selector(|| "integration-suggested-locator-pill".into())
-                        .flex_none()
                         .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .h(px(crate::grow(theme.scale, 21.)))
-                        .px(px(7.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.primary_line)
-                        .bg(if sug_applied {
-                            theme.primary_tint
-                        } else {
-                            theme.primary_soft
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(sug_hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.integration_dialog
-                                .apply_suggested_locator_to_active(cx);
-                            if this.integration_dialog.is_universal() {
-                                let state = this.state.clone();
-                                this.integration_dialog.sync_universal_cluster(&state, cx);
-                            }
-                            cx.notify();
-                        }))
-                        .child(icon(
-                            if sug_applied { "check" } else { "book-open" },
-                            10.5,
-                            theme.primary_deep,
+                        .items_start()
+                        .gap(px(8.))
+                        .w_full()
+                        .child(locator_field)
+                        .child(labeled_mini_input(
+                            zn_ui_theme::tr(zn_i18n::MsgId::IntLblPrefix).as_ref(),
+                            self.integration_dialog.prefix_input.clone(),
+                            theme,
                         ))
-                        .child(
-                            div()
-                                .text_size(px(10.5 * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.primary_deep)
-                                .whitespace_nowrap()
-                                .child(SharedString::from(label)),
-                        ),
+                        .child(labeled_mini_input(
+                            zn_ui_theme::tr(zn_i18n::MsgId::IntLblSuffix).as_ref(),
+                            self.integration_dialog.suffix_input.clone(),
+                            theme,
+                        )),
                 );
+            if let Some(sug) = visible_sug {
+                options_box = options_box.child(render_page_suggestion_popup(
+                    "integration-page-suggestion-list",
+                    "integration-page-suggestion",
+                    &sug,
+                    sug_highlighted,
+                    theme,
+                    cx.listener(|this, _, window, cx| {
+                        let state = this.state.clone();
+                        if this.integration_dialog.accept_page_suggestion(&state, cx) {
+                            let fh = this.integration_dialog.locator_input.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                            cx.notify();
+                        }
+                    }),
+                ));
             }
             col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .rounded(px(theme.radius_lg))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.muted)
-                    .p(px(10.))
-                    .child(options_header)
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(8.))
-                            .w_full()
-                            .child(labeled_mini_input(
-                                zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator).as_ref(),
-                                self.integration_dialog.locator_input.clone(),
+                options_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pt(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.popover_foreground)
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntSuppressAuthor)),
+                        )
+                        .child(
+                            toggle_switch(
+                                "integration-suppress-author",
+                                suppress_author,
                                 theme,
-                            ))
-                            .child(labeled_mini_input(
-                                zn_ui_theme::tr(zn_i18n::MsgId::IntLblPrefix).as_ref(),
-                                self.integration_dialog.prefix_input.clone(),
-                                theme,
-                            ))
-                            .child(labeled_mini_input(
-                                zn_ui_theme::tr(zn_i18n::MsgId::IntLblSuffix).as_ref(),
-                                self.integration_dialog.suffix_input.clone(),
-                                theme,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(12. * theme.scale))
-                                    .text_color(theme.popover_foreground)
-                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntSuppressAuthor)),
                             )
-                            .child(
-                                toggle_switch(
-                                    "integration-suppress-author",
-                                    suppress_author,
-                                    theme,
-                                )
-                                .debug_selector(|| "integration-suppress-author".into())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(idx) = this.integration_dialog.active_cluster_idx {
-                                        if let Some(item) =
-                                            this.integration_dialog.cluster.get_mut(idx)
-                                        {
-                                            item.suppress_author = !item.suppress_author;
-                                        }
+                            .debug_selector(|| "integration-suppress-author".into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(idx) = this.integration_dialog.active_cluster_idx {
+                                    if let Some(item) =
+                                        this.integration_dialog.cluster.get_mut(idx)
+                                    {
+                                        item.suppress_author = !item.suppress_author;
                                     }
-                                    this.integration_dialog.invalidate_preview_cache();
-                                    if this.integration_dialog.is_universal() {
-                                        let state = this.state.clone();
-                                        this.integration_dialog
-                                            .sync_universal_cluster(&state, cx);
-                                    }
-                                    cx.notify();
-                                })),
-                            ),
-                    ),
+                                }
+                                this.integration_dialog.invalidate_preview_cache();
+                                if this.integration_dialog.is_universal() {
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .sync_universal_cluster(&state, cx);
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                ),
             );
         }
 
@@ -4765,29 +4803,6 @@ pub(crate) fn item_citation_key(item: &ItemSummary) -> Option<String> {
         }
     }
     None
-}
-
-/// Record an open-reader page label suggestion for `item.key` (`#6015`) and auto-fill
-/// `item.locator` when it is currently empty. Existing non-empty locators are preserved.
-pub(crate) fn apply_suggested_locator(
-    item: &mut ClusterItem,
-    open_page: Option<&str>,
-    suggested_locators: &mut HashMap<String, String>,
-) {
-    let Some(page) = open_page.map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
-    if let Some(ref key) = item.key
-        && !key.trim().is_empty()
-    {
-        suggested_locators.insert(key.clone(), page.to_owned());
-    }
-    if item.locator.trim().is_empty() {
-        item.locator = page.to_owned();
-        if item.label.trim().is_empty() {
-            item.label = "page".to_owned();
-        }
-    }
 }
 
 /// Merge comma-separated page labels cleanly, deduplicating while preserving first-seen order.
@@ -6259,8 +6274,8 @@ mod tests {
     }
 
     #[test]
-    fn open_document_page_locator_suggestion_populates_cleanly() {
-        let mut suggestions = HashMap::new();
+    fn open_document_page_locator_suggests_without_auto_filling_or_overwriting() {
+        let mut state = PageSuggestionState::default();
         let mut item = ClusterItem {
             key: Some("OPEN0001".into()),
             existing_idx: None,
@@ -6276,22 +6291,51 @@ mod tests {
             author_only: false,
         };
 
-        // Blank/whitespace open page label is ignored.
-        apply_suggested_locator(&mut item, Some("   "), &mut suggestions);
+        // Blank/whitespace open page label produces no suggestion.
+        assert!(
+            state
+                .visible_for(&item, Some(ReaderPageSuggestion::printed("   ")))
+                .is_none()
+        );
         assert!(item.locator.is_empty());
-        assert!(suggestions.is_empty());
 
-        // Non-empty open page auto-fills empty locator and stores suggestion pill value.
-        apply_suggested_locator(&mut item, Some(" 14 "), &mut suggestions);
-        assert_eq!(item.locator, "14");
+        // Printed label is suggested when empty, never inserted automatically.
+        let printed = ReaderPageSuggestion::printed(" iv ");
+        let shown = state
+            .visible_for(&item, Some(printed))
+            .expect("printed page label should be suggested");
+        assert_eq!(shown, ReaderPageSuggestion::printed("iv"));
+        assert!(
+            item.locator.is_empty(),
+            "suggestion must never auto-fill item.locator"
+        );
+
+        // Explicit acceptance populates locator and clears highlight.
+        let accepted = state.accept(&mut item, &shown);
+        assert_eq!(accepted, "iv");
+        assert_eq!(item.locator, "iv");
         assert_eq!(item.label, "page");
-        assert_eq!(suggestions.get("OPEN0001").map(String::as_str), Some("14"));
 
-        // Existing non-empty locator is preserved while suggestion updates cleanly.
-        item.locator = "22-25".into();
-        apply_suggested_locator(&mut item, Some("iv"), &mut suggestions);
-        assert_eq!(item.locator, "22-25");
-        assert_eq!(suggestions.get("OPEN0001").map(String::as_str), Some("iv"));
+        // Never suggest over an existing non-empty locator (e.g. edited citation).
+        assert!(
+            state
+                .visible_for(&item, Some(ReaderPageSuggestion::file_page("14")))
+                .is_none()
+        );
+
+        // Dismissing hides only the suggestion for this item without modifying locator.
+        item.locator.clear();
+        assert!(state.dismiss_item(&item));
+        assert!(
+            state
+                .visible_for(&item, Some(ReaderPageSuggestion::printed("iv")))
+                .is_none()
+        );
+        state.undismiss_key("OPEN0001");
+        assert_eq!(
+            state.visible_for(&item, Some(ReaderPageSuggestion::file_page("14"))),
+            Some(ReaderPageSuggestion::file_page("14"))
+        );
     }
 
     #[test]

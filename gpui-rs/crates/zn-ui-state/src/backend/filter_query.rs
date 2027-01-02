@@ -520,6 +520,7 @@ impl AppState {
             self.selected_views.push(target);
         }
         self.active_tab = ActiveTab::Library;
+        self.sync_reader_page_registry(cx);
         self.reload_items_async_or_sync(cx);
         cx.notify();
     }
@@ -550,6 +551,7 @@ impl AppState {
         self.library_id = library_id;
         self.view = target;
         self.active_tab = ActiveTab::Library;
+        self.sync_reader_page_registry(cx);
         self.reload_items_async_or_sync(cx);
         cx.notify();
     }
@@ -577,6 +579,7 @@ impl AppState {
             self.view = v;
         }
         self.active_tab = ActiveTab::Library;
+        self.sync_reader_page_registry(cx);
         self.reload_items_async_or_sync(cx);
         cx.notify();
     }

@@ -1107,6 +1107,7 @@ mod tests {
             bytes: Arc::new(vec![0u8; 2048]),
             is_demo: false,
             page_dims: vec![(612.0, 792.0)],
+            page_labels: Vec::new(),
             page_words: vec![words],
             page_texts: vec![String::new()],
             outline: Vec::new(),

@@ -14,7 +14,8 @@ use gpui::{
 };
 use zn_ui_state::{
     AppState, CiteEngine, CiteMatch, CitePreviewSample, CiteQuery, CiteSearch, ItemSummary,
-    ToastKind, UniversalCiteFormat, UniversalCiteItem, format_key_cluster, format_latex_cluster, format_pandoc_cluster,
+    OpenReaderPageRegistry, ReaderPageSuggestion, ToastKind, UniversalCiteFormat,
+    UniversalCiteItem, format_key_cluster, format_latex_cluster, format_pandoc_cluster,
     format_scannable_cluster,
 };
 use zn_ui_theme::{
@@ -30,6 +31,7 @@ use super::integration_dialog::{
     ClusterItem, first_creator_short, first_new_match, item_citation_key, other_library_name,
     truncate_chars,
 };
+use super::page_suggestion::{PageSuggestionState, render_page_suggestion_popup};
 
 /// Width (logical px) of the slim right-edge pull tab handle.
 pub const EDGE_CITE_HANDLE_W: f32 = 22.0;
@@ -769,6 +771,7 @@ pub struct EdgeCiteSidebarView {
     state: Entity<AppState>,
     focus_handle: FocusHandle,
     search_input: Entity<ZnTextInput>,
+    locator_input: Entity<ZnTextInput>,
     menus: CiteMenus,
     results_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
@@ -777,6 +780,8 @@ pub struct EdgeCiteSidebarView {
     input_region: Option<gpui::Bounds<gpui::Pixels>>,
     resize: Option<SidebarDrag>,
     cluster: Vec<ClusterItem>,
+    active_cluster_idx: Option<usize>,
+    page_suggestions: PageSuggestionState,
     live_copied_text: Option<String>,
     copied_flash: Option<String>,
     copied_flash_seq: u64,
@@ -884,9 +889,16 @@ impl EdgeCiteSidebarView {
                 .with_bordered()
                 .with_font_size(12.5)
         });
+        let locator_input = cx.new(|cx| {
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCitePagePlaceholder), cx)
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator))
+                .with_bordered()
+                .with_font_size(12.)
+        });
         let menus = CiteMenus::new(cx);
         let search = cx.new(|_| CiteSearch::default());
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<OpenReaderPageRegistry>(|_, cx| cx.notify()).detach();
 
         let (initial_format, initial_open, initial_focus_on_open) = {
             let st = state.read(cx);
@@ -950,10 +962,38 @@ impl EdgeCiteSidebarView {
         })
         .detach();
 
+        cx.subscribe(&locator_input, |this, input, event: &TextInputEvent, cx| {
+            zn_ui_theme::hot_call(|| match event {
+                TextInputEvent::Changed(_) => {
+                    let text = input.read(cx).text().to_owned();
+                    if let Some(idx) = this.active_cluster_idx
+                        && let Some(item) = this.cluster.get_mut(idx)
+                    {
+                        item.locator = text;
+                        this.page_suggestions.dismiss_item(item);
+                    }
+                    this.sync_cluster_to_clipboard(cx);
+                    cx.notify();
+                }
+                TextInputEvent::Cancel => {
+                    this.handle_escape(cx);
+                }
+                TextInputEvent::Submit(_) => {
+                    if this.accept_highlighted_page_suggestion(cx) {
+                        cx.notify();
+                        return;
+                    }
+                    this.copy_cluster(cx);
+                }
+            })
+        })
+        .detach();
+
         Self {
             state,
             focus_handle,
             search_input,
+            locator_input,
             menus,
             results_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
@@ -962,6 +1002,8 @@ impl EdgeCiteSidebarView {
             input_region: None,
             resize: None,
             cluster: Vec::new(),
+            active_cluster_idx: None,
+            page_suggestions: PageSuggestionState::default(),
             live_copied_text: None,
             copied_flash: None,
             copied_flash_seq: 0,
@@ -978,6 +1020,16 @@ impl EdgeCiteSidebarView {
 
     pub fn input_focus_handle(&self, cx: &App) -> FocusHandle {
         self.search_input.read(cx).focus_handle(cx)
+    }
+
+    pub fn locator_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.locator_input.read(cx).focus_handle(cx)
+    }
+
+    pub fn active_locator_for_test(&self) -> Option<&str> {
+        self.active_cluster_idx
+            .and_then(|i| self.cluster.get(i))
+            .map(|c| c.locator.as_str())
     }
 
     pub fn style_search_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -1033,6 +1085,7 @@ impl EdgeCiteSidebarView {
     fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
         self.menus.close();
+        self.page_suggestions.clear_highlight();
         if self.settings_open {
             self.needs_settings_focus = true;
             load_cached_online_styles(self, cx);
@@ -1211,15 +1264,89 @@ impl EdgeCiteSidebarView {
         cx.notify();
     }
 
+    fn sync_locator_input(&mut self, cx: &mut Context<Self>) {
+        let loc = self
+            .active_cluster_idx
+            .and_then(|idx| self.cluster.get(idx))
+            .map(|c| c.locator.clone())
+            .unwrap_or_default();
+        self.locator_input
+            .update(cx, |inp, cx| inp.set_text(loc, cx));
+    }
+
+    fn select_cluster_item(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.cluster.len() {
+            self.active_cluster_idx = Some(idx);
+            self.page_suggestions.clear_highlight();
+            self.sync_locator_input(cx);
+        }
+    }
+
+    fn visible_page_suggestion(&self, cx: &App) -> Option<ReaderPageSuggestion> {
+        if !self.format.uses_details() || self.settings_open {
+            return None;
+        }
+        let item = self.active_cluster_idx.and_then(|i| self.cluster.get(i))?;
+        let key = item.key.as_deref()?;
+        let live = self.state.read(cx).resolve_open_reader_page_for_item(key, cx);
+        self.page_suggestions.visible_for(item, live)
+    }
+
+    fn dismiss_active_page_suggestion(&mut self, cx: &App) -> bool {
+        if self.visible_page_suggestion(cx).is_none() {
+            self.page_suggestions.clear_highlight();
+            return false;
+        }
+        if let Some(item) = self.active_cluster_idx.and_then(|i| self.cluster.get(i)) {
+            return self.page_suggestions.dismiss_item(item);
+        }
+        false
+    }
+
+    fn accept_page_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sug) = self.visible_page_suggestion(cx) else {
+            return false;
+        };
+        let Some(idx) = self.active_cluster_idx else {
+            return false;
+        };
+        let Some(item) = self.cluster.get_mut(idx) else {
+            return false;
+        };
+        let value = self.page_suggestions.accept(item, &sug);
+        self.locator_input
+            .update(cx, |inp, cx| inp.set_text(value, cx));
+        self.sync_cluster_to_clipboard(cx);
+        true
+    }
+
+    fn accept_highlighted_page_suggestion(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.page_suggestions.is_highlighted() {
+            return false;
+        }
+        self.accept_page_suggestion(cx)
+    }
+
+    fn clear_cluster_state(&mut self, cx: &mut Context<Self>) {
+        self.cluster.clear();
+        self.active_cluster_idx = None;
+        self.page_suggestions.clear();
+        self.live_copied_text = None;
+        self.sync_locator_input(cx);
+    }
+
     fn leave(&mut self, cx: &mut Context<Self>) {
         if self.menus.close() || std::mem::take(&mut self.settings_open) {
             self.needs_input_focus = true;
             cx.notify();
             return;
         }
+        if self.dismiss_active_page_suggestion(cx) {
+            cx.notify();
+            return;
+        }
         if self.state.read(cx).universal_picker_pinned {
-            self.cluster.clear();
-            self.live_copied_text = None;
+            self.clear_cluster_state(cx);
             self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
             cx.notify();
         } else {
@@ -1250,13 +1377,16 @@ impl EdgeCiteSidebarView {
     }
 
     fn add_library_item(&mut self, item: &ItemSummary, cx: &mut Context<Self>) {
-        if self
+        if let Some(pos) = self
             .cluster
             .iter()
-            .any(|c| c.key.as_deref() == Some(item.key.as_str()))
+            .position(|c| c.key.as_deref() == Some(item.key.as_str()))
         {
+            self.select_cluster_item(pos, cx);
+            cx.notify();
             return;
         }
+        self.page_suggestions.undismiss_key(&item.key);
         self.cluster.push(ClusterItem {
             key: Some(item.key.clone()),
             existing_idx: None,
@@ -1271,6 +1401,8 @@ impl EdgeCiteSidebarView {
             suppress_author: false,
             author_only: false,
         });
+        self.active_cluster_idx = Some(self.cluster.len() - 1);
+        self.sync_locator_input(cx);
         self.sync_cluster_to_clipboard(cx);
         cx.notify();
     }
@@ -1278,6 +1410,13 @@ impl EdgeCiteSidebarView {
     fn remove_cluster_item(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.cluster.len() {
             self.cluster.remove(idx);
+            self.active_cluster_idx = if self.cluster.is_empty() {
+                None
+            } else {
+                Some(idx.min(self.cluster.len() - 1))
+            };
+            self.page_suggestions.clear_highlight();
+            self.sync_locator_input(cx);
             if self.cluster.is_empty() {
                 self.live_copied_text = None;
             } else {
@@ -1307,12 +1446,12 @@ impl EdgeCiteSidebarView {
                     citekey,
                     author,
                     year: c.year.trim().to_owned(),
-                    locator: None,
-                    label: None,
-                    prefix: None,
-                    suffix: None,
-                    suppress_author: false,
-                    author_only: false,
+                    locator: (!c.locator.trim().is_empty()).then(|| c.locator.trim().to_owned()),
+                    label: (!c.label.trim().is_empty()).then(|| c.label.trim().to_owned()),
+                    prefix: (!c.prefix.trim().is_empty()).then(|| c.prefix.trim().to_owned()),
+                    suffix: (!c.suffix.trim().is_empty()).then(|| c.suffix.trim().to_owned()),
+                    suppress_author: c.suppress_author,
+                    author_only: c.author_only,
                 }
             })
             .collect()
@@ -1418,8 +1557,7 @@ impl EdgeCiteSidebarView {
                 self.copied_flash_seq = self.copied_flash_seq.wrapping_add(1);
                 let flash_seq = self.copied_flash_seq;
                 if clear_cluster {
-                    self.cluster.clear();
-                    self.live_copied_text = None;
+                    self.clear_cluster_state(cx);
                 }
                 self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
                 self.state.update(cx, |st, cx| {
@@ -1504,8 +1642,7 @@ impl EdgeCiteSidebarView {
                 self.copied_flash_seq = self.copied_flash_seq.wrapping_add(1);
                 let flash_seq = self.copied_flash_seq;
                 if clear_cluster {
-                    self.cluster.clear();
-                    self.live_copied_text = None;
+                    self.clear_cluster_state(cx);
                 }
                 self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
                 cx.notify();
@@ -1613,6 +1750,9 @@ impl Render for EdgeCiteSidebarView {
                 self.needs_input_focus = false;
                 let fh = self.input_focus_handle(cx);
                 window.focus(&fh, cx);
+            }
+            if !self.locator_input.read(cx).focus_handle(cx).is_focused(window) {
+                self.page_suggestions.clear_highlight();
             }
 
             let theme = cx.global::<ThemeTokens>().clone();
@@ -2045,6 +2185,7 @@ impl Render for EdgeCiteSidebarView {
                 let chip_close_hover = with_alpha(theme.foreground, 0.08);
                 let mut chips = div().flex().flex_wrap().gap(px(4.)).w_full();
                 for (idx, item) in self.cluster.iter().enumerate() {
+                    let is_active = self.active_cluster_idx == Some(idx);
                     chips = chips.child(
                         div()
                             .id(("edge-cite-chip", idx))
@@ -2057,8 +2198,21 @@ impl Render for EdgeCiteSidebarView {
                             .pr(px(3.))
                             .rounded(px(theme.radius_sm))
                             .border_1()
-                            .border_color(theme.primary_line)
-                            .bg(theme.primary_soft)
+                            .border_color(if is_active {
+                                theme.primary
+                            } else {
+                                theme.primary_line
+                            })
+                            .bg(if is_active {
+                                theme.primary_soft
+                            } else {
+                                theme.card_surface_bg()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_cluster_item(idx, cx);
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .max_w(px(crate::grow(theme.scale, 180.)))
@@ -2067,7 +2221,11 @@ impl Render for EdgeCiteSidebarView {
                                     .text_ellipsis()
                                     .text_size(px(11.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.primary_deep)
+                                    .text_color(if is_active {
+                                        theme.primary_deep
+                                    } else {
+                                        theme.foreground
+                                    })
                                     .child(SharedString::from(item.chip_label())),
                             )
                             .child(
@@ -2156,6 +2314,49 @@ impl Render for EdgeCiteSidebarView {
                     .p(px(8.))
                     .child(cluster_header)
                     .child(chips);
+
+                if self.format.uses_details() && self.active_cluster_idx.is_some() {
+                    let visible_sug = self.visible_page_suggestion(cx);
+                    let sug_highlighted =
+                        visible_sug.is_some() && self.page_suggestions.is_highlighted();
+                    let mut locator_block = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .w_full()
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                            let has_visible = this.visible_page_suggestion(cx).is_some();
+                            if this.page_suggestions.handle_arrow_key(ev, has_visible) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator)),
+                        )
+                        .child(self.locator_input.clone());
+                    if let Some(sug) = visible_sug {
+                        locator_block = locator_block.child(render_page_suggestion_popup(
+                            "edge-cite-page-suggestion-list",
+                            "edge-cite-page-suggestion",
+                            &sug,
+                            sug_highlighted,
+                            &theme,
+                            cx.listener(|this, _, window, cx| {
+                                if this.accept_page_suggestion(cx) {
+                                    let fh = this.locator_input.read(cx).focus_handle(cx);
+                                    window.focus(&fh, cx);
+                                    cx.notify();
+                                }
+                            }),
+                        ));
+                    }
+                    cluster_card = cluster_card.child(locator_block);
+                }
 
                 if let Some(preview_line) = preview {
                     cluster_card = cluster_card.child(

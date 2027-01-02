@@ -116,6 +116,7 @@ pub use persistence::{
 use prefs_apply::set_theme;
 pub mod semantic_search;
 mod tabs;
+pub use tabs::{OpenReaderPageRegistry, ReaderPageSuggestion};
 #[cfg(not(target_arch = "wasm32"))]
 mod open_tabs;
 #[cfg(not(target_arch = "wasm32"))]
@@ -822,6 +823,14 @@ pub struct AppState {
     pub annotations_revision: u64,
     /// Active reader page labels keyed by parent `item_key` (for citation helpers).
     pub reader_tab_page_labels: HashMap<String, String>,
+    /// Unique identifier for this main window's `AppState` in `OpenReaderPageRegistry`.
+    reader_window_id: u64,
+    /// Per-attachment-tab open reader page suggestions: `att_key -> (item_key, suggestion, seq)`.
+    reader_tab_pages: HashMap<String, (String, tabs::ReaderPageSuggestion, u64)>,
+    /// Item-key-only reader page suggestions (when set without an attachment key).
+    reader_item_page_suggestions: HashMap<String, (tabs::ReaderPageSuggestion, u64)>,
+    /// Monotonic counter for ordering reader page updates within this window.
+    reader_page_seq: u64,
     /// Pinned tabs sorted to the front of the tab strip and protected from Ctrl+W.
     pub pinned_tabs: HashSet<ActiveTab>,
     /// Closed tabs retained for reopen (`Ctrl+Shift+T`), oldest first, capped at 25.
@@ -2099,6 +2108,10 @@ impl AppState {
             undo_running: false,
             annotations_revision: 0,
             reader_tab_page_labels: HashMap::new(),
+            reader_window_id: tabs::next_reader_window_id(),
+            reader_tab_pages: HashMap::new(),
+            reader_item_page_suggestions: HashMap::new(),
+            reader_page_seq: 0,
             pinned_tabs: HashSet::new(),
             closed_tab_history: Vec::new(),
             tabs_switcher_open: false,
@@ -11945,6 +11958,124 @@ mod tests {
             assert!(st.reopen_closed_tab(cx));
             assert_eq!(st.extra_library_tabs.len(), 1);
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn open_reader_page_resolution_prefers_active_tab_active_split_half_and_last_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let win1 = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("win1")));
+        let win2 = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("win2")));
+
+        // Single window with two open PDF attachments of the same paper.
+        win1.update(cx, |st, cx| {
+            st.reader_tabs.push(ReaderTabInfo {
+                id: "ATT_A".into(),
+                item_key: "ITEM1".into(),
+                title: "Paper A".into(),
+                file_path: None,
+                content_type: "application/pdf".into(),
+            });
+            st.reader_tabs.push(ReaderTabInfo {
+                id: "ATT_B".into(),
+                item_key: "ITEM1".into(),
+                title: "Paper B".into(),
+                file_path: None,
+                content_type: "application/pdf".into(),
+            });
+            st.select_tab(ActiveTab::Reader("ATT_A".into()), cx);
+            st.set_reader_tab_page_label("ATT_A", "ITEM1", ReaderPageSuggestion::printed("iv"), cx);
+            st.set_reader_tab_page_label("ATT_B", "ITEM1", ReaderPageSuggestion::file_page("12"), cx);
+            st.note_window_activated(cx);
+        });
+
+        // Active tab ATT_A beats background tab ATT_B.
+        assert_eq!(
+            cx.read(|cx| win1.read(cx).resolve_open_reader_page_for_item("ITEM1", cx)),
+            Some(ReaderPageSuggestion::printed("iv"))
+        );
+
+        // Switching active tab to ATT_B flips the suggestion.
+        win1.update(cx, |st, cx| {
+            st.select_tab(ActiveTab::Reader("ATT_B".into()), cx);
+        });
+        assert_eq!(
+            cx.read(|cx| win1.read(cx).resolve_open_reader_page_for_item("ITEM1", cx)),
+            Some(ReaderPageSuggestion::file_page("12"))
+        );
+
+        // Split view: active half wins over the unfocused half.
+        win1.update(cx, |st, cx| {
+            st.select_tab(ActiveTab::Reader("ATT_A".into()), cx);
+            st.toggle_or_set_split(
+                SplitTabOrientation::Vertical,
+                Some(ActiveTab::Reader("ATT_B".into())),
+                cx,
+            );
+            // toggle_or_set_split focuses Secondary (ATT_B).
+        });
+        assert_eq!(
+            cx.read(|cx| win1.read(cx).resolve_open_reader_page_for_item("ITEM1", cx)),
+            Some(ReaderPageSuggestion::file_page("12"))
+        );
+        win1.update(cx, |st, cx| {
+            st.focus_split_pane(SplitTabPane::Primary, cx);
+        });
+        assert_eq!(
+            cx.read(|cx| win1.read(cx).resolve_open_reader_page_for_item("ITEM1", cx)),
+            Some(ReaderPageSuggestion::printed("iv"))
+        );
+
+        // Second window with the same paper active: last used window wins.
+        win2.update(cx, |st, cx| {
+            st.reader_tabs.push(ReaderTabInfo {
+                id: "ATT_C".into(),
+                item_key: "ITEM1".into(),
+                title: "Paper C".into(),
+                file_path: None,
+                content_type: "application/pdf".into(),
+            });
+            st.select_tab(ActiveTab::Reader("ATT_C".into()), cx);
+            st.set_reader_tab_page_label("ATT_C", "ITEM1", ReaderPageSuggestion::printed("327"), cx);
+            st.note_window_activated(cx);
+        });
+        assert_eq!(
+            cx.read(|cx| win1.read(cx).resolve_open_reader_page_for_item("ITEM1", cx)),
+            Some(ReaderPageSuggestion::printed("327"))
+        );
+
+        // Re-activating win1 makes win1 win again; closing/unregistering win1 falls back to win2.
+        win1.update(cx, |st, cx| st.note_window_activated(cx));
+        assert_eq!(
+            cx.read(|cx| win1.read(cx).resolve_open_reader_page_for_item("ITEM1", cx)),
+            Some(ReaderPageSuggestion::printed("iv"))
+        );
+        // Closing a PDF tab while another attachment for the same item has no page label
+        // must not leave a stale legacy fallback entry behind.
+        win1.update(cx, |st, cx| {
+            st.reader_tabs.push(ReaderTabInfo {
+                id: "ATT_SNAP".into(),
+                item_key: "ITEM1".into(),
+                title: "Snapshot".into(),
+                file_path: None,
+                content_type: "text/html".into(),
+            });
+            st.close_reader_tab("ATT_A", cx);
+            st.close_reader_tab("ATT_B", cx);
+            st.unregister_reader_window(cx);
+        });
+        assert_eq!(
+            cx.read(|cx| win1.read(cx).open_reader_page_suggestion_for_item("ITEM1")),
+            None,
+            "closing PDF tabs while a non-PDF sibling tab remains must clear stale page labels"
+        );
+        assert_eq!(
+            cx.read(|cx| win1.read(cx).resolve_open_reader_page_for_item("ITEM1", cx)),
+            Some(ReaderPageSuggestion::printed("327"))
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

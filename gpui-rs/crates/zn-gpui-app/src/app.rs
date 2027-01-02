@@ -992,11 +992,21 @@ fn wire_secondary_main_window(
                 });
             })
             .detach();
+        let state_act = state_obs_init.clone();
+        cx.observe_window_activation(window, move |_, window, cx| {
+            hot_call(|| {
+                if window.is_window_active() {
+                    state_act.update(cx, |s, cx| s.note_window_activated(cx));
+                }
+            });
+        })
+        .detach();
 
         let app_view = cx.entity().downgrade();
         let should_close: CloseRequest = Rc::new(move |_window, cx| {
             hot_call(|| {
                 let _ = app_view.update(cx, |view, cx| view.flush_pending_edits(cx));
+                state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
                 if open_main_window_count(cx) <= 1 {
                     state_close.update(cx, |st, _| st.stop_services());
                 }
@@ -1009,6 +1019,7 @@ fn wire_secondary_main_window(
         let fh = view.focus_handle(cx);
         window.focus(&fh, cx);
         window.activate_window();
+        state_obs_init.update(cx, |s, cx| s.note_window_activated(cx));
     });
     crate::win_native::apply_window_icon();
     crate::sync_native_window_theme(cx.global::<ThemeTokens>());

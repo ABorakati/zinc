@@ -9,11 +9,12 @@ use gpui::{
     AppContext as _, BorrowAppContext as _, Bounds, Entity, Focusable as _, Modifiers, MouseButton,
     Pixels, TestAppContext, VisualTestContext, point, px, size,
 };
+use zn_engine_ctl::PendingIntegrationDialog;
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 use zn_ui_chrome::{EDGE_CITE_SIDEBAR_W, EdgeCiteSidebarView, IntegrationDialogView, TopBarView};
 use zn_ui_state::{
-    ActiveDialog, AppState, CitationTab, CitationWindowPlace, MenuAction, PersistedPrefs,
-    PopupMenuItem, UniversalCiteFormat,
+    ActiveDialog, ActiveTab, AppState, CitationTab, CitationWindowPlace, MenuAction,
+    PersistedPrefs, PopupMenuItem, ReaderPageSuggestion, ReaderTabInfo, UniversalCiteFormat,
 };
 use zn_ui_theme::{Dir, ThemeTokens, TopChromePlatform, bind_text_input_keys};
 
@@ -646,4 +647,232 @@ fn an_older_zinc_reads_the_settings_and_a_newer_format_costs_no_other_setting() 
     let read: PersistedPrefs = serde_json::from_value(newer).unwrap();
     assert_eq!(read.cite_style, "nature");
     assert_eq!(read.picker_formats().0, PlainText);
+}
+
+#[gpui::test]
+fn page_suggestion_never_auto_fills_and_works_in_window_sidebar_and_word_dialog(
+    cx: &mut TestAppContext,
+) {
+    let fixture = TempLibraryFixture::seeded("cite-page-suggestion").unwrap();
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = open_state(&fixture, cx);
+    let copied = record_clipboard(&state, cx);
+
+    // Open a reader tab for Patel with a printed PDF page label ("iv").
+    state.update(cx, |st, cx| {
+        st.set_cite_style("apa".into(), cx);
+        st.reader_tabs.push(ReaderTabInfo {
+            id: seed_keys::ATT_LANCET_PDF.into(),
+            item_key: seed_keys::ITEM_LANCET.into(),
+            title: "Patel PDF".into(),
+            file_path: None,
+            content_type: "application/pdf".into(),
+        });
+        st.select_tab(ActiveTab::Reader(seed_keys::ATT_LANCET_PDF.into()), cx);
+        st.set_reader_tab_page_label(
+            seed_keys::ATT_LANCET_PDF,
+            seed_keys::ITEM_LANCET,
+            ReaderPageSuggestion::printed("iv"),
+            cx,
+        );
+        st.open_universal_cite_picker(cx);
+    });
+
+    // 1. Citation Manager window: never auto-fills; Down then Enter accepts; Escape/typing dismisses only the suggestion.
+    let (view, mut window) = open_window(&state, cx);
+    let vcx = &mut window;
+    type_text(vcx, "patel2026foundation");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some(String::new()),
+        "open reader page must never be inserted automatically"
+    );
+    assert!(
+        !last(&copied).contains("iv"),
+        "clipboard must not include unaccepted page: {}",
+        last(&copied)
+    );
+    assert!(
+        vcx.debug_bounds("integration-page-suggestion").is_some(),
+        "page suggestion should be shown for the open reader paper"
+    );
+
+    // Focus page field -> Down then Enter takes the suggestion without closing the window.
+    vcx.update(|win, cx| win.focus(&view.read(cx).locator_focus_handle(cx), cx));
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert!(is_window_open(&state, vcx), "accepting suggestion must keep dialog open");
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some("iv".to_owned())
+    );
+    assert!(
+        vcx.debug_bounds("integration-page-suggestion").is_none(),
+        "suggestion hides once locator is non-empty"
+    );
+    assert!(
+        last(&copied).contains("iv"),
+        "clipboard should include accepted page: {}",
+        last(&copied)
+    );
+
+    // Escape in the page field dismisses ONLY the suggestion; a second Escape closes the window.
+    state.update(vcx, |st, cx| {
+        st.set_reader_tab_page_label(
+            seed_keys::ATT_LANCET_PDF,
+            seed_keys::ITEM_LANCET,
+            ReaderPageSuggestion::file_page("6"),
+            cx,
+        );
+        st.open_universal_cite_picker(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|win, cx| win.focus(&view.read(cx).input_focus_handle(cx), cx));
+    type_text(vcx, "patel2026foundation");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("integration-page-suggestion").is_some());
+    vcx.update(|win, cx| win.focus(&view.read(cx).locator_focus_handle(cx), cx));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(
+        is_window_open(&state, vcx),
+        "first Escape must dismiss only the suggestion"
+    );
+    assert!(vcx.debug_bounds("integration-page-suggestion").is_none());
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some(String::new())
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!is_window_open(&state, vcx), "second Escape closes the dialog");
+
+    // Typing in the page field dismisses the suggestion; one click takes it when fresh.
+    state.update(vcx, |st, cx| st.open_universal_cite_picker(cx));
+    vcx.run_until_parked();
+    vcx.update(|win, cx| win.focus(&view.read(cx).input_focus_handle(cx), cx));
+    type_text(vcx, "patel2026foundation");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.update(|win, cx| win.focus(&view.read(cx).locator_focus_handle(cx), cx));
+    type_text(vcx, "99");
+    assert!(vcx.debug_bounds("integration-page-suggestion").is_none());
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some("99".to_owned())
+    );
+
+    // 2. Citation Manager sidebar: same never-auto-fill + click + Down/Enter + Escape behavior.
+    state.update(cx, |st, cx| {
+        st.open_dialog = None;
+        st.set_reader_tab_page_label(
+            seed_keys::ATT_LANCET_PDF,
+            seed_keys::ITEM_LANCET,
+            ReaderPageSuggestion::printed("327"),
+            cx,
+        );
+        st.set_edge_cite_sidebar_open(true, cx);
+    });
+    let st_side = state.clone();
+    let (sidebar, svcx) = cx.add_window_view(move |_, cx| EdgeCiteSidebarView::new(st_side, cx));
+    resize(svcx, EDGE_CITE_SIDEBAR_W, 720.);
+    svcx.update(|win, cx| win.focus(&sidebar.read(cx).input_focus_handle(cx), cx));
+    type_text(svcx, "patel2026foundation");
+    svcx.simulate_keystrokes("enter");
+    svcx.run_until_parked();
+    assert_eq!(
+        svcx.read(|cx| sidebar.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some(String::new())
+    );
+    assert!(svcx.debug_bounds("edge-cite-page-suggestion").is_some());
+    svcx.update(|win, cx| win.focus(&sidebar.read(cx).locator_focus_handle(cx), cx));
+    svcx.simulate_keystrokes("escape");
+    svcx.run_until_parked();
+    assert!(
+        svcx.read(|cx| state.read(cx).edge_cite_sidebar_open),
+        "first Escape in sidebar must dismiss only the suggestion"
+    );
+    assert!(svcx.debug_bounds("edge-cite-page-suggestion").is_none());
+
+    // Re-add fresh item after clearing chip, then accept via Down then Enter.
+    click(svcx, "edge-cite-chip-remove-0");
+    svcx.update(|win, cx| win.focus(&sidebar.read(cx).input_focus_handle(cx), cx));
+    type_text(svcx, "patel2026foundation");
+    svcx.simulate_keystrokes("enter");
+    svcx.run_until_parked();
+    assert!(svcx.debug_bounds("edge-cite-page-suggestion").is_some());
+    svcx.update(|win, cx| win.focus(&sidebar.read(cx).locator_focus_handle(cx), cx));
+    svcx.simulate_keystrokes("down enter");
+    svcx.run_until_parked();
+    assert_eq!(
+        svcx.read(|cx| sidebar.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some("327".to_owned())
+    );
+    assert!(
+        last(&copied).contains("327"),
+        "sidebar clipboard should include accepted page: {}",
+        last(&copied)
+    );
+    assert!(svcx.read(|cx| state.read(cx).edge_cite_sidebar_open));
+
+    // 3. Word / LibreOffice Add Citation (click takes suggestion) & Edit Citation (keeps existing page, no suggestion).
+    state.update(vcx, |st, cx| {
+        st.open_dialog = Some(ActiveDialog::IntegrationDialog(PendingIntegrationDialog {
+            id: "wp-add-1".into(),
+            secret: "sec".into(),
+            kind: "citation".into(),
+            payload: serde_json::json!({
+                "items": [],
+                "style": "apa"
+            }),
+        }));
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|win, cx| win.focus(&view.read(cx).input_focus_handle(cx), cx));
+    type_text(vcx, "patel2026foundation");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some(String::new())
+    );
+    click(vcx, "integration-page-suggestion");
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some("327".to_owned())
+    );
+
+    // Edit Citation with an existing locator keeps its page and offers NO suggestion over it.
+    state.update(vcx, |st, cx| {
+        st.open_dialog = Some(ActiveDialog::IntegrationDialog(PendingIntegrationDialog {
+            id: "wp-edit-1".into(),
+            secret: "sec".into(),
+            kind: "citation".into(),
+            payload: serde_json::json!({
+                "items": [{
+                    "key": seed_keys::ITEM_LANCET,
+                    "title": "Diagnostic accuracy of foundation models in multi-centre radiology workflows",
+                    "creators": "Patel, Vance",
+                    "year": "2026",
+                    "locator": "42",
+                    "label": "page"
+                }],
+                "style": "apa"
+            }),
+        }));
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).active_locator_for_test().map(str::to_owned)),
+        Some("42".to_owned())
+    );
+    assert!(
+        vcx.debug_bounds("integration-page-suggestion").is_none(),
+        "edited citation with an existing page must never show a page suggestion"
+    );
 }

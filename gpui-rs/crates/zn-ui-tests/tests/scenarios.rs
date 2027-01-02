@@ -1098,6 +1098,7 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         bytes: Arc::new(Vec::new()),
         is_demo: true,
         page_dims: vec![(612.0, 792.0); 2],
+        page_labels: Vec::new(),
         page_texts: vec![
             p0.iter()
                 .map(|w| w.text.as_str())
@@ -1171,6 +1172,7 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         bytes: Arc::new(Vec::new()),
         is_demo: true,
         page_dims: vec![(612.0, 792.0); 2],
+        page_labels: Vec::new(),
         page_texts: vec![
             stitch_p0
                 .iter()

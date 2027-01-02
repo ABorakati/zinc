@@ -1676,8 +1676,8 @@ pub struct ReaderView {
     /// Set while rendering when parts drawn earlier in the frame (toolbar, thumbnails) need
     /// another frame to catch up with what the page view worked out.
     pub(crate) redraw_after_render: bool,
-    /// Last `(item_key, page_label)` pushed to `AppState::set_reader_item_page_label`.
-    last_synced_page_label: Option<(String, String)>,
+    /// Last `(item_key, suggestion)` pushed to `AppState::set_reader_tab_page_label`.
+    last_synced_page_label: Option<(String, zn_ui_state::ReaderPageSuggestion)>,
 
     /// Read Aloud, while its bar is open.
     read_aloud: Option<read_aloud::ReadAloud>,
@@ -2743,6 +2743,7 @@ impl ReaderView {
                             hidden,
                             page_spaces,
                         );
+                        view.annotation_store.set_page_labels(doc.page_labels.clone());
 
                         let page_count = doc.page_count();
                         let saved_order = &view.pending_saved_order;
@@ -4012,9 +4013,30 @@ impl ReaderView {
         }
     }
 
-    fn current_page_label(&self) -> String {
-        // `PdfDocumentData` does not yet expose `/PageLabels`; match the toolbar's 1-based readout.
-        (self.current_page + 1).to_string()
+    fn current_page_suggestion(&self) -> zn_ui_state::ReaderPageSuggestion {
+        let raw_page = self.raw_page_index(self.current_page);
+        if let Some(label) = self
+            .doc
+            .as_deref()
+            .and_then(|doc| doc.printed_page_label(raw_page))
+        {
+            zn_ui_state::ReaderPageSuggestion::printed(label)
+        } else {
+            zn_ui_state::ReaderPageSuggestion::file_page((self.current_page + 1).to_string())
+        }
+    }
+
+    fn matches_current_page_suggestion(&self, synced: &zn_ui_state::ReaderPageSuggestion) -> bool {
+        let raw_page = self.raw_page_index(self.current_page);
+        if let Some(label) = self
+            .doc
+            .as_deref()
+            .and_then(|doc| doc.printed_page_label(raw_page))
+        {
+            synced.is_printed_label && synced.label == label
+        } else {
+            !synced.is_printed_label && synced.label.parse::<usize>().ok() == Some(self.current_page + 1)
+        }
     }
 
     fn sync_active_page_label(&mut self, cx: &mut Context<Self>) {
@@ -4025,17 +4047,18 @@ impl ReaderView {
         if item_key.is_empty() {
             return;
         }
-        let label = self.current_page_label();
+        let suggestion = self.current_page_suggestion();
         if self
             .last_synced_page_label
             .as_ref()
-            .is_some_and(|(k, l)| k == &item_key && l == &label)
+            .is_some_and(|(k, s)| k == &item_key && s == &suggestion)
         {
             return;
         }
-        self.last_synced_page_label = Some((item_key.clone(), label.clone()));
-        self.state.update(cx, |st, _| {
-            st.set_reader_item_page_label(&item_key, &label);
+        let att_key = self.attachment_key.clone();
+        self.last_synced_page_label = Some((item_key.clone(), suggestion.clone()));
+        self.state.update(cx, |st, cx| {
+            st.set_reader_tab_page_label(&att_key, &item_key, suggestion, cx);
         });
     }
 
@@ -5142,6 +5165,10 @@ impl ReaderView {
                             view.clear_all_caches_for_document_reload();
                             view.annotation_store
                                 .repage(&mapping, spaces, &mut view.annotations);
+                            if let Some(ref loaded) = view.doc {
+                                view.annotation_store
+                                    .set_page_labels(loaded.page_labels.clone());
+                            }
                             view.save_annotations(cx);
                             view.sync_active_page_label(cx);
                             if !view.find_query.trim().is_empty() {
@@ -6046,13 +6073,28 @@ impl ReaderView {
         cx.notify();
     }
 
-    fn cite_quote_from_reader(&mut self, quote: &str, page_index: usize, cx: &mut Context<Self>) {
+    fn cite_quote_from_reader(
+        &mut self,
+        quote: &str,
+        page_index: usize,
+        annotation_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = quote.trim();
         if trimmed.is_empty() {
             return;
         }
         let item_key = self.parent_item_key(cx);
-        let page_label = Some((page_index + 1).to_string());
+        let page_label = annotation_id
+            .and_then(|id| self.annotation_store.stored_page_label(id))
+            .or_else(|| {
+                Some(
+                    self.doc
+                        .as_deref()
+                        .map(|doc| doc.page_label_or_number(page_index))
+                        .unwrap_or_else(|| (page_index + 1).to_string()),
+                )
+            });
         self.state.update(cx, |st, cx| {
             st.cite_quote_in_word(&item_key, trimmed, page_label, cx);
         });
@@ -6380,7 +6422,16 @@ impl ReaderView {
         }
         let count = annotations.len();
         let parent_item_key = self.parent_item_key(cx);
-        let note_html = crate::annotation_model::notes_html(&annotations);
+        let page_labels: &[Option<String>] = self
+            .doc
+            .as_deref()
+            .map_or(&[], |doc| doc.page_labels.as_slice());
+        let stored_labels = self.annotation_store.stored_page_labels(ids);
+        let note_html = crate::annotation_model::notes_html_with_labels(
+            &annotations,
+            page_labels,
+            &stored_labels,
+        );
         self.state.update(cx, |state, cx| {
             match state.create_reader_annotation_note(&parent_item_key, &note_html, cx) {
                 Ok(()) => state.toast(
@@ -9712,7 +9763,7 @@ impl ReaderView {
                         .hover(move |s| s.bg(cite_hover_bg))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.cite_quote_from_reader(&cite_quote, cite_page_idx, cx);
+                            this.cite_quote_from_reader(&cite_quote, cite_page_idx, None, cx);
                         }))
                         .child(icon("quote", 12., theme.primary_deep))
                         .child(
@@ -10480,11 +10531,10 @@ impl Render for ReaderView {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
         if self.doc.is_some() && !self.attachment_key.is_empty() {
-            let next_label = self.current_page_label();
             let needs_sync = self
                 .last_synced_page_label
                 .as_ref()
-                .is_none_or(|(_, l)| l != &next_label);
+                .is_none_or(|(_, s)| !self.matches_current_page_suggestion(s));
             if needs_sync {
                 cx.on_next_frame(window, |this, _, cx| {
                     this.sync_active_page_label(cx);
@@ -12488,6 +12538,7 @@ mod evidence_jump_tests {
             bytes: Arc::new(Vec::new()),
             is_demo: true,
             page_dims: vec![(612.0, 792.0)],
+            page_labels: Vec::new(),
             page_words: vec![words],
             page_texts: vec!["Repeated phrase appears here.".to_owned()],
             outline: Vec::new(),

@@ -1502,6 +1502,11 @@ fn wire_main_window(
     app_state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
     let _ = window.update(cx, |_view, window, cx| {
         let state = app_state.clone();
+        if window.is_window_active() {
+            state.update(cx, |s, cx| s.note_window_activated(cx));
+        } else {
+            state.update(cx, |s, cx| s.sync_reader_page_registry(cx));
+        }
         zn_wasm_runtime::set_app_in_focus(window.is_window_active());
         cx.observe_window_activation(window, move |_, window, cx| {
             // Later, because the window that takes over may not be active yet.
@@ -1515,7 +1520,10 @@ fn wire_main_window(
             });
             if window.is_window_active() {
                 let open = open_main_window_count(cx);
-                state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
+                state.update(cx, |s, cx| {
+                    s.set_main_windows(open, Some(false));
+                    s.note_window_activated(cx);
+                });
             }
         })
         .detach();
@@ -1537,6 +1545,7 @@ fn wire_main_window(
                 if !is_last_main_window
                     && !quit_flag_close.load(std::sync::atomic::Ordering::SeqCst)
                 {
+                    state_close.update(cx, |st, cx| st.unregister_reader_window(cx));
                     return true;
                 }
 

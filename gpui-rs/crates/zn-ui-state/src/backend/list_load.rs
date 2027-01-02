@@ -1788,6 +1788,7 @@ impl AppState {
         self.selected_views.clear();
         self.view = view;
         self.active_tab = ActiveTab::Library;
+        self.sync_reader_page_registry(cx);
         if matches!(self.view, LibraryView::Duplicates) {
             self.ensure_duplicates_loaded_async(cx);
         }
@@ -1843,6 +1844,7 @@ impl AppState {
         self.selected_views.clear();
         self.view = view;
         self.active_tab = ActiveTab::Library;
+        self.sync_reader_page_registry(cx);
         self.tag_filter.clear();
         self.filter_query.clear();
         self.active_advanced_search = None;

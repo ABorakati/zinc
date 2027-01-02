@@ -1,6 +1,222 @@
 //! Tab strip, split panes, reader/note/new/library tabs, pinning, and closed-tab history.
 
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
 use super::*;
+
+static NEXT_READER_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_reader_window_id() -> u64 {
+    NEXT_READER_WINDOW_ID.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+/// Page shown in an open reader tab: either a printed page label from the PDF's
+/// `/PageLabels` or the 1-based page number of the PDF file itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderPageSuggestion {
+    pub label: String,
+    pub is_printed_label: bool,
+}
+
+impl ReaderPageSuggestion {
+    pub fn printed(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            is_printed_label: true,
+        }
+    }
+
+    pub fn file_page(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            is_printed_label: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WindowReaderPages {
+    last_active_seq: u64,
+    active_reader_tab: Option<String>,
+    split_other_reader_tab: Option<String>,
+    tabs: HashMap<String, (String, ReaderPageSuggestion, u64)>,
+    by_item: HashMap<String, (ReaderPageSuggestion, u64)>,
+}
+
+/// Process-wide registry of open reader pages across all main windows, ranked by
+/// active tab / active split half / last used window.
+#[derive(Default)]
+pub struct OpenReaderPageRegistry {
+    next_seq: u64,
+    windows: HashMap<u64, WindowReaderPages>,
+}
+
+impl gpui::Global for OpenReaderPageRegistry {}
+
+struct RankedPageCandidate {
+    tier: u8,
+    window_seq: u64,
+    tab_seq: u64,
+    suggestion: ReaderPageSuggestion,
+}
+
+impl RankedPageCandidate {
+    fn beats(&self, other: &Self) -> bool {
+        self.tier < other.tier
+            || (self.tier == other.tier
+                && (self.window_seq > other.window_seq
+                    || (self.window_seq == other.window_seq && self.tab_seq > other.tab_seq)))
+    }
+}
+
+impl WindowReaderPages {
+    fn active_and_split_reader_tabs(state: &AppState) -> (Option<&str>, Option<&str>) {
+        let (active_tab, other_split_tab) = if let Some(ref split) = state.tab_split {
+            match split.focused {
+                SplitTabPane::Primary => (&split.primary, Some(&split.secondary)),
+                SplitTabPane::Secondary => (&split.secondary, Some(&split.primary)),
+            }
+        } else {
+            (&state.active_tab, None)
+        };
+        let active_reader_tab = match active_tab {
+            ActiveTab::Reader(id) => Some(id.as_str()),
+            _ => None,
+        };
+        let split_other_reader_tab = match other_split_tab {
+            Some(ActiveTab::Reader(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        (active_reader_tab, split_other_reader_tab)
+    }
+
+    fn snapshot_from(state: &AppState, last_active_seq: u64) -> Self {
+        let (active_reader_tab, split_other_reader_tab) = Self::active_and_split_reader_tabs(state);
+        let active_reader_tab = active_reader_tab.map(str::to_owned);
+        let split_other_reader_tab = split_other_reader_tab.map(str::to_owned);
+        let mut tabs = HashMap::new();
+        for (att_key, entry) in &state.reader_tab_pages {
+            if state.reader_tabs.iter().any(|t| t.id == *att_key) {
+                tabs.insert(att_key.clone(), entry.clone());
+            }
+        }
+        let mut by_item = state.reader_item_page_suggestions.clone();
+        for (item_key, label) in &state.reader_tab_page_labels {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                by_item
+                    .entry(item_key.clone())
+                    .or_insert_with(|| (ReaderPageSuggestion::file_page(trimmed), 0));
+            }
+        }
+        Self {
+            last_active_seq,
+            active_reader_tab,
+            split_other_reader_tab,
+            tabs,
+            by_item,
+        }
+    }
+
+    /// Resolve the winning candidate directly from `state` without cloning its maps per frame.
+    fn best_for_item_in_state(
+        state: &AppState,
+        last_active_seq: u64,
+        item_key: &str,
+    ) -> Option<RankedPageCandidate> {
+        let (active_reader_tab, split_other_reader_tab) = Self::active_and_split_reader_tabs(state);
+        let mut best: Option<RankedPageCandidate> = None;
+        let mut consider = |tier: u8, tab_seq: u64, label: &str, is_printed_label: bool| {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let cand = RankedPageCandidate {
+                tier,
+                window_seq: last_active_seq,
+                tab_seq,
+                suggestion: ReaderPageSuggestion {
+                    label: trimmed.to_owned(),
+                    is_printed_label,
+                },
+            };
+            if best.as_ref().is_none_or(|cur| cand.beats(cur)) {
+                best = Some(cand);
+            }
+        };
+
+        let is_open_tab = |att_key: &str| state.reader_tabs.iter().any(|t| t.id == att_key);
+        if let Some(active_att) = active_reader_tab
+            && is_open_tab(active_att)
+            && let Some((k, sug, seq)) = state.reader_tab_pages.get(active_att)
+            && k == item_key
+        {
+            consider(0, *seq, &sug.label, sug.is_printed_label);
+        }
+        if let Some(other_att) = split_other_reader_tab
+            && is_open_tab(other_att)
+            && let Some((k, sug, seq)) = state.reader_tab_pages.get(other_att)
+            && k == item_key
+        {
+            consider(1, *seq, &sug.label, sug.is_printed_label);
+        }
+        for (att_key, (k, sug, seq)) in &state.reader_tab_pages {
+            if k == item_key && is_open_tab(att_key) {
+                consider(2, *seq, &sug.label, sug.is_printed_label);
+            }
+        }
+        if let Some((sug, seq)) = state.reader_item_page_suggestions.get(item_key) {
+            consider(3, *seq, &sug.label, sug.is_printed_label);
+        } else if let Some(label) = state.reader_tab_page_labels.get(item_key) {
+            consider(3, 0, label, false);
+        }
+        best
+    }
+
+    fn best_for_item(&self, item_key: &str) -> Option<RankedPageCandidate> {
+        let mut best: Option<RankedPageCandidate> = None;
+        let mut consider = |tier: u8, tab_seq: u64, suggestion: &ReaderPageSuggestion| {
+            let trimmed = suggestion.label.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let cand = RankedPageCandidate {
+                tier,
+                window_seq: self.last_active_seq,
+                tab_seq,
+                suggestion: ReaderPageSuggestion {
+                    label: trimmed.to_owned(),
+                    is_printed_label: suggestion.is_printed_label,
+                },
+            };
+            if best.as_ref().is_none_or(|cur| cand.beats(cur)) {
+                best = Some(cand);
+            }
+        };
+
+        if let Some(ref active_att) = self.active_reader_tab
+            && let Some((k, sug, seq)) = self.tabs.get(active_att)
+            && k == item_key
+        {
+            consider(0, *seq, sug);
+        }
+        if let Some(ref other_att) = self.split_other_reader_tab
+            && let Some((k, sug, seq)) = self.tabs.get(other_att)
+            && k == item_key
+        {
+            consider(1, *seq, sug);
+        }
+        for (k, sug, seq) in self.tabs.values() {
+            if k == item_key {
+                consider(2, *seq, sug);
+            }
+        }
+        if let Some((sug, seq)) = self.by_item.get(item_key) {
+            consider(3, *seq, sug);
+        }
+        best
+    }
+}
 
 /// Internal sequence counters for newly created tabs.
 pub(super) struct TabsRuntimeState {
@@ -76,6 +292,7 @@ impl AppState {
         zn_ui_theme::ensure_font_family_loaded(cx, "Source Serif 4");
         if self.reader_tabs.iter().any(|t| t.id == att_key) {
             self.route_activated_tab_in_split(&ActiveTab::Reader(att_key.to_owned()));
+            self.sync_reader_page_registry(cx);
             cx.notify();
             return;
         }
@@ -107,6 +324,7 @@ impl AppState {
             self.tab_strip_order.push(tab_ref.clone());
         }
         self.route_activated_tab_in_split(&tab_ref);
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 
@@ -256,11 +474,16 @@ impl AppState {
                 library_info: None,
             });
             self.reader_tabs.retain(|t| t.id != att_key);
+            self.reader_tab_pages.remove(att_key);
             if !self.reader_tabs.iter().any(|t| t.item_key == parent_key) {
                 self.reader_tab_page_labels.remove(&parent_key);
+                self.reader_item_page_suggestions.remove(&parent_key);
+            } else {
+                self.refresh_legacy_page_label_for_item(&parent_key);
             }
         } else {
             self.reader_tabs.retain(|t| t.id != att_key);
+            self.reader_tab_pages.remove(att_key);
         }
         self.pinned_tabs.remove(&closed);
         self.tab_strip_order
@@ -268,6 +491,7 @@ impl AppState {
         if !self.reconcile_tab_split_after_close(&closed) && was_active {
             self.active_tab = ActiveTab::Library;
         }
+        self.sync_reader_page_registry(cx);
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_plugin_reader_state();
         cx.notify();
@@ -414,6 +638,7 @@ impl AppState {
     pub fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
         self.take_chat_as_tab(&tab);
         self.route_activated_tab_in_split(&tab);
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 
@@ -425,6 +650,7 @@ impl AppState {
                 SplitTabPane::Primary => split.primary.clone(),
                 SplitTabPane::Secondary => split.secondary.clone(),
             };
+            self.sync_reader_page_registry(cx);
             cx.notify();
         }
     }
@@ -452,6 +678,7 @@ impl AppState {
                 ratio,
             });
             self.active_tab = comp;
+            self.sync_reader_page_registry(cx);
             cx.notify();
             return;
         }
@@ -489,6 +716,7 @@ impl AppState {
             ratio: 0.5,
         });
         self.active_tab = secondary;
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 
@@ -514,6 +742,7 @@ impl AppState {
                 SplitTabPane::Primary => SplitTabPane::Secondary,
                 SplitTabPane::Secondary => SplitTabPane::Primary,
             };
+            self.sync_reader_page_registry(cx);
             cx.notify();
         }
     }
@@ -525,6 +754,7 @@ impl AppState {
                 SplitTabPane::Primary => split.primary,
                 SplitTabPane::Secondary => split.secondary,
             };
+            self.sync_reader_page_registry(cx);
             cx.notify();
         }
     }
@@ -536,6 +766,7 @@ impl AppState {
                 SplitTabPane::Primary => split.secondary,
                 SplitTabPane::Secondary => split.primary,
             };
+            self.sync_reader_page_registry(cx);
             cx.notify();
         }
     }
@@ -606,6 +837,7 @@ impl AppState {
         let tab = ActiveTab::NewTab(id.clone());
         self.tab_strip_order.push(tab.clone());
         self.route_activated_tab_in_split(&tab);
+        self.sync_reader_page_registry(cx);
         cx.notify();
         id
     }
@@ -629,6 +861,7 @@ impl AppState {
         if !self.reconcile_tab_split_after_close(&closed) && was_active {
             self.active_tab = ActiveTab::Library;
         }
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 
@@ -661,6 +894,7 @@ impl AppState {
                 self.replace_tab_in_split(&old_nt, &tab);
             }
             self.route_activated_tab_in_split(&tab);
+            self.sync_reader_page_registry(cx);
             cx.notify();
             return;
         }
@@ -682,6 +916,7 @@ impl AppState {
             self.tab_strip_order.push(tab.clone());
         }
         self.route_activated_tab_in_split(&tab);
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 
@@ -718,6 +953,7 @@ impl AppState {
         if !self.reconcile_tab_split_after_close(&closed) && was_active {
             self.active_tab = ActiveTab::Library;
         }
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 
@@ -803,6 +1039,7 @@ impl AppState {
             self.tab_split = prev_split;
             self.replace_tab_in_split(&old_nt, &new_tab);
             self.route_activated_tab_in_split(&new_tab);
+            self.sync_reader_page_registry(cx);
             cx.notify();
         }
     }
@@ -825,6 +1062,7 @@ impl AppState {
             self.tab_strip_order.push(ActiveTab::Settings);
         }
         self.route_activated_tab_in_split(&ActiveTab::Settings);
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 
@@ -845,6 +1083,7 @@ impl AppState {
         if !self.reconcile_tab_split_after_close(&ActiveTab::Settings) && was_active {
             self.active_tab = ActiveTab::Library;
         }
+        self.sync_reader_page_registry(cx);
         cx.notify();
     }
 
@@ -880,6 +1119,7 @@ impl AppState {
                     }
                     self.sync_tab_strip_order();
                     self.route_activated_tab_in_split(&tab);
+                    self.sync_reader_page_registry(cx);
                     cx.notify();
                     return true;
                 }
@@ -890,6 +1130,7 @@ impl AppState {
                     .any(|t| ActiveTab::Reader(t.id.clone()) == tab)
                 {
                     self.route_activated_tab_in_split(&tab);
+                    self.sync_reader_page_registry(cx);
                     cx.notify();
                     return true;
                 }
@@ -903,6 +1144,7 @@ impl AppState {
                     }
                     self.sync_tab_strip_order();
                     self.route_activated_tab_in_split(&tab);
+                    self.sync_reader_page_registry(cx);
                     cx.notify();
                     return true;
                 }
@@ -913,6 +1155,7 @@ impl AppState {
                     .any(|t| ActiveTab::Note(t.id.clone()) == tab)
                 {
                     self.route_activated_tab_in_split(&tab);
+                    self.sync_reader_page_registry(cx);
                     cx.notify();
                     return true;
                 }
@@ -925,6 +1168,7 @@ impl AppState {
                 let tab = ActiveTab::NewTab(id);
                 self.sync_tab_strip_order();
                 self.route_activated_tab_in_split(&tab);
+                self.sync_reader_page_registry(cx);
                 cx.notify();
                 true
             }
@@ -943,6 +1187,7 @@ impl AppState {
                     true
                 } else {
                     self.route_activated_tab_in_split(&ActiveTab::Library);
+                    self.sync_reader_page_registry(cx);
                     cx.notify();
                     true
                 }
@@ -1062,9 +1307,126 @@ impl AppState {
             None => {
                 self.active_library_tab_id = None;
                 self.route_activated_tab_in_split(&ActiveTab::Library);
+                self.sync_reader_page_registry(cx);
                 cx.notify();
             }
         }
+    }
+
+    fn refresh_legacy_page_label_for_item(&mut self, item_key: &str) {
+        let key = item_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        // Clear any stale legacy entry before recomputing so best_for_item_in_state
+        // cannot read back a closed tab's old label through reader_tab_page_labels.
+        self.reader_tab_page_labels.remove(key);
+        if let Some(best) = WindowReaderPages::best_for_item_in_state(self, 0, key) {
+            self.reader_tab_page_labels
+                .insert(key.to_owned(), best.suggestion.label);
+        }
+    }
+
+    /// Sync this window's open reader tabs, active tab, and split state into the global
+    /// cross-window registry without changing window activation order (unless registering
+    /// for the first time).
+    pub fn sync_reader_page_registry(&self, cx: &mut Context<Self>) {
+        if let Some(existing) = cx
+            .try_global::<OpenReaderPageRegistry>()
+            .and_then(|reg| reg.windows.get(&self.reader_window_id))
+            && existing.last_active_seq > 0
+        {
+            let snap = WindowReaderPages::snapshot_from(self, existing.last_active_seq);
+            if *existing == snap {
+                return;
+            }
+            cx.global_mut::<OpenReaderPageRegistry>()
+                .windows
+                .insert(self.reader_window_id, snap);
+            return;
+        }
+        let reg = cx.default_global::<OpenReaderPageRegistry>();
+        reg.next_seq = reg.next_seq.saturating_add(1);
+        let seq = reg.next_seq;
+        let snap = WindowReaderPages::snapshot_from(self, seq);
+        reg.windows.insert(self.reader_window_id, snap);
+    }
+
+    /// Record that this main window became the active/focused window so its open readers
+    /// take priority over older windows when suggesting a citation page.
+    pub fn note_window_activated(&mut self, cx: &mut Context<Self>) {
+        let reg = cx.default_global::<OpenReaderPageRegistry>();
+        reg.next_seq = reg.next_seq.saturating_add(1);
+        let seq = reg.next_seq;
+        let snap = WindowReaderPages::snapshot_from(self, seq);
+        reg.windows.insert(self.reader_window_id, snap);
+    }
+
+    /// Remove this window from the global open-reader registry when the window closes.
+    pub fn unregister_reader_window(&mut self, cx: &mut Context<Self>) {
+        if cx.try_global::<OpenReaderPageRegistry>().is_some() {
+            cx.global_mut::<OpenReaderPageRegistry>()
+                .windows
+                .remove(&self.reader_window_id);
+        }
+    }
+
+    /// Record the current display page suggestion for a specific reader attachment tab.
+    pub fn set_reader_tab_page_label(
+        &mut self,
+        att_key: &str,
+        item_key: &str,
+        suggestion: ReaderPageSuggestion,
+        cx: &mut Context<Self>,
+    ) {
+        let att = att_key.trim();
+        let key = item_key.trim();
+        if att.is_empty() || key.is_empty() {
+            return;
+        }
+        let label = suggestion.label.trim();
+        if label.is_empty() {
+            self.reader_tab_pages.remove(att);
+        } else {
+            self.reader_page_seq = self.reader_page_seq.saturating_add(1);
+            let cleaned = ReaderPageSuggestion {
+                label: label.to_owned(),
+                is_printed_label: suggestion.is_printed_label,
+            };
+            self.reader_tab_pages
+                .insert(att.to_owned(), (key.to_owned(), cleaned, self.reader_page_seq));
+        }
+        self.refresh_legacy_page_label_for_item(key);
+        self.sync_reader_page_registry(cx);
+    }
+
+    /// Record the current display page suggestion by parent item key (without a specific tab id).
+    pub fn set_reader_item_page_suggestion(
+        &mut self,
+        item_key: &str,
+        suggestion: ReaderPageSuggestion,
+        cx: &mut Context<Self>,
+    ) {
+        let key = item_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let label = suggestion.label.trim();
+        if label.is_empty() {
+            self.reader_item_page_suggestions.remove(key);
+            self.reader_tab_page_labels.remove(key);
+        } else {
+            self.reader_page_seq = self.reader_page_seq.saturating_add(1);
+            let cleaned = ReaderPageSuggestion {
+                label: label.to_owned(),
+                is_printed_label: suggestion.is_printed_label,
+            };
+            self.reader_tab_page_labels
+                .insert(key.to_owned(), cleaned.label.clone());
+            self.reader_item_page_suggestions
+                .insert(key.to_owned(), (cleaned, self.reader_page_seq));
+        }
+        self.sync_reader_page_registry(cx);
     }
 
     /// Record the current display page label for a reader tab's parent item key.
@@ -1076,14 +1438,80 @@ impl AppState {
         }
         if label.is_empty() {
             self.reader_tab_page_labels.remove(key);
+            self.reader_item_page_suggestions.remove(key);
         } else {
+            self.reader_page_seq = self.reader_page_seq.saturating_add(1);
             self.reader_tab_page_labels
                 .insert(key.to_owned(), label.to_owned());
+            self.reader_item_page_suggestions.insert(
+                key.to_owned(),
+                (ReaderPageSuggestion::file_page(label), self.reader_page_seq),
+            );
         }
+    }
+
+    /// Return the winning open reader page suggestion for `item_key` within this window.
+    pub fn open_reader_page_suggestion_for_item(
+        &self,
+        item_key: &str,
+    ) -> Option<ReaderPageSuggestion> {
+        let key = item_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        WindowReaderPages::best_for_item_in_state(self, 0, key).map(|c| c.suggestion)
+    }
+
+    /// Resolve the winning open reader page suggestion for `item_key` across all open main
+    /// windows: active reader / active half of a split first, then visible split companion,
+    /// then background reader tabs, breaking ties by last used window.
+    pub fn resolve_open_reader_page_for_item(
+        &self,
+        item_key: &str,
+        cx: &gpui::App,
+    ) -> Option<ReaderPageSuggestion> {
+        let key = item_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let reg = cx.try_global::<OpenReaderPageRegistry>();
+        let self_seq = reg
+            .and_then(|r| r.windows.get(&self.reader_window_id))
+            .map_or(0, |w| w.last_active_seq);
+        let mut best = WindowReaderPages::best_for_item_in_state(self, self_seq, key);
+        if let Some(reg) = reg {
+            for (&win_id, win) in &reg.windows {
+                if win_id == self.reader_window_id {
+                    continue;
+                }
+                if let Some(cand) = win.best_for_item(key)
+                    && best.as_ref().is_none_or(|cur| cand.beats(cur))
+                {
+                    best = Some(cand);
+                }
+            }
+        }
+        best.map(|c| c.suggestion)
+    }
+
+    /// Return the current display page label for a specific reader attachment tab, falling back
+    /// to any open reader tab matching `item_key`.
+    pub fn open_reader_page_label_for_tab(
+        &self,
+        att_key: &str,
+        item_key: &str,
+    ) -> Option<String> {
+        if let Some((_, sug, _)) = self.reader_tab_pages.get(att_key.trim())
+            && !sug.label.trim().is_empty()
+        {
+            return Some(sug.label.clone());
+        }
+        self.open_reader_page_label_for_item(item_key)
     }
 
     /// Return the current display page label if an open reader tab matches `item_key`.
     pub fn open_reader_page_label_for_item(&self, item_key: &str) -> Option<String> {
-        self.reader_tab_page_labels.get(item_key.trim()).cloned()
+        self.open_reader_page_suggestion_for_item(item_key)
+            .map(|s| s.label)
     }
 }

@@ -1841,6 +1841,7 @@ impl ReaderView {
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
         let page_idx = ann.page_index;
+        let ann_id = ann.id.clone();
         let is_area = is_area_annotation(&ann.annotation_type);
         let ai_chat_enabled = self.state.read(cx).ai_chat.enabled;
         let card = render_annotation_popup(
@@ -1888,7 +1889,7 @@ impl ReaderView {
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         cite_entity.update(cx, |this, cx| {
-                            this.cite_quote_from_reader(&quote, page_idx, cx);
+                            this.cite_quote_from_reader(&quote, page_idx, Some(&ann_id), cx);
                         });
                     })
                     .child(icon("quote", 11.5, theme.primary_deep))

@@ -23,6 +23,8 @@ use crate::pdf_engine::ReaderAnnotation;
 struct StoreState {
     /// How each page's stored coordinates map to the page as shown.
     pages: Vec<PageSpace>,
+    /// Printed page labels from the PDF's `/PageLabels`, indexed by raw page.
+    page_labels: Vec<Option<String>>,
     /// The library's rows.
     stored: HashMap<String, Value>,
     /// Stored rows the reader could not turn into an annotation (a newer schema, a bad page
@@ -238,7 +240,7 @@ impl StoreState {
             .map(|(row, _)| row)
             .or_else(|| self.stored.get(id))
             .or_else(|| self.embedded.get(id));
-        annotation_model::to_storage(annotation, old, &self.pages)
+        annotation_model::to_storage_with_labels(annotation, old, &self.pages, &self.page_labels)
     }
 
     /// Diff the annotations on screen against the baseline and the unsaved changes, and return
@@ -446,6 +448,51 @@ impl AnnotationStore {
     ) -> Vec<ReaderAnnotation> {
         self.lock()
             .load(pdf_annotations, stored_annotations, hidden, pages)
+    }
+
+    /// Record the document's printed `/PageLabels` so newly created annotations store
+    /// the printed page label rather than the raw 1-based file page number.
+    pub(crate) fn set_page_labels(&self, page_labels: Vec<Option<String>>) {
+        self.lock().page_labels = page_labels;
+    }
+
+    /// Return the stored `pageLabel` for `id`, if one exists in pending, stored, or embedded rows.
+    pub(crate) fn stored_page_label(&self, id: &str) -> Option<String> {
+        let guard = self.lock();
+        let row = guard
+            .pending_upserts
+            .get(id)
+            .map(|(row, _)| row)
+            .or_else(|| guard.stored.get(id))
+            .or_else(|| guard.embedded.get(id))?;
+        row.get("pageLabel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Return stored `pageLabel` values for every id in `ids` that has one.
+    pub(crate) fn stored_page_labels(&self, ids: &[String]) -> HashMap<String, String> {
+        let guard = self.lock();
+        let mut out = HashMap::new();
+        for id in ids {
+            let row = guard
+                .pending_upserts
+                .get(id)
+                .map(|(row, _)| row)
+                .or_else(|| guard.stored.get(id))
+                .or_else(|| guard.embedded.get(id));
+            if let Some(label) = row
+                .and_then(|r| r.get("pageLabel"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(id.clone(), label.to_owned());
+            }
+        }
+        out
     }
 
     /// See [`StoreState::merge_embedded`]. `library_id` names the library key for a file's
@@ -779,5 +826,34 @@ mod tests {
         store.lock().commit(&plan);
         shown[0].comment = "mine".to_owned();
         assert!(!store.lock().reconcile(&shown).expect("an edit").pages_moved);
+    }
+
+    #[test]
+    fn set_page_labels_populates_new_highlights_without_overwriting_stored_labels() {
+        let mut existing = zotero_row("EXIST001");
+        existing["pageLabel"] = json!("327");
+        let (store, mut shown) = open(&[existing], &[]);
+        store.set_page_labels(vec![Some("ii".to_owned()), Some("iii".to_owned())]);
+
+        // Editing an existing highlight keeps its custom stored pageLabel ("327").
+        shown[0].comment = "updated comment".to_owned();
+        // Adding a new highlight on page 0 picks up the PDF's printed pageLabel ("ii").
+        shown.push(highlight("FRESH001"));
+
+        let plan = store.lock().reconcile(&shown).expect("both changes saved");
+        let exist_row = plan
+            .upserts
+            .iter()
+            .find(|r| r["id"] == "EXIST001")
+            .expect("existing highlight upserted");
+        let fresh_row = plan
+            .upserts
+            .iter()
+            .find(|r| r["id"] == "FRESH001")
+            .expect("new highlight upserted");
+        assert_eq!(exist_row["pageLabel"], "327");
+        assert_eq!(fresh_row["pageLabel"], "ii");
+        assert_eq!(store.stored_page_label("EXIST001").as_deref(), Some("327"));
+        assert_eq!(store.stored_page_label("FRESH001").as_deref(), Some("ii"));
     }
 }

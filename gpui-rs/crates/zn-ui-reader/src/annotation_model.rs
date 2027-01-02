@@ -4,6 +4,8 @@
 //! `/Rotate`). The reader works in fractions of the page as it is shown (cropped and rotated,
 //! from the top left). [`PageSpace`] is the one place that converts between the two.
 
+use std::collections::HashMap;
+
 use hayro::kurbo::{Affine, Point};
 use serde_json::{Map, Value, json};
 use zn_base::annotation::{retag, tag_names};
@@ -199,10 +201,23 @@ pub(crate) fn from_storage(value: &Value, pages: &[PageSpace]) -> Option<ReaderA
 ///
 /// The stored position and sort index are replaced only when the reader changed the geometry,
 /// and a stored page label is never replaced.
+#[cfg(test)]
 pub(crate) fn to_storage(
     annotation: &ReaderAnnotation,
     old: Option<&Value>,
     pages: &[PageSpace],
+) -> Value {
+    to_storage_with_labels(annotation, old, pages, &[])
+}
+
+/// Like [`to_storage`], using the PDF's printed `/PageLabels` entry for new annotations when
+/// available before falling back to the 1-based file page number. An existing stored
+/// `pageLabel` is never overwritten.
+pub(crate) fn to_storage_with_labels(
+    annotation: &ReaderAnnotation,
+    old: Option<&Value>,
+    pages: &[PageSpace],
+    page_labels: &[Option<String>],
 ) -> Value {
     let mut data = old
         .and_then(Value::as_object)
@@ -266,8 +281,17 @@ pub(crate) fn to_storage(
         data.insert("sortIndex".into(), sort_index());
     }
     data.entry("sortIndex").or_insert_with(sort_index);
+    let default_page_label = || {
+        page_labels
+            .get(annotation.page_index)
+            .and_then(Option::as_deref)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| (annotation.page_index + 1).to_string())
+    };
     data.entry("pageLabel")
-        .or_insert_with(|| json!((annotation.page_index + 1).to_string()));
+        .or_insert_with(|| json!(default_page_label()));
     Value::Object(data)
 }
 const DEFAULT_ANNOTATION_COLOR: &str = "#ffd400";
@@ -286,6 +310,16 @@ pub fn sanitize_annotation_hex_color(raw: &str) -> &str {
 
 /// Render Zotero's child-note format for an explicit "Add note from annotations" action.
 pub fn notes_html(annotations: &[ReaderAnnotation]) -> String {
+    notes_html_with_labels(annotations, &[], &HashMap::new())
+}
+
+/// Like [`notes_html`], preferring each annotation's stored `pageLabel` over PDF `/PageLabels`
+/// and falling back to the 1-based file page number.
+pub(crate) fn notes_html_with_labels(
+    annotations: &[ReaderAnnotation],
+    page_labels: &[Option<String>],
+    stored_labels: &HashMap<String, String>,
+) -> String {
     let mut ordered: Vec<&ReaderAnnotation> = annotations.iter().collect();
     ordered.sort_by(|left, right| {
         left.page_index.cmp(&right.page_index).then_with(|| {
@@ -297,7 +331,21 @@ pub fn notes_html(annotations: &[ReaderAnnotation]) -> String {
     });
     let mut parts = String::from("<h1>Annotations</h1>");
     for annotation in ordered {
-        let page = format!(" <span>(p. {})</span>", annotation.page_index + 1);
+        let label = stored_labels
+            .get(&annotation.id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                page_labels
+                    .get(annotation.page_index)
+                    .and_then(Option::as_deref)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(escape_html)
+            .unwrap_or_else(|| (annotation.page_index + 1).to_string());
+        let page = format!(" <span>(p. {label})</span>");
         if matches!(
             annotation.annotation_type.as_str(),
             "highlight" | "underline"
@@ -414,5 +462,37 @@ mod tests {
         assert!(evil.contains("style=\"background-color: #ffd40080\""));
         assert!(!evil.contains("background-image"));
         assert!(!evil.contains("evil"));
+    }
+
+    #[test]
+    fn new_annotation_and_notes_html_use_pdf_printed_page_labels() {
+        let mut ann = sample_highlight("#ffd400");
+        ann.page_index = 1;
+        let labels = vec![Some("Cover".to_owned()), Some("iv".to_owned()), None];
+
+        let created = to_storage_with_labels(&ann, None, &[], &labels);
+        assert_eq!(created["pageLabel"], "iv");
+
+        // An existing stored pageLabel is never overwritten on edit.
+        let edited = to_storage_with_labels(&ann, Some(&json!({ "pageLabel": "327" })), &[], &labels);
+        assert_eq!(edited["pageLabel"], "327");
+
+        // Pages without a printed label fall back to the 1-based file page number.
+        ann.page_index = 2;
+        let fallback = to_storage_with_labels(&ann, None, &[], &labels);
+        assert_eq!(fallback["pageLabel"], "3");
+
+        ann.page_index = 1;
+        let html = notes_html_with_labels(&[ann.clone()], &labels, &HashMap::new());
+        assert!(html.contains("(p. iv)"), "expected printed page label: {html}");
+
+        // A stored custom pageLabel takes precedence over the document's /PageLabels.
+        let mut stored = HashMap::new();
+        stored.insert(ann.id.clone(), "327".to_owned());
+        let html_stored = notes_html_with_labels(&[ann], &labels, &stored);
+        assert!(
+            html_stored.contains("(p. 327)"),
+            "expected stored pageLabel to win: {html_stored}"
+        );
     }
 }

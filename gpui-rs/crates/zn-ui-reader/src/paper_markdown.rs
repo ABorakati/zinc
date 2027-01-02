@@ -1670,6 +1670,7 @@ mod tests {
             bytes: Arc::new(Vec::new()),
             is_demo: true,
             page_dims,
+            page_labels: Vec::new(),
             page_words,
             page_texts,
             outline: Vec::new(),
