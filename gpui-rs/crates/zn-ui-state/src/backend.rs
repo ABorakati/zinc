@@ -892,6 +892,8 @@ pub(super) struct ServicesRuntimeState {
     pub(super) oauth_listener: Option<OAuthCallbackHandle>,
     pub(super) connector_probe_started: bool,
     pub(super) remote_daemon_dialog_id: Option<String>,
+    /// See [`AppState::show_daemon_dialogs`].
+    pub(super) shows_daemon_dialogs: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) remote_daemon_poll_in_flight: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -914,6 +916,7 @@ impl Default for ServicesRuntimeState {
             oauth_listener: None,
             connector_probe_started: false,
             remote_daemon_dialog_id: None,
+            shows_daemon_dialogs: false,
             #[cfg(not(target_arch = "wasm32"))]
             remote_daemon_poll_in_flight: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -6055,6 +6058,12 @@ impl AppState {
         }
     }
 
+    /// This process exists to show the dialogs of the `--serve` daemon. It has no server of its
+    /// own, so it asks the daemon for them from the start.
+    pub fn show_daemon_dialogs(&mut self) {
+        self.services_rt.shows_daemon_dialogs = true;
+    }
+
     /// Seed an active integration dialog discovered from a running headless `--serve` daemon
     /// (used by standalone `--focus-dialog` windows so answering routes back to that daemon).
     pub fn set_remote_integration_dialog(
@@ -6580,17 +6589,18 @@ impl AppState {
             && !self.is_demo
             && cfg!(not(test))
             && std::env::var_os("ZN_AUTOMATION").is_none()
-            && self.service_status.api_port != 0
+            && (self.service_status.api_port != 0 || self.services_rt.shows_daemon_dialogs)
             && self.service_status.api_port != zn_engine_ctl::configured_api_port()
         {
             #[cfg(not(target_arch = "wasm32"))]
             self.poll_remote_daemon_and_rebind_async(cx);
         } else if !is_local_universal_picker
+            && self.services_rt.remote_daemon_dialog_id.is_none()
             && matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_)))
         {
             // The local dialog was answered or cancelled externally (e.g. via HTTP or timeout).
+            // The daemon knows about its own: see `poll_remote_daemon_and_rebind_async`.
             self.open_dialog = None;
-            self.services_rt.remote_daemon_dialog_id = None;
             should_notify = true;
         }
 
@@ -11575,6 +11585,33 @@ mod tests {
             assert!(st.undo(cx));
             assert_eq!(last_message(st).0, "Undid Colour of tag \"Starred\"");
             assert!(!st.tag_colors.iter().any(|(name, _)| name == "Starred"));
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    // The window that the `--serve` daemon opens for LibreOffice has no server of its own. It took
+    // the daemon's dialog for one that somebody had answered, and closed at once.
+    #[gpui::test]
+    fn a_dialog_of_the_daemon_stays_open_without_a_server_of_our_own(cx: &mut gpui::TestAppContext) {
+        let state = cx.update(|cx| {
+            gpui::AppContext::new(cx, |_| AppState::open(Some(":memory:".to_owned()), false).expect("state"))
+        });
+        state.update(cx, |st, cx| {
+            st.show_daemon_dialogs();
+            st.set_remote_integration_dialog(
+                zn_engine_ctl::PendingIntegrationDialog {
+                    id: "daemon1".to_owned(),
+                    secret: "s".to_owned(),
+                    kind: "citation".to_owned(),
+                    payload: json!({}),
+                },
+                cx,
+            );
+            st.poll_service_events(cx);
+            assert!(matches!(
+                &st.open_dialog,
+                Some(ActiveDialog::IntegrationDialog(d)) if d.id == "daemon1"
+            ));
         });
     }
 

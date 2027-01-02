@@ -2503,7 +2503,10 @@ fn finish_startup_with_state(
     // (never the main desktop library) and exits cleanly once the interaction finishes,
     // leaving `--serve` running quietly in the background.
     if launch.focus_dialog && has_library {
-        app_state.update(cx, |st, _| st.suppress_startup_connector_prompt());
+        app_state.update(cx, |st, _| {
+            st.suppress_startup_connector_prompt();
+            st.show_daemon_dialogs();
+        });
         let shortcuts = app_state.read(cx).shortcuts.clone();
         crate::apply_app_shortcuts(cx, &shortcuts);
         let api_port = zn_engine_ctl::configured_api_port();
