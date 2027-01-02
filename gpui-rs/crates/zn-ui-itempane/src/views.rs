@@ -1761,7 +1761,11 @@ pub fn render_multi_select(
                     .flex_1()
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.update(cx, |s, cx| {
-                            s.set_items_deleted(&keys_trash, !in_trash, cx);
+                            if !in_trash {
+                                s.confirm_move_to_trash(keys_trash.to_vec(), cx);
+                                return;
+                            }
+                            s.set_items_deleted(&keys_trash, false, cx);
                             s.selected_keys.clear();
                             s.primary_selected = None;
                             s.selected_detail = None;

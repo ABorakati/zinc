@@ -1693,6 +1693,10 @@ pub struct PersistedPrefs {
     /// General). Off by default.
     #[serde(default)]
     pub reopen_tabs: bool,
+    /// Ask also before one item, attachment or note goes to the Trash ("Ask before moving to the Trash" in Settings >
+    /// General). Several always need a yes, and Shift+Delete never asks.
+    #[serde(default = "default_true")]
+    pub ask_before_trash: bool,
     /// A soft glow under the pointer on rows and cards ("Pointer glow" in Settings > Appearance).
     /// Off by default: every movement of the pointer draws the pane again.
     #[serde(default)]
@@ -1909,6 +1913,7 @@ impl Default for PersistedPrefs {
             show_auto_tags: true,
             elastic_scrolling: true,
             reopen_tabs: false,
+            ask_before_trash: true,
             pointer_glow: false,
             touchpad_scroll_scale: default_touchpad_scroll_scale(),
             reader_default_zoom: default_reader_zoom(),

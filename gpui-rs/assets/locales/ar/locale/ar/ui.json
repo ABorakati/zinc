@@ -1228,6 +1228,8 @@
     "settings.row.general.item_pane.desc": "تفاصيل العنصر المحدد بجانب المكتبة.",
     "settings.row.general.menubar.label": "إظهار شريط القوائم",
     "settings.row.general.menubar.desc": "عرض شريط القوائم الكلاسيكي أعلى النافذة.",
+    "settings.row.general.ask_before_trash.label": "السؤال قبل النقل إلى سلة المهملات",
+    "settings.row.general.ask_before_trash.desc": "يسأل Zinc قبل نقل عنصر أو مرفق أو ملاحظة إلى سلة المهملات. عند إيقاف هذا الخيار، يسأل فقط عند نقل عدة عناصر معًا. لا يسأل Shift+Delete أبدًا.",
     "settings.row.general.reopen_tabs.label": "إعادة فتح علامات التبويب عند البدء",
     "settings.row.general.reopen_tabs.desc": "افتح الأوراق والملاحظات وعلامات تبويب المكتبة التي كانت مفتوحة عند آخر استخدام لـ Zinc.",
     "settings.row.general.custom_titlebar.label": "شريط عنوان ملوّن بالسمة",
@@ -2125,6 +2127,7 @@
       "many": "نقل {count} عنصرًا إلى سلة المهملات؟",
       "other": "نقل {count} عنصر إلى سلة المهملات؟"
     },
+    "dialog.trash_confirm.move_one_title": "نقل \"{title}\" إلى سلة المهملات؟",
     "dialog.trash_confirm.remove_col_title": {
       "zero": "إزالة {count} عناصر من \"{name}\"؟",
       "one": "إزالة عنصر واحد ({count}) من \"{name}\"؟",
@@ -2159,6 +2162,7 @@
       "other": "ستُحذف {items} عناصر و{extra} ملف مرفق أو ملاحظة أو مجموعة تعليقات تابعة لها نهائيًا وتُزال من مكتبة Zotero عند المزامنة التالية. لا يمكن التراجع عن هذا الإجراء."
     },
     "dialog.trash_confirm.move_body": "يمكنك استعادتها من سلة المهملات لاحقًا.",
+    "dialog.trash_confirm.move_one_body": "يمكنك استعادته من سلة المهملات لاحقًا.",
     "dialog.trash_confirm.remove_col_body": "ستبقى في مكتبتك وفي أي مجموعات أخرى.",
     "dialog.trash_confirm.delete_auto_tags_body": {
       "zero": "سيُزال {count} وسوم تلقائية من جميع العناصر في مكتبتك، مع الاحتفاظ بالوسوم المضافة يدويًا.",

@@ -2646,14 +2646,23 @@ pub fn render_notes_section(
                                     let nk = nk.clone();
                                     move |this, _ev, _window, cx| {
                                         cx.stop_propagation();
-                                        if this.open_note_key.as_deref() == Some(nk.as_str()) {
+                                        let open = this.open_note_key.as_deref() == Some(nk.as_str());
+                                        if open && this.is_note_editing() {
+                                            this.save_active_note(cx);
+                                        }
+                                        let asks = this.state.update(cx, |s, cx| {
+                                            s.confirm_move_to_trash(vec![nk.clone()], cx);
+                                            s.open_dialog.is_some()
+                                        });
+                                        // After "Cancel" the note is still open.
+                                        if asks {
+                                            return;
+                                        }
+                                        if open {
                                             this.open_note_key = None;
                                             this.note_view_mode = NoteViewMode::Rich;
                                         }
                                         this.invalidate_note_cache(&nk);
-                                        this.state.update(cx, |s, cx| {
-                                            s.set_items_deleted(&[nk.clone()], true, cx);
-                                        });
                                     }
                                 })),
                             ),

@@ -70,6 +70,7 @@ pub(crate) fn rig(cx: &mut TestAppContext, mode: ViewMode) -> Rig<'_> {
     }
     let env = EnvIsolationGuard::enter(Some(&fixture));
     let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app.ask_before_trash = false;
     app.reload_items_sync();
     app.view_mode = mode;
     app.group_by = GroupBy::None;

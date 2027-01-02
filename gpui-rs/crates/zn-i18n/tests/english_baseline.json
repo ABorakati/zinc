@@ -1166,6 +1166,8 @@
       "other": "Permanently delete {count} items?"
     },
     "dialog.trash_confirm.move_body": "You can restore them from the Trash later.",
+    "dialog.trash_confirm.move_one_body": "You can restore it from the Trash later.",
+    "dialog.trash_confirm.move_one_title": "Move \"{title}\" to the Trash?",
     "dialog.trash_confirm.move_title": {
       "one": "Move {count} item to the Trash?",
       "other": "Move {count} items to the Trash?"
@@ -3193,6 +3195,8 @@
     "settings.row.fulltext.shibboleth_entity_id.label": "Shibboleth / SAML entity ID",
     "settings.row.fulltext.sources.desc": "Enabled sources are tried from top to bottom.",
     "settings.row.fulltext.sources.label": "Sources",
+    "settings.row.general.ask_before_trash.desc": "Zinc asks before it moves an item, attachment or note to the Trash. When this is off, it asks only for several items at once. Shift+Delete never asks.",
+    "settings.row.general.ask_before_trash.label": "Ask before moving to the Trash",
     "settings.row.general.auto_attach_pdfs.desc": "Find and attach available full-text PDFs when adding items by identifier or importing.",
     "settings.row.general.auto_attach_pdfs.label": "Automatically attach associated PDFs",
     "settings.row.general.auto_tag.desc": "Add tags from keywords and subject headings found in fetched metadata or imported files.",

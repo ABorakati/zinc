@@ -396,6 +396,8 @@ pub struct AppState {
     pub elastic_scrolling: bool,
     /// Open the tabs of last time again at the start (saved with prefs).
     pub reopen_tabs: bool,
+    /// Ask also before one item, attachment or note goes to the Trash (saved with prefs).
+    pub ask_before_trash: bool,
     /// Change it with [`Self::set_pointer_glow`].
     pub pointer_glow: bool,
     /// Change it with [`Self::set_touchpad_scroll_scale`].
@@ -1743,6 +1745,7 @@ impl AppState {
             show_auto_tags: prefs.show_auto_tags,
             elastic_scrolling: prefs.elastic_scrolling,
             reopen_tabs: prefs.reopen_tabs,
+            ask_before_trash: prefs.ask_before_trash,
             pointer_glow: prefs.pointer_glow,
             touchpad_scroll_scale: apply_touchpad_scroll_scale(prefs.touchpad_scroll_scale),
             libraries: Vec::new(),

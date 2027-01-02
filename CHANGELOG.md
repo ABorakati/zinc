@@ -17,6 +17,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The status bar says which sync is running:** the sync with zotero.org (and your WebDAV server) and the one with Zotero on this computer each have their own place, also for a problem. They show only while they work. **Sync Status** lists both too.
 - **No message after every change when you sync with Zotero on this computer:** Zinc showed "Synced with Zotero" each time it wrote a change into Zotero or read one. Now it syncs quietly and tells you only when something goes wrong, or when you choose **Sync Now**.
 - **Full-text and semantic search look where you are:** in a collection, with a tag or in the Trash, they find only the papers there, like the other kinds of search. Before, they always searched the whole library.
+- **Zinc asks before a single paper goes to the Trash (#154, @alberti42):** also before an attachment or a note. Until now it asked only for several papers in the list, so one wrong key was enough. Press `Enter` to confirm. **Settings > General > Ask before moving to the Trash** turns this off, and `Shift+Delete` never asks.
 
 ### Fixed
 

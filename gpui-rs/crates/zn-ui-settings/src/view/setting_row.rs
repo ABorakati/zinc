@@ -929,6 +929,19 @@ impl SettingsView {
                     .into_any_element();
                 setting_row(row_label_str, row_desc_str, last, ctrl, theme)
             }
+            "general.ask_before_trash" => {
+                let ctrl = toggle_switch("settings-ask-before-trash", snap.ask_before_trash, theme)
+                    .debug_selector(|| "settings-ask-before-trash".into())
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.ask_before_trash = !s.ask_before_trash;
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element();
+                setting_row(row_label_str, row_desc_str, last, ctrl, theme)
+            }
             "general.openurl" => {
                 let draft = self.openurl_input.read(cx).text().to_owned();
                 let dirty = draft.trim() != snap.openurl_resolver.trim();

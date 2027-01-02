@@ -116,6 +116,7 @@ fn rig_with<'a>(cx: &'a mut TestAppContext, collapsed: Option<&str>, other_main:
 
     let mut app_state =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app_state.ask_before_trash = false;
     app_state.on_battery = || false;
     app_state.collapsed_itempane_sections.extend(collapsed.map(str::to_owned));
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));

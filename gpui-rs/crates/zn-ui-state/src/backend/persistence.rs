@@ -312,6 +312,7 @@ impl AppState {
                 show_auto_tags: self.show_auto_tags,
                 elastic_scrolling: self.elastic_scrolling,
                 reopen_tabs: self.reopen_tabs,
+                ask_before_trash: self.ask_before_trash,
                 pointer_glow: self.pointer_glow,
                 touchpad_scroll_scale: self.touchpad_scroll_scale,
                 reader_default_zoom: self.reader_default_zoom.clone(),

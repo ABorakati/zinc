@@ -39,6 +39,7 @@ fn rig(cx: &mut TestAppContext) -> Rig<'_> {
         .expect("the library");
     let env = EnvIsolationGuard::enter(Some(&fixture));
     let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app.ask_before_trash = false;
     app.reload_items_sync();
     app.view_mode = ViewMode::Table;
     app.group_by = GroupBy::None;

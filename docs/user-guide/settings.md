@@ -97,6 +97,7 @@ For finer per-card controls — including venue/publication, abstract snippet, D
 | Default view | Show items as cards or as a table. This is also the view the library opens in. | **Cards**, Table |
 | Group by | Show items grouped in the item list. | No grouping, **Year**, Item type, First creator, Publication, Date added |
 | Show unread dots | Show a small accent dot on items you have not opened yet. | On |
+| Ask before moving to the Trash | Zinc asks before it moves an item, attachment or note to the Trash. When this is off, it asks only for several items at once. `Shift+Delete` never asks. | **On** |
 
 ### Locate
 
