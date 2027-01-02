@@ -262,6 +262,8 @@ Every command of the app with its keyboard shortcut, which you can change. This 
 - **Reset to ...**: back to the default.
 - **Reset all**: every command back to its default.
 
+Commands of plugins are listed under **Plugins**. If a plugin asks for keys that another command already has, its command has no shortcut until you choose one. The same applies when it asks for keys that the reader or your system uses.
+
 Under **Fixed keys** the page also lists the keys of the item list and the sidebar (arrows, Delete, 1–9, F2 ...), which cannot be changed. The defaults follow Zotero; see [Keyboard shortcuts](library.md#keyboard-shortcuts) for the full list. Your choices are stored in `ui-state.json` with the other window preferences.
 
 ## Files and folders

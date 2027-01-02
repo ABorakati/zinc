@@ -658,7 +658,17 @@ fn a_plugin_column_that_the_menu_does_not_offer_is_always_shown(cx: &mut TestApp
 
 /// Installs a minimal manifest-only plugin into the isolated test host with the given capabilities.
 fn install_test_plugin(r: &mut Rig, id: &str, capabilities: &[&str]) {
-    let dir = r.fixture.dir.join(format!("pkg-{id}"));
+    install_plugin_in(&r.state, r.cx, &r.fixture.dir, id, capabilities);
+}
+
+pub(crate) fn install_plugin_in(
+    state: &Entity<AppState>,
+    cx: &mut VisualTestContext,
+    folder: &std::path::Path,
+    id: &str,
+    capabilities: &[&str],
+) {
+    let dir = folder.join(format!("pkg-{id}"));
     let dist = dir.join("dist");
     std::fs::create_dir_all(&dist).expect("create test plugin dir");
     let manifest = serde_json::json!({
@@ -676,8 +686,8 @@ fn install_test_plugin(r: &mut Rig, id: &str, capabilities: &[&str]) {
     });
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
     std::fs::write(dist.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("wasm");
-    r.state
-        .update(r.cx, |st, cx| st.install_plugin_from_path(&dir, cx))
+    state
+        .update(cx, |st, cx| st.install_plugin_from_path(&dir, cx))
         .expect("install test plugin");
 }
 

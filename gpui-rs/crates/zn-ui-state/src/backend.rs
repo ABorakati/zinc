@@ -6442,6 +6442,7 @@ impl AppState {
             should_notify |= revision != self.chat_prompts.1;
             self.chat_prompts.1 = revision;
             self.poll_plugin_columns(cx);
+            self.poll_plugin_shortcuts(cx);
         }
 
         // 1b. Pick up what syncing with Zotero on this computer has done (before the file watcher

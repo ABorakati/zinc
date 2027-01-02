@@ -10,9 +10,10 @@ use gpui::{
     AppContext as _, Entity, Focusable, IntoElement, TestAppContext, VisualTestContext, point, px,
     size,
 };
+use serde_json::json;
 use zn_gpui_app::ZincApp;
 use zn_ui_settings::SettingsView;
-use zn_ui_state::AppState;
+use zn_ui_state::{ActiveTab, AppState, GlobalKey};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 /// The main shortcut key as the test platform spells it.
@@ -196,6 +197,51 @@ fn plain_keys_are_refused_and_escape_cancels(cx: &mut TestAppContext) {
     r.press("escape");
     assert_eq!(r.edit_status(), (None, None));
     assert_eq!(r.shown("app.toggle_sidebar"), before);
+}
+
+// A plugin's command is on the page like Zinc's own: its keys work where it applies, can be changed, and go with the
+// plugin.
+#[gpui::test]
+fn a_plugin_command_can_get_other_keys(cx: &mut TestAppContext) {
+    const ID: &str = "plugin:org@zinc.test:copy";
+    let mut r = rig(cx, "shortcut-plugin");
+    crate::table_columns::install_plugin_in(&r.state, r.cx, &r._fixture.dir, "org@zinc.test", &["library.read"]);
+    let registry = r.cx.read(|cx| r.state.read(cx).plugin_extend_registry());
+    let shortcut = json!({
+        "shortcutId": "copy", "label": { "tag": "plain", "val": "Copy for Org" },
+        "defaultAccelerator": "mod+shift+y", "scope": "library", "enabledWhen": { "minItems": 1 }, "inCommandSearch": true,
+    });
+    registry.call("org@zinc.test", "register-shortcut", &[shortcut], &|_| true).expect("known import").expect("registered");
+    let poll = |r: &mut Rig| r.state.update(r.cx, |st, cx| st.poll_service_events(cx));
+    poll(&mut r);
+    r.settle();
+    assert_eq!(r.shown(ID), if MAIN == "cmd" { "Cmd+Shift+Y" } else { "Ctrl+Shift+Y" });
+
+    // Only with a paper selected in the library.
+    let call = |r: &Rig| r.cx.read(|cx| r.state.read(cx).plugin_shortcut_call(ID));
+    assert_eq!(call(&r), None, "Settings are open");
+    r.state.update(r.cx, |st, _| st.active_tab = ActiveTab::Library);
+    assert_eq!(call(&r), None, "nothing is selected");
+    r.state.update(r.cx, |st, _| st.selected_keys = vec!["QUIET001".into()]);
+    let (plugin, args) = call(&r).expect("applies");
+    assert_eq!((plugin.as_str(), &args[0], &args[1]["itemCount"]), ("org@zinc.test", &json!("copy"), &json!(1)));
+
+    // The keys reach it, and new ones after a change.
+    const FIRST: &str = if cfg!(target_os = "macos") { "cmd-shift-y" } else { "ctrl-shift-y" };
+    const LATER: &str = if cfg!(target_os = "macos") { "cmd-alt-j" } else { "ctrl-alt-j" };
+    fn press(r: &mut Rig, keys: &'static str) -> GlobalKey {
+        let keys = gpui::Keystroke::parse(keys).unwrap();
+        r.state.update(r.cx, |st, cx| st.handle_global_key(&keys, cx))
+    }
+    assert_eq!(press(&mut r, FIRST), GlobalKey::Handled);
+    r.begin_edit(ID);
+    r.press(LATER);
+    assert_eq!(press(&mut r, FIRST), GlobalKey::Ignored);
+    assert_eq!(press(&mut r, LATER), GlobalKey::Handled);
+
+    registry.clear_plugin("org@zinc.test");
+    poll(&mut r);
+    assert_eq!(press(&mut r, LATER), GlobalKey::Ignored);
 }
 
 // A changed shortcut is saved with the preferences and is there after a restart.

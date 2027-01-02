@@ -8,10 +8,12 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::Context;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_wasm_runtime::host_extend::{
-    CondCtx, EntryKind, MenuTarget, ResolvedEntry, RowKind, TabRef, TreeRow, MENU_SHOWING_WAIT_MS,
+    condition_holds, CondCtx, Condition, EntryKind, LocalizedString, MenuTarget, ResolvedEntry, RowKind, TabRef,
+    TreeRow, MENU_SHOWING_WAIT_MS,
 };
 use zn_wasm_runtime::{
     dispatch_ui_import, PluginHostRuntime, PluginReaderHost, ReaderControlAction, ReaderSnapshot,
@@ -26,6 +28,7 @@ pub use zn_wasm_runtime::WitUiEvent;
 
 use crate::backend::menus_extra::ExtraAction;
 use crate::backend::AppState;
+use crate::shortcuts::{plugin_command, plugin_command_parts};
 use crate::types::{
     ActiveDialog, ActiveTab, LibraryView, MenuAction, PopupMenuItem, ToastKind, ToastMessage,
 };
@@ -436,7 +439,18 @@ impl AppState {
 
     /// The plugin entries of a tab right-click menu (`tab`).
     pub fn plugin_tab_menu_items(&self, tab: &ActiveTab) -> Vec<PopupMenuItem> {
-        let items = match tab {
+        self.plugin_menu_items(
+            &[MenuTarget::Tab],
+            self.sidebar_tree_rows(),
+            self.items_of_tab(tab),
+            Some(self.tab_ref_for(tab)),
+            None,
+        )
+    }
+
+    /// The document of a reader or note tab, else what is selected in the list.
+    fn items_of_tab(&self, tab: &ActiveTab) -> Vec<String> {
+        match tab {
             ActiveTab::Reader(id) => self
                 .reader_tabs
                 .iter()
@@ -445,14 +459,7 @@ impl AppState {
                 .collect(),
             ActiveTab::Note(id) => vec![id.clone()],
             _ => self.selected_keys.clone(),
-        };
-        self.plugin_menu_items(
-            &[MenuTarget::Tab],
-            self.sidebar_tree_rows(),
-            items,
-            Some(self.tab_ref_for(tab)),
-            None,
-        )
+        }
     }
 
     /// The plugin entries of an item pane Info row right-click menu (`item-info-row`).
@@ -534,6 +541,74 @@ impl AppState {
             None,
             vec![("extend-handlers", "on-menu-command", args)],
         );
+    }
+
+    /// Lists the commands that plugins registered (`extend.register-shortcut`) under Settings > Shortcuts.
+    pub(super) fn poll_plugin_shortcuts(&mut self, cx: &mut Context<Self>) {
+        let mut commands: Vec<_> = {
+            let registry = self.plugin_extend_registry();
+            let registry = registry.lock();
+            let shortcuts = registry.shortcuts().list().iter();
+            shortcuts.map(|s| plugin_command(&s.plugin, &s.id, &shortcut_label(&s.reg, &s.id), s.reg["defaultAccelerator"].as_str())).collect()
+        };
+        // Of two plugins that ask for the same keys, always the same one gets them.
+        commands.sort_by_key(|command| command.id);
+        if self.shortcuts.set_plugin_commands(commands) {
+            self.shortcuts_revision = self.shortcuts_revision.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    /// Runs `command` when it is one of a plugin and applies here: `extend-handlers.on-shortcut`.
+    pub(super) fn run_plugin_shortcut(&self, command: &str) -> bool {
+        let Some((plugin, args)) = self.plugin_shortcut_call(command) else {
+            return false;
+        };
+        PluginHostRuntime::queue_calls(
+            &self.plugin_host,
+            &plugin,
+            None,
+            vec![("extend-handlers", "on-shortcut", args)],
+        );
+        true
+    }
+
+    /// The plugin, and what it is told, when `command` is pressed now. `None` when the command does not apply here, or
+    /// while plugin code holds the runtime.
+    pub fn plugin_shortcut_call(&self, command: &str) -> Option<(String, Vec<Value>)> {
+        let (plugin, id) = plugin_command_parts(command)?;
+        let (tab, rows) = (self.plugin_tab_ref(), self.sidebar_tree_rows());
+        let items = self.items_of_tab(&self.active_tab);
+        let runtime = self.plugin_host.try_lock().ok()?;
+        let registry = runtime.extend_registry();
+        let registry = registry.lock();
+        let shortcut = &registry.shortcuts().lookup(plugin, id)?.reg;
+        let scope = shortcut["scope"].as_str().unwrap_or("global");
+        let enabled: Option<Condition> = serde_json::from_value(shortcut["enabledWhen"].clone()).ok()?;
+        let conditions = self.menu_conditions(&tab, &rows, &items);
+        if !(scope == "global" || scope == tab.kind) || !condition_holds(&enabled, &conditions) {
+            return None;
+        }
+        let library = u32::try_from(self.library_id).ok();
+        let readable = runtime.require_permission(plugin, "library.read").is_ok();
+        let context = menu_context(&tab, library, &rows, &items, conditions.editable, readable, None);
+        Some((plugin.to_owned(), vec![json!(id), context]))
+    }
+
+    fn menu_conditions(&self, tab: &TabRef, rows: &[TreeRow], items: &[String]) -> CondCtx {
+        let selected: HashSet<&str> = items.iter().map(String::as_str).collect();
+        CondCtx {
+            tab: tab.clone(),
+            item_count: u32::try_from(items.len()).unwrap_or(u32::MAX),
+            item_types: self
+                .items
+                .iter()
+                .filter(|i| selected.contains(i.key.as_str()))
+                .map(|i| i.item_type.clone())
+                .collect(),
+            row_kinds: rows.iter().map(|r| r.kind).collect(),
+            editable: !self.is_active_library_readonly(),
+        }
     }
 
     fn sidebar_tree_rows(&self) -> Vec<TreeRow> {
@@ -624,19 +699,7 @@ impl AppState {
         };
         let registry = runtime.extend_registry();
         let registry = registry.lock();
-        let selected: HashSet<&str> = items.iter().map(String::as_str).collect();
-        let conditions = CondCtx {
-            tab: tab.clone(),
-            item_count: u32::try_from(items.len()).unwrap_or(u32::MAX),
-            item_types: self
-                .items
-                .iter()
-                .filter(|i| selected.contains(i.key.as_str()))
-                .map(|i| i.item_type.clone())
-                .collect(),
-            row_kinds: rows.iter().map(|r| r.kind).collect(),
-            editable,
-        };
+        let conditions = self.menu_conditions(&tab, &rows, &items);
         let mut out = Vec::new();
         for &target in targets {
             let menu = match target {
@@ -790,6 +853,13 @@ fn reader_subtype(content_type: &str) -> Option<&'static str> {
         "text/html" | "application/xhtml+xml" | "multipart/related" => Some("snapshot"),
         _ => None,
     }
+}
+
+/// The name of a `shortcut-registration`, on one line.
+fn shortcut_label(shortcut: &Value, id: &str) -> String {
+    let label = LocalizedString::deserialize(&shortcut["label"]).map(|l| l.text()).unwrap_or_default();
+    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.is_empty() { id.to_owned() } else { label }
 }
 
 /// The `extend.context` record a menu handler receives. Without `library.read` (`readable` false) the
