@@ -74,6 +74,8 @@ pub(super) struct ListLoadState {
     pub(super) shown: Option<ShownList>,
     /// What has changed in the library since the rows in memory were read.
     changed: ChangedItems,
+    /// A reload without a `Context` outdated the results of the semantic search: the next poll searches again.
+    pub(super) search_semantically_again: bool,
     /// Rows that a search took out of the list, so that they need not be read again without it.
     hidden_rows: Vec<ItemSummary>,
     /// When `true`, the next finished list query selects the first returned row (view/library switch).
@@ -1122,7 +1124,7 @@ impl AppState {
     }
 
     /// The results of a semantic search are not read with the list.
-    fn search_semantically_again(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn search_semantically_again(&mut self, cx: &mut Context<Self>) {
         if self.is_semantic_results_mode() {
             let query = self.filter_query.clone();
             self.run_hybrid_semantic_search(&query, cx);
@@ -1602,6 +1604,10 @@ impl AppState {
     /// [`Self::reload_items_sync`] for another order or search, or after [`Self::items_changed`].
     pub(super) fn reload_changed_items_sync(&mut self) {
         let generation = self.list_load.begin_list_load();
+        if self.is_semantic_results_mode() {
+            self.outdate_semantic_search();
+            self.list_load.search_semantically_again = true;
+        }
         let mut req = self.build_list_load_request(generation, self.items_query(), false, true);
         req.children_to_read = self.changed_children();
         let outcome = execute_list_load(&*self.db, req);

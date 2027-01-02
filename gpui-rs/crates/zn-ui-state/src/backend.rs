@@ -6317,6 +6317,10 @@ impl AppState {
         self.apply_plugin_ui_actions(cx);
         // Better BibTeX: citation keys, selection hints and automatic exports.
         self.bbt_tick(cx);
+        if self.list_load.search_semantically_again {
+            self.list_load.search_semantically_again = false;
+            self.search_semantically_again(cx);
+        }
         let mut should_notify = false;
 
         // 0. Pick up deferred background services & plugins first so step 1c immediately

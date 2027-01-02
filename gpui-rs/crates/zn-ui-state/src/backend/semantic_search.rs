@@ -1320,9 +1320,8 @@ impl AppState {
             }
         } else {
             if self.qmode == QuickSearchMode::Semantic {
+                // Also when the search is still running, or found nothing.
                 self.qmode = QuickSearchMode::TitleCreatorYear;
-            }
-            if !self.hybrid_search_hits.is_empty() {
                 self.leave_semantic_results();
                 self.reload_items_async_or_sync(cx);
             }
@@ -1612,6 +1611,7 @@ impl AppState {
     /// Runs hybrid semantic + BM25 search, fuses results with Reciprocal Rank Fusion (RRF),
     /// enriches metadata from SQLite, and shows the results as the list.
     pub(super) fn run_hybrid_semantic_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.list_load.search_semantically_again = false;
         if !self.semantic.enabled {
             self.outdate_semantic_search();
             self.show_semantic_results(SemanticResults::default());

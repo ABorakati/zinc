@@ -28,7 +28,7 @@ use zn_connector::additems::sources::{
 use zn_connector::connector::attachments::{StoreOpts, store_web_attachment_with};
 use zn_connector::references::sources::NetOptions;
 use zn_db::db::collections::add_items_to_collection;
-use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
+use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_db::db::libraries::{USER_LIBRARY, library_of_item};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::files::storage::{FilesConfig, NativeFs, storage_view_with};
@@ -892,15 +892,7 @@ impl AppState {
         }
         self.services.acknowledge_db_self_write();
         self.items_changed([parent_key]);
-        if self.item_children.contains_key(parent_key)
-            && let Ok(Some(detail)) = get_item_detail(&*self.db, parent_key)
-        {
-            self.set_item_children(parent_key, detail.children);
-        }
-        if self.primary_selected.as_deref() == Some(parent_key) {
-            self.load_selected_detail_sync();
-        }
-        cx.notify();
+        self.reload_changed(cx);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -697,6 +697,57 @@ fn what_changes_behind_a_search_is_shown_after_it(cx: &mut TestAppContext) {
     }
 }
 
+/// Some features reload the list without the means to start a search. The next poll starts it.
+#[gpui::test]
+fn a_semantic_search_survives_every_reload(cx: &mut TestAppContext) {
+    use zn_base::traits::SqlBackend as _;
+    use zn_ui_state::QuickSearchMode;
+    let mut r = app_rig(120, cx);
+    r.state.update(r.cx, |st, cx| {
+        st.set_qmode(QuickSearchMode::Semantic, cx);
+        st.set_filter_query("calibration".into(), cx);
+    });
+    calm(&mut r);
+    let results = shown(&r);
+    assert!((1..120).contains(&results.len()));
+
+    // A found paper gets another title.
+    let db = r._fixture.open_db().unwrap();
+    let sql = "UPDATE items SET title = 'Calibration, renamed', data = json_set(data, '$.title', 'Calibration, renamed') WHERE key = ?";
+    db.execute(sql, &[zn_base::traits::SqlValue::Text(results[0].clone())]).unwrap();
+    r.state.update(r.cx, |st, cx| {
+        st.reload_all_sync();
+        cx.notify();
+    });
+    calm(&mut r);
+    let titles = |r: &Rig| r.cx.read(|cx| {
+        let st = r.state.read(cx);
+        (st.hybrid_search_hits.iter().any(|hit| hit.title == "Calibration, renamed"), st.items.iter().any(|item| item.title == "Calibration, renamed"))
+    });
+    assert_eq!(titles(&r), (true, true));
+
+    // A new item comes before the typed search has started.
+    for query in ["calibratio", "calibration"] {
+        r.state.update(r.cx, |st, cx| {
+            st.type_filter_query(query.into(), cx);
+            st.create_new_item("book", "Unrelated", cx);
+        });
+        calm(&mut r);
+        assert!(!r.cx.read(|cx| r.state.read(cx).search_pending), "{query}");
+        assert!(shown(&r).len() < 120, "{query}");
+    }
+
+    // Semantic search is switched off while it is running.
+    r.state.update(r.cx, |st, cx| {
+        st.set_filter_query("calibration".into(), cx);
+        st.set_semantic_enabled(false, cx);
+    });
+    calm(&mut r);
+    assert!(!r.cx.read(|cx| r.state.read(cx).search_pending));
+    let left = r.cx.read(|cx| r.state.read(cx).items.len());
+    assert!((1..120).contains(&left), "{left}");
+}
+
 /// The results can be sorted like the list. The best match is first again when one asks for it.
 #[gpui::test]
 fn the_results_of_a_search_can_be_sorted(cx: &mut TestAppContext) {

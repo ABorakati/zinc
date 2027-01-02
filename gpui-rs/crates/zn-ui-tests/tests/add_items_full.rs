@@ -493,6 +493,11 @@ fn several_found_items_go_to_a_chooser_and_page_attachments_are_saved_with_the_c
     );
     assert_eq!(r.toasts().last().unwrap().0, "Added 2 items");
 
+    let in_list = r.cx.read(|cx| {
+        let items = &r.state.read(cx).items;
+        items.iter().find(|item| item.title == "First Result Paper").expect("listed").attachment_count
+    });
+    assert_eq!(in_list, 2, "the list counts the files");
     let first = r.detail(&r.key_of("First Result Paper"));
     let pdf = first
         .children
