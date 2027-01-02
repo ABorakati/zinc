@@ -123,8 +123,8 @@ impl Copier<'_> {
             return Ok(one.data.get("note") == other.data.get("note"));
         }
         let is_link = |item: &Source| item.link_mode == "linked_url";
-        if is_link(one) || is_link(other) {
-            return Ok(is_link(one) && is_link(other) && one.data.get("url") == other.data.get("url"));
+        if is_link(one) && is_link(other) {
+            return Ok(one.data.get("url") == other.data.get("url"));
         }
         let (Some(one), Some(other)) = (self.file(one), self.file(other)) else {
             return Ok(false);
