@@ -39,6 +39,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Code in a code font on a Mac (#157, @alberti42):** commands and other code appeared in a normal font on a Mac, because Zinc asked for "SF Mono", which macOS gives to no program. Zinc now uses Menlo, which every Mac has.
 - **See at once that there are more plugins (#155, @alberti42):** **Tools > Plugins…** uses the height of the window, so it shows more plugins. When there are still more, a scroll bar beside the list is always visible.
 - **Advanced Search keeps what you typed (#152, @alberti42):** when you changed a condition, for example from **contains** to **is not**, or from **Title** to **Creator**, Zinc emptied the text field. Now the text stays when it fits the new field, and so does the condition.
+- **No wrong message after a change by an assistant (#147, @alberti42):** when the assistant in AI Chat, or another one that is connected to Zinc while it runs, changed your library with Zinc's tools, Zinc could say "Library updated externally".
 
 ## [0.10.2] - 2027-01-01
 

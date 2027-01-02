@@ -62,6 +62,8 @@ use zn_db::db::items::{
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::libraries::{LibraryType, list_libraries};
 #[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::library_write::LibraryWrite;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::files::storage::NativeFs;
@@ -78,7 +80,7 @@ use zn_mcp::mcp::tools::{
     DocumentFormatted, DocumentRequest, ItemAdder, McpOptions, REFERENCE_UPDATE_DEADLINE_MS,
     ReferenceUpdateSnapshot, ReferenceUpdater, RefreshRichFormatted, RefreshRichRequest,
     ScanDocumentRequest, ScanDocumentToolResult, ToolResult, check_add_items_target,
-    finish_find_reference_updates, parse_add_items_args, parse_find_reference_updates_args,
+    finish_find_reference_updates, list_all_tools, parse_add_items_args, parse_find_reference_updates_args,
     prepare_find_reference_updates, run_add_pdf_phase, save_add_items,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -1554,6 +1556,18 @@ impl UiSelectionState {
         state.as_ref().map(crate::DbSelfWriteState::begin)
     }
 
+    /// Runs `call`, a call of an assistant. A change that it makes counts like one of a plugin: the app loads the list
+    /// again, and does not take it for a change by another program.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn count_change<B: SqlBackend + ?Sized, T>(&self, db: &B, call: impl FnOnce(&B) -> T) -> T {
+        let writes = {
+            let state = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            state.as_ref().map(crate::DbSelfWriteState::plugin_writes)
+        };
+        let mut write = writes.as_deref().map(LibraryWrite::begin);
+        LibraryWrite::watch(write.as_mut(), db, call)
+    }
+
     /// Bump the shared revision counter (e.g. after `/connector/saveItems`).
     pub fn bump_rev(&self) -> u64 {
         let rev = self.connector_state.bump_rev();
@@ -2606,6 +2620,24 @@ fn parse_mcp_tool_call(api: &ApiRequest, tool_name: &str) -> Option<McpAddCall> 
     Some(McpAddCall { id, args })
 }
 
+/// Whether an MCP request calls a tool that can change something. The others can take long, and a change by another
+/// program in that time is not one of the assistant.
+fn calls_a_writing_tool(req: &ApiRequest, opts: &McpOptions<'_>) -> bool {
+    let body: Option<Value> = req.body.as_deref().and_then(|body| serde_json::from_slice(body).ok());
+    let messages = match body {
+        Some(Value::Array(messages)) => messages,
+        message => Vec::from_iter(message),
+    };
+    let names = messages.iter().filter(|m| m["method"] == "tools/call").filter_map(|m| m["params"]["name"].as_str());
+    let names: Vec<&str> = names.collect();
+    if names.is_empty() {
+        return false;
+    }
+    let tools = list_all_tools(opts);
+    let only_reads = |name: &str| tools.iter().any(|tool| tool.name == name && tool.annotations.read_only_hint);
+    !names.into_iter().all(only_reads)
+}
+
 fn mcp_add_jsonrpc_response(id: Value, result: ToolResult) -> ApiResponse {
     let body = json!({
         "jsonrpc": "2.0",
@@ -2689,7 +2721,8 @@ fn serve_mcp_add_api(
     // Phase 2: single transaction + single FTS index update under a brief writer lock.
     let mut outcome = {
         let db = lock_ignoring_poison(&shared.writer);
-        let outcome = match save_add_items(&*db, &parsed, library_id, lookups) {
+        let saved = shared.ui_selection.count_change(&*db, |db| save_add_items(db, &parsed, library_id, lookups));
+        let outcome = match saved {
             Ok(o) => o,
             Err(e) => return mcp_add_jsonrpc_response(call.id, ToolResult::fail(e.to_string())),
         };
@@ -2713,7 +2746,7 @@ fn serve_mcp_add_api(
     if parsed.attach_pdf {
         run_add_pdf_phase(adder, &mut outcome, ADD_PDF_DEADLINE_MS, |parent_key, name, bytes| {
             let db = lock_ignoring_poison(&shared.writer);
-            let att_key = adder.store_pdf(&*db, parent_key, name, bytes)?;
+            let att_key = shared.ui_selection.count_change(&*db, |db| adder.store_pdf(db, parent_key, name, bytes))?;
             if let Ok(mut queue) = shared.events.lock() {
                 queue.push(ConnectorEvent::PdfThumbPrewarm {
                     att_keys: vec![att_key.clone()],
@@ -3699,7 +3732,12 @@ fn route_request(
             use_global_plugin_tools: false,
             ..Default::default()
         };
-        if let Some(res) = handle_mcp_with(db, req, &opts) {
+        let answer = if calls_a_writing_tool(req, &opts) {
+            ui_selection.count_change(db, |db| handle_mcp_with(db, req, &opts))
+        } else {
+            handle_mcp_with(db, req, &opts)
+        };
+        if let Some(res) = answer {
             return res;
         }
     }
@@ -9030,6 +9068,14 @@ mod worker_pool_tests {
         assert!(parse_mcp_add_items_call(&other_tool).is_none());
         let get_req = mk("GET", "/mcp", json!({}));
         assert!(parse_mcp_add_items_call(&get_req).is_none());
+
+        // While a tool only reads, the change of another program is not the assistant's.
+        let opts = McpOptions::default();
+        let call = |tool: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool } });
+        assert!(calls_a_writing_tool(&mk("POST", "/mcp", call("update_item")), &opts));
+        assert!(calls_a_writing_tool(&mk("POST", "/mcp", json!([call("list_items"), call("update_item")])), &opts));
+        assert!(!calls_a_writing_tool(&other_tool, &opts));
+        assert!(!calls_a_writing_tool(&mk("POST", "/mcp", json!({ "method": "tools/list" })), &opts));
     }
 
     #[test]
@@ -9057,6 +9103,20 @@ mod worker_pool_tests {
                     .clone(),
                 )]
             }
+
+            fn fetch_pdf(
+                &self,
+                _item: &Map<String, Value>,
+                _pdf_url: Option<&str>,
+            ) -> Result<(String, Vec<u8>), String> {
+                Ok(("paper.pdf".to_owned(), b"%PDF-1.4".to_vec()))
+            }
+
+            fn store_pdf(&self, db: &dyn SqlBackend, key: &str, _: &str, _: &[u8]) -> Result<String, String> {
+                db.execute("UPDATE items SET year = 2026 WHERE key = ?", &[SqlValue::Text(key.to_owned())])
+                    .map_err(|e| e.to_string())?;
+                Ok("PDFAAAA2".to_owned())
+            }
         }
 
         let dir = std::env::temp_dir().join(format!("zn-mcp-add-lock-{}", std::process::id()));
@@ -9082,6 +9142,9 @@ mod worker_pool_tests {
             mcp_ref_update_busy: AtomicBool::new(false),
         });
         let rev_before = ui_selection.snapshot().rev;
+        let self_writes = crate::DbSelfWriteState::new();
+        ui_selection.set_self_writes(self_writes.clone());
+        let changes = || self_writes.plugin_writes().load(Ordering::SeqCst);
 
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
@@ -9099,7 +9162,7 @@ mod worker_pool_tests {
                     "jsonrpc": "2.0",
                     "id": 7,
                     "method": "tools/call",
-                    "params": { "name": "add_items", "arguments": { "identifiers": ["10.1000/async-add"] } }
+                    "params": { "name": "add_items", "arguments": { "identifiers": ["10.1000/async-add"], "attachPdf": true } }
                 }))
                 .unwrap(),
             ),
@@ -9160,8 +9223,10 @@ mod worker_pool_tests {
         .join();
         assert!(writer_res.is_ok(), "concurrent write failed during lookup");
 
+        assert_eq!(changes(), 0, "a lookup does not hide a change by another program");
         release_tx.send(()).unwrap();
         let resp = bg.join().unwrap();
+        assert_eq!(changes(), 2 << 32, "the paper and its PDF count as changes of Zinc");
         assert_eq!(resp.status, 200);
         let resp_json: Value = serde_json::from_slice(&resp.body).unwrap();
         let inner: Value = serde_json::from_str(
