@@ -1739,10 +1739,10 @@ impl AppState {
         let levels = self.db_sort_levels();
         let mut levels = levels.iter();
         if let Some(first) = levels.next() {
-            opts.sort = Some(first.key.clone());
+            opts.sort = Some(tag_columns::db_sort_key(&first.key));
             opts.dir = Some(first.dir.as_str().to_owned());
             let then = levels
-                .map(|l| format!("{}:{}", l.key, l.dir.as_str()))
+                .map(|l| format!("{}:{}", tag_columns::db_sort_key(&l.key), l.dir.as_str()))
                 .collect::<Vec<_>>()
                 .join(",");
             if !then.is_empty() {

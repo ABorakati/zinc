@@ -5,10 +5,10 @@ use gpui::{
     Anchor, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, Toggled, Window, anchored, deferred, div, point, px,
 };
-use zn_i18n::MsgId;
+use zn_i18n::{Arg, MsgId};
 use zn_ui_state::backend::list_options::{MORE_CARD_FIELDS, MORE_FIELDS};
 use zn_ui_state::{AppState, CardDensity, CardOption, CardTileMode, ChildOrder, MenuAction, ViewMode};
-use zn_ui_theme::{LogicalStyled, ThemeTokens, WhenExt, focus_ring_shadows, tr, with_alpha};
+use zn_ui_theme::{LogicalStyled, ThemeTokens, WhenExt, focus_ring_shadows, icon, tr, with_alpha};
 
 use crate::ItemsPaneView;
 use crate::menus::{TABLE_PICKER_COLUMNS, canonical_column_id, localized_column_label};
@@ -199,6 +199,49 @@ impl Panel<'_> {
             .child(tr(label))
     }
 
+    /// The tags with a check box: each with a pencil that opens its dialog, and a link for a new one.
+    fn tags(&self, add: MsgId, toggle: fn(String) -> MenuAction) -> Div {
+        let chips = self.st.tag_columns.iter().map(|column| {
+            let (ring, state, tag) = (focus_ring_shadows(self.theme), self.state.clone(), column.tag.clone());
+            let id = SharedString::from(format!("customise-edit-tag-{tag}"));
+            let (selector, fg) = (id.to_string(), self.theme.foreground);
+            let edit = zn_ui_theme::tf(MsgId::TagColumnEdit, &[("title", Arg::Text(&column.title))]);
+            div()
+                .flex()
+                .flex_row_dir(self.theme.dir)
+                .items_center()
+                .gap(px(2.))
+                .child(self.chip(column.title.clone().into(), toggle(column.id()), false))
+                .child(
+                    div()
+                        .id(id)
+                        .debug_selector(move || selector)
+                        .tab_index(0)
+                        .role(Role::Button)
+                        .aria_label(edit)
+                        .p(px(4.))
+                        .rounded(px(self.theme.radius_sm))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(with_alpha(fg, 0.06)))
+                        .focus_visible(move |s| s.shadow(ring))
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |st, cx| st.open_tag_column_dialog(Some(tag.clone()), cx));
+                        })
+                        .child(icon("pencil", 11., self.theme.muted_foreground)),
+                )
+        });
+        let chips: Vec<_> = chips.collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(self.heading(MsgId::TagColumns))
+            .when(!chips.is_empty(), |d| {
+                d.child(div().flex().flex_row_dir(self.theme.dir).flex_wrap().gap(px(5.)).children(chips))
+            })
+            .child(self.links().child(self.link(add, MenuAction::OpenTagColumnDialog(None))))
+    }
+
     fn links(&self) -> Div {
         div().flex().flex_row_dir(self.theme.dir).flex_wrap().gap_x(px(14.)).gap_y(px(4.))
     }
@@ -253,6 +296,7 @@ impl Panel<'_> {
                 MsgId::ListCompactFields,
                 fields.into_iter().map(option).chain([(tr(MsgId::CustomiseCheckboxes), MenuAction::ToggleListCheckboxes)]),
             ))
+            .child(self.tags(MsgId::TagColumnAddToCards, MenuAction::ToggleCardField))
             .children(self.more(MORE_CARD_FIELDS.iter().chain(MORE_FIELDS).copied(), MenuAction::ToggleCardField).into_iter().flatten())
             .child(self.chips(MsgId::ChromeActionButtons, buttons.into_iter().map(option)))
             .child(
@@ -274,6 +318,7 @@ impl Panel<'_> {
         panel
             .child(self.order())
             .child(self.chips(MsgId::ListVisibleColumns, columns.chain([checkboxes])))
+            .child(self.tags(MsgId::TagColumnAddToTable, MenuAction::ToggleColumn))
             .children(self.more(MORE_FIELDS.iter().copied(), MenuAction::ToggleColumn).into_iter().flatten())
             .child(
                 self.links()

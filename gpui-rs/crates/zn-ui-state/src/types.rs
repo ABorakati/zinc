@@ -1113,6 +1113,8 @@ pub enum MenuAction {
 
     // Tag management actions
     OpenRenameTagDialog(String),
+    /// "Add a Column for a Tag…", or the same dialog for the column of this tag.
+    OpenTagColumnDialog(Option<String>),
     OpenMergeTagDialog(String),
     RemoveTagColor(String),
 
@@ -1320,6 +1322,10 @@ pub enum ActiveDialog {
     },
     RenameTag {
         tag: String,
+    },
+    /// The tag and the title of a column; `tag` is that of an existing one.
+    TagColumn {
+        tag: Option<String>,
     },
     MergeTag {
         tag: String,
@@ -1611,6 +1617,9 @@ pub struct PersistedPrefs {
     /// Fields in the extra line of the cards: names of the schema, and columns of plugins.
     #[serde(default)]
     pub card_fields: Vec<String>,
+    /// The columns with a check box for a tag.
+    #[serde(default)]
+    pub tag_columns: Vec<crate::backend::tag_columns::TagColumn>,
     #[serde(default = "default_true")]
     pub show_card_actions: bool,
     #[serde(default = "default_true")]
@@ -1883,6 +1892,7 @@ impl Default for PersistedPrefs {
             show_card_doi: false,
             show_card_citekey: false,
             card_fields: Vec::new(),
+            tag_columns: Vec::new(),
             show_card_actions: true,
             show_card_action_primary: true,
             show_card_action_webpage: true,

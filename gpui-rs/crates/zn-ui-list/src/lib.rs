@@ -36,6 +36,7 @@ use gpui::{
 };
 use zn_ui_state::attachment_kind::in_order;
 use zn_ui_state::backend::child_menu::CHILD_MENU_W;
+use zn_ui_state::backend::tag_columns::TagColumn;
 use zn_ui_state::{
     ActiveAdvancedSearch, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig,
     CitationCopy, GroupBy, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode, SortLevel,
@@ -190,6 +191,7 @@ struct ListObserveSnapshot {
     itempane_width_px: i32,
     elastic_scrolling: bool,
     visible_columns: Vec<String>,
+    tag_columns: Vec<TagColumn>,
     column_widths_hash: u64,
     plugin_columns_hash: u64,
     pending_table_column_action: Option<u64>,
@@ -420,6 +422,7 @@ impl ListObserveSnapshot {
             itempane_width_px: st.itempane_width.round() as i32,
             elastic_scrolling: st.elastic_scrolling,
             visible_columns: st.visible_columns.clone(),
+            tag_columns: st.tag_columns.clone(),
             column_widths_hash,
             plugin_columns_hash,
             pending_table_column_action,

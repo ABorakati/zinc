@@ -137,7 +137,11 @@ pub struct OverlayHostView {
     identifier_resolving: bool,
     pub(crate) dialog_input: Entity<ZnTextInput>,
     identifier_input: Entity<ZnTextInput>,
-    secondary_input: Entity<ZnTextInput>,
+    pub(crate) secondary_input: Entity<ZnTextInput>,
+    /// The title that was suggested last for the tag of a tag column.
+    pub(crate) tag_title_suggested: String,
+    /// What was typed in the field for the tag; the list of tags shows what contains it.
+    pub(crate) tag_typed: String,
     tabs_switcher_input: Entity<ZnTextInput>,
     last_tabs_switcher_open: bool,
     needs_tabs_switcher_focus: bool,
@@ -424,6 +428,7 @@ impl OverlayHostView {
                             });
                             this.needs_input_focus = true;
                         }
+                        Some(ActiveDialog::TagColumn { tag }) => this.open_tag_column(tag.as_deref(), cx),
                         Some(ActiveDialog::MergeTag { .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
                                 inp.set_placeholder(tr(MsgId::ChromePlaceholderTargetTagName), cx);
@@ -565,7 +570,13 @@ impl OverlayHostView {
                 zn_ui_theme::hot_call(|| match event {
                     TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
                     TextInputEvent::Cancel => this.close_dialog(cx),
-                    TextInputEvent::Changed(_) => cx.notify(),
+                    TextInputEvent::Changed(_) => {
+                        if matches!(this.state.read(cx).open_dialog, Some(ActiveDialog::TagColumn { .. })) {
+                            this.tag_typed = this.dialog_input.read(cx).text().trim().to_owned();
+                            this.suggest_tag_title(cx);
+                        }
+                        cx.notify();
+                    }
                 })
             },
         )
@@ -640,6 +651,8 @@ impl OverlayHostView {
             dialog_input,
             identifier_input,
             secondary_input,
+            tag_title_suggested: String::new(),
+            tag_typed: String::new(),
             tabs_switcher_input,
             last_tabs_switcher_open: false,
             needs_tabs_switcher_focus: false,
@@ -1003,6 +1016,7 @@ impl OverlayHostView {
                     }
                 });
             }
+            Some(ActiveDialog::TagColumn { tag }) => self.submit_tag_column(tag.as_deref(), &text, cx),
             Some(ActiveDialog::MergeTag { tag }) => {
                 if text.is_empty() || text == tag {
                     self.state.update(cx, |st, cx| {
@@ -1162,6 +1176,11 @@ impl OverlayHostView {
                 Some(ActiveDialog::AddByIdentifier)
             ) {
                 self.identifier_input.read(cx).focus_handle(cx)
+            } else if matches!(
+                self.state.read(cx).open_dialog,
+                Some(ActiveDialog::TagColumn { .. })
+            ) {
+                self.secondary_input.read(cx).focus_handle(cx)
             } else if matches!(
                 self.state.read(cx).open_dialog,
                 Some(ActiveDialog::IntegrationDialog(_))
@@ -2352,7 +2371,7 @@ impl OverlayHostView {
     ) -> impl IntoElement {
         let card_w: f32 = match dialog {
             ActiveDialog::TagColorPicker { .. } => 360.,
-            ActiveDialog::MergeTag { .. } => 430.,
+            ActiveDialog::MergeTag { .. } | ActiveDialog::TagColumn { .. } => 430.,
             ActiveDialog::NewItem { .. }
             | ActiveDialog::AddByIdentifier
             | ActiveDialog::EditAttachmentTitle { .. }
@@ -2587,6 +2606,9 @@ impl OverlayHostView {
                 self.render_input_dialog(&title, Some(desc.as_ref()), confirm.as_ref(), theme, cx)
                     .into_any_element()
             }
+            ActiveDialog::TagColumn { tag } => self
+                .render_tag_column_dialog(tag.as_deref(), theme, cx)
+                .into_any_element(),
             ActiveDialog::MergeTag { tag } => self
                 .render_merge_tag_dialog(tag, theme, cx)
                 .into_any_element(),
@@ -2793,7 +2815,7 @@ impl OverlayHostView {
             )
             // Centered modal card
             .child({
-                let (dialog_role, dialog_label) = dialog_a11y_role_and_label(dialog);
+                let (dialog_role, dialog_label) = dialog_a11y_role_and_label(dialog, self.state.read(cx).view_mode);
                 div()
                     .id("overlay-dialog-card")
                     .track_focus(&self.dialog_focus_handle)
@@ -7438,7 +7460,7 @@ impl Render for OverlayHostView {
     }
 }
 
-fn dialog_title(title: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {
+pub(crate) fn dialog_title(title: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {
     let title: SharedString = title.into();
     div()
         .id("dialog-heading")
@@ -7451,7 +7473,7 @@ fn dialog_title(title: impl Into<SharedString>, theme: &ThemeTokens) -> impl Int
         .child(title)
 }
 
-fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
+fn dialog_a11y_role_and_label(dialog: &ActiveDialog, view: ViewMode) -> (Role, String) {
     match dialog {
         ActiveDialog::ConfirmEmptyTrash { .. } => {
             (Role::AlertDialog, tr(MsgId::DialogEmptyTrashTitle).to_string())
@@ -7533,6 +7555,9 @@ fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
         }
         ActiveDialog::RenameTag { .. } => {
             (Role::Dialog, tr(MsgId::DialogA11yRenameTag).to_string())
+        }
+        ActiveDialog::TagColumn { tag } => {
+            (Role::Dialog, tr(crate::tag_column_dialog::heading(tag.is_some(), view)).to_string())
         }
         ActiveDialog::MergeTag { .. } => {
             (Role::Dialog, tr(MsgId::DialogA11yMergeTag).to_string())
@@ -7948,14 +7973,14 @@ fn reopen_closed_tab_at(st: &mut AppState, hist_idx: usize, cx: &mut Context<App
     st.reopen_closed_tab(cx);
 }
 
-fn dialog_description(desc: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {
+pub(crate) fn dialog_description(desc: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {
     div()
         .text_size(px(13. * theme.scale))
         .text_color(theme.muted_foreground)
         .child(desc.into())
 }
 
-fn dialog_field_label(
+pub(crate) fn dialog_field_label(
     label: &str,
     theme: &ThemeTokens,
     input: Entity<ZnTextInput>,
@@ -8320,6 +8345,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::EditSavedSearch { key } => format!("edit-saved-search:{key}"),
         ActiveDialog::RenameSavedSearch { key, .. } => format!("rename-saved-search:{key}"),
         ActiveDialog::RenameTag { tag } => format!("rename-tag:{tag}"),
+        ActiveDialog::TagColumn { tag } => format!("tag-column:{tag:?}"),
         ActiveDialog::MergeTag { tag } => format!("merge-tag:{tag}"),
         ActiveDialog::CollectionStylePicker { key, tab } => format!("col-style:{key}:{tab}"),
         ActiveDialog::NewCollectionSection {

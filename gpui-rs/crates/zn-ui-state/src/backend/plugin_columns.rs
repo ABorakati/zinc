@@ -100,6 +100,9 @@ impl AppState {
 
     /// Whether a sort level has a column right now (all built-in keys, plus registered plugin columns).
     pub fn has_sort_column(&self, key: &str) -> bool {
+        if tag_columns::tag_of_column(key).is_some() {
+            return self.tag_column(key).is_some();
+        }
         !is_plugin_column_id(key) || self.plugin_column(key).is_some()
     }
 
@@ -107,6 +110,7 @@ impl AppState {
     pub fn sort_key_label(&self, key: &str) -> String {
         self.plugin_column(key)
             .map(|c| c.label.clone())
+            .or_else(|| self.tag_column(key).map(|column| column.title.clone()))
             .unwrap_or_else(|| match SortLevel::key_msg_id(key) {
                 zn_i18n::MsgId::StateFieldGeneric => super::list_options::field_name(key),
                 _ => SortLevel::localized_key_label(key).to_string(),
@@ -117,6 +121,7 @@ impl AppState {
     pub fn sort_dir_label(&self, level: &SortLevel) -> &'static str {
         match self.plugin_column(&level.key) {
             Some(c) => SortLevel::dir_label_for(level.dir, c.numeric),
+            None if tag_columns::tag_of_column(&level.key).is_some() => SortLevel::dir_label_for(level.dir, true),
             None => level.dir_label(),
         }
     }
@@ -125,6 +130,8 @@ impl AppState {
     pub fn default_sort_dir(&self, key: &str) -> SortDir {
         match self.plugin_column(key) {
             Some(c) if c.sort_reverse => SortDir::Desc,
+            // The papers with the tag come first.
+            None if tag_columns::tag_of_column(key).is_some() => SortDir::Desc,
             _ => SortLevel::default_dir_for(key),
         }
     }
@@ -193,7 +200,7 @@ mod native {
     /// Whether two neighbours of the database's order have the same value for a built-in sort key. `false` for a
     /// key whose value is not in the list's rows.
     fn same_db_value(a: &ItemSummary, b: &ItemSummary, key: &str) -> bool {
-        matches!(
+        (tag_columns::tag_of_column(key).is_some() || matches!(
             key,
             "title"
                 | "creator"
@@ -211,7 +218,7 @@ mod native {
                 | "volume"
                 | "issue"
                 | "pages"
-        ) && filter_query::cmp_item_by_key(a, b, key).is_eq()
+        )) && filter_query::cmp_item_by_key(a, b, key).is_eq()
     }
 
     /// Splits each run of positions where `same` says that two neighbours differ.

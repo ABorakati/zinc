@@ -196,10 +196,23 @@ impl AppState {
         }
     }
 
-    /// Removes `tag` from each key. Items without the tag are left as they are.
+    /// Removes `tag` from each key, and says so. Items without the tag are left as they are.
     pub fn remove_tag_from_items(&mut self, keys: &[String], tag: &str, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
+        let Some(count) = self.take_tag_from_items(keys, tag, cx) else {
             return;
+        };
+        self.toast(
+            zn_i18n::tf(zn_i18n::MsgId::ToastRemovedTagFromItems, &[("tag", zn_i18n::Arg::Text(tag)), ("count", zn_i18n::Arg::Int(count as i64))]),
+            None,
+            ToastKind::Success,
+            cx,
+        );
+    }
+
+    /// Removes `tag` from each key. Returns how many items had it, or `None` if nothing could be changed.
+    pub(super) fn take_tag_from_items(&mut self, keys: &[String], tag: &str, cx: &mut Context<Self>) -> Option<usize> {
+        if !self.guard_writable(cx) {
+            return None;
         }
         let removed_keys = match db_remove_tag_from_items(&*self.db, keys, tag) {
             Ok(removed) => removed,
@@ -210,7 +223,7 @@ impl AppState {
                     ToastKind::Error,
                     cx,
                 );
-                return;
+                return None;
             }
         };
         let count = removed_keys.len();
@@ -228,12 +241,7 @@ impl AppState {
             self.items_changed(&removed_keys);
             self.reload_changed(cx);
         }
-        self.toast(
-            zn_i18n::tf(zn_i18n::MsgId::ToastRemovedTagFromItems, &[("tag", zn_i18n::Arg::Text(tag)), ("count", zn_i18n::Arg::Int(count as i64))]),
-            None,
-            ToastKind::Success,
-            cx,
-        );
+        Some(count)
     }
 
     /// Sets `field` to `value` on each key, or clears it when `value` is blank.

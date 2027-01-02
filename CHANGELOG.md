@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **A column with a check box for a status tag (#163, @alberti42):** choose a tag and a title, for example "To be read", and the list shows a check mark for each paper that has the tag. A click on the check box adds or removes the tag, also for several selected papers. The list can be sorted by it, and the List view can show the same check boxes on its cards. Add one with **Add a Column for a Status Tag…** in **Customise Classic View**.
+
 ## [0.10.3] - 2027-01-02
 
 ### Added

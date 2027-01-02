@@ -1127,6 +1127,18 @@ define_messages! {
 
     // Options of the List view
     CustomiseFromPlugins => { key: "customise.from_plugins", en: "From plugins" },
+    TagColumns => { key: "customise.tags", en: "Status tags" },
+    TagColumnAddToTable => { key: "customise.add_tag_column", en: "Add a Column for a Status Tag…" },
+    TagColumnAddToCards => { key: "customise.add_tag_to_cards", en: "Add a Check Box for a Status Tag…" },
+    TagColumnEdit => { key: "customise.edit_tag", en: "Edit “{title}”…", args: ["title"] },
+    TagColumnDialogAdd => { key: "dialog.tag_column.add", en: "Add a Column for a Status Tag" },
+    TagColumnDialogEdit => { key: "dialog.tag_column.edit", en: "Column for a Status Tag" },
+    TagColumnDialogDesc => { key: "dialog.tag_column.desc", en: "The column shows a check box that sets or removes the chosen status tag. For Zinc, a status tag is a normal tag: you decide which tags you use as status tags, for example /unread or /important." },
+    TagColumnDialogAddToCards => { key: "dialog.tag_column.add_to_cards", en: "Add a Check Box for a Status Tag" },
+    TagColumnDialogEditOnCards => { key: "dialog.tag_column.edit_on_cards", en: "Check Box for a Status Tag" },
+    TagColumnDialogDescCards => { key: "dialog.tag_column.desc_cards", en: "Each paper shows a check box that sets or removes the chosen status tag. For Zinc, a status tag is a normal tag: you decide which tags you use as status tags, for example /unread or /important." },
+    TagColumnDialogRemoveHint => { key: "dialog.tag_column.remove_hint", en: "If you remove it from the list, the papers keep the tag." },
+    TagColumnDialogTag => { key: "dialog.tag_column.tag", en: "Tag (choose an existing tag or type a new one)" },
     CustomiseMore => { key: "customise.more", en: "More fields" },
     CustomiseLess => { key: "customise.less", en: "Fewer fields" },
     CustomiseIcons => { key: "customise.icons", en: "Type icons" },
