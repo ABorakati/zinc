@@ -26,6 +26,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The Citation Manager remembers its options:** the style, format, tab, pin, sidebar or window, and the size and place of the window are the same after a restart, also when you use it with Zinc closed.
 - **Copy is the main button when you open the Citation Manager from Zinc:** there is usually no document to insert into. From another app it is still **Insert**.
 - **AI notes for every assistant:** an assistant that cannot reach your disk can now change its [AI notes](https://aborakati.github.io/zinc/user-guide/mcp/#ai-notes) too, not only create and read them. The new tool `manage_agent_file` is there for AI Chat, for assistants connected through MCP and as the command `zinc manage-agent-file`. AI Chat still asks you before a change in a group library, and for notes that you moved out of Zinc.
+- **Faster previews (#167, @alberti42):** the preview of a PDF in the item pane is drawn two to three times as fast, measured on a Mac with Apple Silicon. The text under a highlight also stays readable in it now.
 
 ### Fixed
 
