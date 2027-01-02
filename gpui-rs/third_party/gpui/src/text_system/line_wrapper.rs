@@ -528,6 +528,21 @@ impl LineWrapper {
         )
     }
 
+    /// Zinc: whether the letters of `text` add up to so much more than `width` that the text cannot fit, whatever
+    /// kerning and ligatures take off. Only for Latin text on one line; `false` means that it has to be shaped to know.
+    pub(crate) fn is_clearly_wider(&mut self, text: &str, width: Pixels) -> bool {
+        let is_latin = |c: char| {
+            matches!(c, ' '..='~' | '\u{c0}'..='\u{24f}' | '\u{2010}'..='\u{2015}' | '\u{2018}'..='\u{201f}')
+        };
+        let limit = width * 1.25;
+        let mut sum = px(0.);
+        text.chars().all(is_latin)
+            && text.chars().any(|c| {
+                sum += self.width_for_char(c);
+                sum > limit
+            })
+    }
+
     fn width_for_grapheme(&mut self, grapheme: &str) -> Pixels {
         grapheme
             .chars()
@@ -1196,6 +1211,19 @@ mod tests {
                 result.len(),
             );
         }
+    }
+
+    #[test]
+    fn only_latin_text_far_over_the_width_is_clearly_wider() {
+        let mut wrapper = build_wrapper();
+        let text = "Seasonal wound healing – a café study";
+        let width: Pixels = text.chars().map(|c| wrapper.width_for_char(c)).sum();
+        assert!(wrapper.is_clearly_wider(text, width / 2.));
+        assert!(!wrapper.is_clearly_wider(text, width * 0.9));
+        assert!(!wrapper.is_clearly_wider(text, width));
+        // Two lines that fit next to one that does not; letters that join and get narrower.
+        assert!(!wrapper.is_clearly_wider("Seasonal wound\nhealing in winter", px(20.)));
+        assert!(!wrapper.is_clearly_wider("مرحبا بالعالم", px(1.)));
     }
 
     #[test]

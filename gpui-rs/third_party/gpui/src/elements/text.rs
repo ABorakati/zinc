@@ -710,7 +710,10 @@ impl TextMeasure {
         let (text, runs) = if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
-            let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+            let font = text_style.font();
+            // Zinc: the letters are measured in this font, so they say nothing about text in others.
+            let one_font = runs.iter().all(|run| run.font == font);
+            let mut line_wrapper = cx.text_system().line_wrapper(font, font_size);
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
@@ -722,10 +725,11 @@ impl TextMeasure {
                     &runs,
                     truncate_from,
                 )
-            } else if let Some(unclipped) = window
-                .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
-                .log_err()
+            } else if !(one_font && line_wrapper.is_clearly_wider(text, truncate_width))
+                && let Some(unclipped) = window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, &runs, None, None)
+                    .log_err()
                 && unclipped
                     .iter()
                     .all(|line| line.size(line_height).width <= truncate_width)
