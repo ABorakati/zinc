@@ -1560,7 +1560,21 @@ fn pick_field(
     cx.notify();
 }
 
-/// Choose an operator for a row. The value stays: the user may only have picked the wrong operator first.
+/// Whether a date condition has a period ("3 months") where the operator needs a date, or the other way round.
+fn is_date_for_period(field: &str, operator: saved_search_full::Operator, value: &str) -> bool {
+    use saved_search_full::Operator::IsInTheLast;
+    if value.trim().is_empty()
+        || operator.is_valueless()
+        || !saved_search_full::operators_for(field).contains(&IsInTheLast)
+    {
+        return false;
+    }
+    let unit = value.trim().trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+    is_period_unit(unit) != (operator == IsInTheLast)
+}
+
+/// Choose an operator for a row. The value stays when the operator can have it: the user may only have picked the
+/// wrong one first.
 fn pick_operator(
     this: &mut OverlayHostView,
     row_id: u64,
@@ -1581,7 +1595,13 @@ fn pick_operator(
         .unwrap_or(fallback_ph);
     if let Some(row) = this.advanced_search.root_group.find_row_mut(row_id) {
         row.operator = operator.as_str().to_owned();
-        row.input.update(cx, |input, cx| input.set_placeholder(hint.to_string(), cx));
+        let field = &row.field;
+        row.input.update(cx, |input, cx| {
+            input.set_placeholder(hint.to_string(), cx);
+            if is_date_for_period(field, operator, input.text()) {
+                input.set_text("", cx);
+            }
+        });
     }
     this.advanced_search.expanded_picker = None;
     this.advanced_search.refresh_preview(&this.state, cx);
@@ -3477,6 +3497,33 @@ mod tests {
                 let expected = leaf("title", operator.as_str(), searched);
                 assert_eq!(this.advanced_search.draft_tree(cx).children, [expected]);
             }
+        });
+    }
+
+    #[gpui::test]
+    fn a_date_and_a_period_do_not_take_the_place_of_each_other(cx: &mut TestAppContext) {
+        use saved_search_full::Operator::*;
+        with_one_condition(cx, |this, id, input, cx| {
+            pick_field(this, id, "dateAdded".to_owned(), cx);
+            for (typed, steps, expected) in [
+                ("2026-12-31", &[IsAfter, IsBefore][..], "2026-12-31"),
+                ("2026-12-31", &[IsAfter, IsInTheLast], ""),
+                ("2026-12-31", &[IsAfter, IsEmpty, IsInTheLast], ""),
+                ("7 days", &[IsInTheLast, IsAfter], ""),
+                ("7 days", &[IsInTheLast, IsEmpty, IsInTheLast], "7 days"),
+            ] {
+                pick_operator(this, id, steps[0], cx);
+                input.update(cx, |input, cx| input.set_text(typed, cx));
+                for operator in &steps[1..] {
+                    pick_operator(this, id, *operator, cx);
+                }
+                assert_eq!(input.read(cx).text(), expected, "{typed} {steps:?}");
+            }
+            // In a text, "3 months" is only words.
+            pick_field(this, id, "title".to_owned(), cx);
+            input.update(cx, |input, cx| input.set_text("3 months", cx));
+            pick_operator(this, id, Is, cx);
+            assert_eq!(input.read(cx).text(), "3 months");
         });
     }
 
