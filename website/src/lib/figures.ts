@@ -22,7 +22,8 @@ const pickFrom = (rows: string[][]) => (prefix: string) => {
 	if (!row) throw new Error(`README.md: no table row starts with "${prefix}"`);
 	return row;
 };
-const vs = pickFrom(tables(section("### Zinc against Zotero 10"))[0].rows);
+const vs = pickFrom(tables(section("### Zinc against Zotero 11"))[0].rows);
+const lo = pickFrom(tables(section("### Zinc against Zotero 11"))[1].rows);
 const word = pickFrom(tables(section("## The Word add-in"))[0].rows);
 
 /** "0.53 s (0.52 to 0.53)" as 530 (milliseconds), "783 MB (757 to 887)" as 783. */
@@ -32,16 +33,14 @@ function amount(cell: string): number {
 	const n = Number(m[1].replace(/,/g, ""));
 	return m[2] === "s" ? Math.round(n * 1000) : n;
 }
-const ready = vs("Library ready");
-const search = vs("Search through the local API, common word");
-const memory = vs("Memory, working set");
-const save = vs("Save a paper from the browser");
-const references = vs("Reference list, 50 papers in Vancouver");
+const ready = vs("Start: papers in the list");
+const search = vs("Search for an author");
+const memory = vs("Memory, 30 s after the start");
+const cite = lo("200 citations: from Enter");
 export const speedRaces: RaceData[] = [
-	{ id: "ready", label: "Library ready", icon: "app-window", what: "From launch until the library answers.", kind: "time", zotero: amount(ready[1]), zinc: amount(ready[2]) },
-	{ id: "search", label: "Search", icon: "search", what: "One search for a common word.", kind: "time", zotero: amount(search[1]), zinc: amount(search[2]) },
-	{ id: "save", label: "Save", icon: "globe", what: "The app's own part: from the browser's request until the paper is in the library. With each app's own browser button, from the click that saves to the paper on screen took about 0.5 s in Zinc and 1.5 s in Zotero.", kind: "time", zotero: amount(save[1]), zinc: amount(save[2]) },
-	{ id: "cite", label: "Cite", icon: "quote", what: "References for 50 papers in Vancouver style.", kind: "time", zotero: amount(references[1]), zinc: amount(references[2]) },
+	{ id: "ready", label: "Start", icon: "app-window", what: "From starting the app until your papers are in the list.", kind: "time", zotero: amount(ready[1]), zinc: amount(ready[2]) },
+	{ id: "search", label: "Search", icon: "search", what: "A search for an author, from the last letter until the list is there.", kind: "time", zotero: amount(search[1]), zinc: amount(search[2]) },
+	{ id: "cite", label: "Cite", icon: "quote", what: "One more citation in a LibreOffice document with 200, from Enter until the document is finished.", kind: "time", zotero: amount(cite[1]), zinc: amount(cite[2]) },
 	{ id: "memory", label: "Memory", icon: "memory-stick", what: "Memory in use with the library open, counting every process.", kind: "memory", zotero: amount(memory[1]), zinc: amount(memory[2]) },
 ];
 
@@ -64,18 +63,14 @@ void wordInsertApaWarm;
 const shown = (cell: string) => cell.replace(/\s*\(.*$/, "").replace(/\d{4,}/, (n) => Number(n).toLocaleString("en-GB"));
 export const speedTable = (
 	[
-		["app-window", "Window on screen", "Window on screen", "faster"],
-		["library", "Library ready", "Library ready", "faster"],
-		["search", "Search, common word", "Search through the local API, common word", "faster"],
-		["file-search", "Search, notes and PDF text", "Search through the local API, full text", "faster"],
-		["globe", "Save a paper, the app's part only", "Save a paper from the browser", "faster"],
-		["quote", "References for 50 papers", "Reference list, 50 papers in Vancouver", "faster"],
-		["memory-stick", "Memory in use", "Memory, working set", "less"],
-		["package", "Program folder", "Program folder", "smaller"],
-		["database", "Library file on disk", "Library database", "smaller"],
+		["app-window", "Window on screen", vs("Start: window on screen"), "faster"],
+		["library", "Papers in the list", ready, "faster"],
+		["search", "Search for an author", search, "faster"],
+		["quote", "Citation window, you can type", lo("Short document: you can type"), "faster"],
+		["file-text", "Cite among 200 citations", cite, "faster"],
+		["memory-stick", "Memory in use", memory, "less"],
 	] as const
-).map(([icon, label, prefix, better]) => {
-	const r = vs(prefix);
+).map(([icon, label, r, better]) => {
 	const [zotero, zinc] = [amount(r[1]), amount(r[2])];
 	return { icon, label, zotero: shown(r[1]), zinc: shown(r[2]), zincWins: zinc < zotero, times: `${times(zinc, zotero)} ${zinc < zotero ? better : "larger"}` };
 });

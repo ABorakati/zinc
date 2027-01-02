@@ -12,7 +12,7 @@
   <a href="https://github.com/ABorakati/citeproc-rs">citeproc-rs</a>
 </p>
 
-**Zinc is a fast, modern, Zotero-compatible reference manager for Windows, Linux, macOS and the browser. It reads and writes your Zotero library.** Built as a pure-Rust application on Zed's GPUI, it opens in about a third of a second, searches a 12,400-item library in milliseconds, uses a third of Zotero's working memory (248 MB vs 783 MB), and keeps saving references and inserting Word citations when the app is closed. It reads and syncs your Zotero data, runs Zotero's own translators, hosts sandboxed WebAssembly plugins, and includes a built-in MCP server for AI agents.
+**Zinc is a fast, modern, Zotero-compatible reference manager for Windows, Linux, macOS and the browser. It reads and writes your Zotero library.** Built as a pure-Rust application on Zed's GPUI, it shows a library of 12,000 papers about a third of a second after the start (Zotero 11: 3.6 s), searches it in milliseconds, uses less memory than Zotero, and keeps saving references and inserting Word citations when the app is closed. It reads and syncs your Zotero data, runs Zotero's own translators, hosts sandboxed WebAssembly plugins, and includes a built-in MCP server for AI agents.
 
 [![CI](https://github.com/ABorakati/zinc/actions/workflows/ci.yml/badge.svg)](https://github.com/ABorakati/zinc/actions/workflows/ci.yml)
 [![Website](https://img.shields.io/badge/website-aborakati.github.io%2Fzinc-084CCF)](https://aborakati.github.io/zinc/)
@@ -40,31 +40,32 @@ Everything in the screenshots on this page comes from a demo library of well-kno
 
 ## What is different
 
-Zinc opens the same kind of library as Zotero and speaks the same connector protocol. What differs is the engine underneath: a single native Rust binary with no Node or Bun runtime, no browser engine in the main window, and a pure-Rust PDF and citation stack. The numbers below compare it with an installed **Zotero 10.0.7** on one Windows 11 x64 machine, using a copy of a real library with 12,454 top-level items. The full tables, ranges and method are under [Benchmarks](#benchmarks).
+Zinc opens the same kind of library as Zotero and speaks the same connector protocol. What differs is the engine underneath: a single native Rust binary with no Node or Bun runtime, no browser engine in the main window, and a pure-Rust PDF and citation stack. The numbers below compare it with **Zotero 11.0.1**, on one Linux computer and with the same 12,000 made-up papers in both. The full tables, ranges and method are under [Benchmarks](#benchmarks).
 
 ### Fast
 
-| | Zotero 10.0.7 | Zinc |
+| | Zotero 11.0.1 | Zinc 0.10.4 |
 | --- | --- | --- |
-| Window on screen | 1.83 s | 0.34 s |
-| Library ready | 16.3 s | 0.52 s |
-| Search a 12.4k-item library | 1.9 to 2.0 s | 8 to 13 ms |
+| Start until your papers are shown | 3.59 s | 0.36 s |
+| Search for an author, from the last letter | 0.72 s | 0.22 s |
+| Cite in a document with 200 citations, from Enter until it is finished | 0.75 s | 0.33 s |
+| Memory in use | 427 MB | 315 MB |
 
-![Zotero and Zinc opening a library of 12,000 papers side by side, in real time: Zinc shows it after 1.1 s, Zotero after 5.7 s](docs/screenshots/film-open.gif)
+![Zotero 11 and Zinc starting side by side, in real time: Zinc shows 12,000 papers after 0.36 s, Zotero after 3.59 s](docs/screenshots/film-start.gif)
 
-*Both apps opening the same 12,000 papers on one Windows 11 PC, in real time (Zotero 10.0.11, a test build of Zinc 0.9.2). This library holds papers only. The table above uses a real library, with notes and attachments too.*
+*Both apps starting with the same 12,000 papers on one Linux computer, in real time (Zotero 11.0.1, Zinc 0.10.4).*
 
 ![Zotero 11 and Zinc adding a citation in LibreOffice side by side, in real time: Zinc shows the paper after 1.0 s, Zotero after 2.2 s](docs/screenshots/film-cite.gif)
 
-*Both apps adding a citation in LibreOffice on one Linux computer, in real time, from a made-up library of 12,000 papers (Zotero 11.0.1, Zinc 0.10.4). The search is typed at 12 letters a second in both. [All times](#citing-in-libreoffice-zinc-against-zotero-11)*
+*Both apps adding a citation in LibreOffice on one Linux computer, in real time, from a made-up library of 12,000 papers (Zotero 11.0.1, Zinc 0.10.4). The search is typed at 12 letters a second in both. [All times](#citing-in-libreoffice)*
 
-Start-up is **5.4× faster** to a window (0.34 s warm median, 0.32 to 0.37 s) and **31× faster** to a usable library (0.52 s vs 16.3 s). Searches answer roughly **140 to 260× faster** on a library of the same size: 7.6 ms for a specific term, 7.8 ms for a word found only in notes, and 13.2 ms for a common word matching ~3,700 items. Citations are formatted in pure Rust by [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs) — a 200-citation APA document takes **31 ms** from scratch, against **6.0 s** with the optional `citeproc-js` in Zinc, and changing one item in it takes **4.3 ms** (**0.8 ms** in Vancouver) (see [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)). In the pure-Rust PDF reader, pages use hardware-accelerated GPU rendering (`vello`, with automatic CPU SIMD fallback at about 15 ms for a 2× HiDPI 1224×1584 page) and structured Reading View reflow takes 1.2 ms (down from 5 to 6 s with the old JS document worker).
+Your papers are there about **10× sooner** after the start, a search is about **3× faster**, and a citation in a long document about **2× faster**. Earlier measurements on Windows with Zotero 10 are under [Benchmarks](#zinc-against-zotero-10). Citations are formatted in pure Rust by [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs) — a 200-citation APA document takes **31 ms** from scratch, against **6.0 s** with the optional `citeproc-js` in Zinc, and changing one item in it takes **4.3 ms** (**0.8 ms** in Vancouver) (see [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)). In the pure-Rust PDF reader, pages use hardware-accelerated GPU rendering (`vello`, with automatic CPU SIMD fallback at about 15 ms for a 2× HiDPI 1224×1584 page) and structured Reading View reflow takes 1.2 ms (down from 5 to 6 s with the old JS document worker).
 
 ### Light
 
 - **One native Rust process, zero Bun/Node runtime.** Zinc runs as a single native executable (`zinc-gpui.exe`, 161 MB in v0.9.0; 204 MB full installed folder with `zinc-host` and the Word add-in; 78 MB portable `.zip` — vs 241 MB for Zotero 10.0.7), bundling `citeproc-rs`, 63 CSL locales, a text recognition engine for scanned PDFs, GPU PDF shaders, `hayro 0.10`, and `wasmtime` in one executable where Zotero 10 ran three processes (with optional `citeproc-js` running in a standalone Static Hermes sidecar downloaded on demand — no embedded V8 or Brimstone engine). The library window is drawn directly on the GPU through Zed's GPUI instead of a web view.
-- **One-third of Zotero's working memory.** Working set is 248 MB (160 MB private RAM) against 783 MB for Zotero with a 12,454-item library open — and 4.9× lower private RAM than Zinc's earlier Bun AOT build (791 MB).
-- **Smaller program folder, larger index database.** The full installed folder is 204 MB, with `zinc-host` and the Word add-in, against 241 MB for Zotero. The real library SQLite file is larger (399 MB against 175 MB) because it maintains precomputed FTS5 full-text tables and a different schema layout.
+- **Less memory than Zotero.** With 12,000 papers open, Zinc uses 315 MB and Zotero 11 427 MB, counting every process. With Zotero 10 on Windows it was 248 MB against 783 MB.
+- **Larger index database.** The library file is larger than Zotero's (399 MB against 175 MB for one real library), because it keeps a full-text index.
 
 ### Modern
 
@@ -247,7 +248,7 @@ The sidebar in the first screenshot shows coloured collections with icons, a pin
 
 ## Benchmarks
 
-How long Zinc takes to open, search and show a PDF, and how much memory it uses, timed on one Windows 11 computer. Times vary between runs on a busy machine, and the ranges show by how much, so treat them as a guide.
+How long Zinc takes to open, search and show a PDF, and how much memory it uses, Times vary between runs on a busy machine, and the ranges show by how much, so treat them as a guide. The comparison with Zotero 11 was made on Linux, and the older one with Zotero 10 on Windows 11.
 
 ### Zinc against Zotero 10
 
@@ -278,7 +279,22 @@ Both apps opened a library with 12,454 items: Zotero a copy of a real one (82 co
 - **Sizes**: the program folder (`C:\Program Files\Zotero`; Zinc v0.9.0's full installed folder, including `connector/zinc-host.exe` and the Word add-in, is **204 MB**, or **170 MB** for `zinc-gpui.exe` + `vendor/` alone; downloadable `Zinc-win-Portable.zip` is **78 MB**) and the real library database file (`zotero.sqlite` at 175 MB vs Zinc's real 12,454-item SQLite library with FTS5 tables at 399 MB). The made-up benchmark library is **306 MB**.
 - **Isolation**: Zotero ran from a new profile (`-profile`, `-no-remote`) on a copy with sync, updates and background renaming off. Zinc ran with `ZN_AUTOMATION=1`, isolated `APPDATA`/`LOCALAPPDATA`, and a throwaway copy on port 23919 with sync off. Neither real library was modified.
 
-### Citing in LibreOffice: Zinc against Zotero 11
+### Zinc against Zotero 11
+
+**Zotero 11.0.1** and **Zinc 0.10.4** with the same 12,000 made-up papers and their default settings, on 2 January 2027. The middle result, with the slowest run in brackets.
+
+| Measure | Zotero 11.0.1 | Zinc 0.10.4 |
+| --- | --- | --- |
+| Start: window on screen | 0.82 s (0.83) | 0.27 s (0.28) |
+| Start: papers in the list | 3.59 s (3.67) | 0.36 s (0.36) |
+| Start: a click selects a paper | 3.74 s (3.81) | 0.40 s (0.43) |
+| Search for an author, from the last letter to the list | 0.72 s (0.74) | 0.22 s (0.24) |
+| Memory, 30 s after the start | 427 MB | 315 MB |
+| Memory, after 36 searches and some scrolling | 478 MB | 423 MB |
+
+*How measured:* on one Linux computer (AMD Ryzen 5 5600G with its built-in graphics, 27 GB memory, Ubuntu 26.04, X11, 1440 x 900 at 60 Hz). A program starts each app, clicks and types, and photographs the screen about 600 times a second, in the same way for both; a single time is right to about 25 ms. Start: five warm starts each, after one that does not count, with the files already in the computer's memory. Search: ten runs, 12 letters a second, and both find the same 23 papers. Memory: one reading of all processes of the app (PSS), no PDF open. Zinc was a release build of the same code without link-time optimisation. Windows and macOS were not measured.
+
+#### Citing in LibreOffice
 
 From the click on **Add/Edit Citation** in LibreOffice Writer, with **Zotero 11.0.1** and **Zinc 0.10.4**, each with the same made-up library of 12,000 papers. The middle result, with the slowest run in brackets.
 

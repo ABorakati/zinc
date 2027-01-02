@@ -17,12 +17,12 @@ const more = [
 ];
 const same = [["tags", "Collections and tags"], ["notebook-pen", "Notes"], ["book-open-text", "Reading view"], ["volume-2", "Read Aloud"], ["archive", "Snapshots and EPUB"], ["panel-right", "Word on Windows"], ["file-text", "LibreOffice"], ["globe", "Browser button"], ["arrow-left-right", "Import and export"], ["quote", "Citation styles"], ["move", "Drag citations into other apps"], ["key-round", "Library sign-in for PDFs"], ["file-search", "Find full text"], ["compass", "Lookup engines"], ["copy-minus", "Duplicate merging"], ["user-round", "My Publications"], ["plug", "Local API"]];
 ---
-<Site page="compare" title="Compare with Zotero 10" description="Zinc beside Zotero 10: start-up, search and memory measured on the same size of library, and what Zinc adds." close="Try it beside Zotero">
+<Site page="compare" title="Compare with Zotero" description="Zinc beside Zotero 11: start-up, search, citing and memory measured with the same library, and what Zinc adds." close="Try it beside Zotero">
 	<section class="hero">
 		<div class="wrap">
 			<div class="top">
 				<h1 class="display">Zinc beside Zotero</h1>
-				<p class="top-side">You can use both on the same library. This page compares Zinc with Zotero 10.0.7.</p>
+				<p class="top-side">You can use both on the same library. The times are for Zotero 11.0.1. The features were compared with Zotero 10.0.7.</p>
 			</div>
 			<div class="suits">
 				<h2>Zinc suits you if</h2>
@@ -34,19 +34,18 @@ const same = [["tags", "Collections and tags"], ["notebook-pen", "Notes"], ["boo
 	<section class="part">
 		<div class="wrap aside">
 			<div>
-				<h2 class="h2">Speed and size</h2>
-				<p>Each figure is the middle of several runs. Only the library file is larger in Zinc, which keeps a full-text index.</p>
+				<h2 class="h2">Speed and memory</h2>
+				<p>Times are the middle of several runs. The library file is larger in Zinc, which keeps a full-text index.</p>
 			</div>
 			<div class="aside-body">
 				<table class="rows speed" data-reveal>
-					<thead><tr><th scope="col">Lower is better</th><th scope="col">Zotero 10</th><th scope="col">Zinc</th></tr></thead>
+					<thead><tr><th scope="col">Lower is better</th><th scope="col">Zotero 11</th><th scope="col">Zinc</th></tr></thead>
 					<tbody>{speedTable.map((r, i) => <tr style={`--r:${i}`}><th scope="row"><span class="with-icon"><Icon name={r.icon} size={18} />{r.label}</span></th><td class:list={{ best: !r.zincWins }}>{r.zotero}</td><td class:list={{ best: r.zincWins }}><span class:list={["times", { worse: !r.zincWins }]}>{r.times}</span>{r.zinc}</td></tr>)}</tbody>
 				</table>
 				<details class="method">
 					<summary>How this was measured</summary>
-					<p>All tests ran on one Windows 11 computer. For start-up, search and memory, both apps held 12,454 items. Zotero 10.0.7 ran three times on a copy of a real library. Zinc 0.9.0 started five times warm, on a synthetic library with as many items.</p>
-					<p>Saving a paper and the reference list were timed later, with Zinc 0.9.1 and Zotero 10.0.11. Both started five times with an empty library and got the same requests.</p>
-					<p>The first launch after unpacking Zinc was slower: 1.08 s to a window and 1.14 s to a ready library. The library file sizes come from real libraries in both apps. <a href={`${readme}#benchmarks`}>All results and ranges</a></p>
+					<p>On one Linux computer, with the same 12,000 made-up papers in Zotero 11.0.1 and Zinc 0.10.4 and the default settings of both. A program starts the apps, clicks and types, and photographs the screen about 600 times a second. The starts are warm: the files were already in the computer's memory.</p>
+					<p>Windows and macOS were not measured with Zotero 11. Older results for Windows, with Zotero 10, are in the full list. <a href={`${readme}#benchmarks`}>All results and how they were made</a></p>
 				</details>
 			</div>
 		</div>
