@@ -783,10 +783,12 @@ pub fn render_sort_bar(
     let gap_x = if full { 8. } else { 6. };
     let pad_x = if full { 20. } else { 12. };
 
-    // Left controls (optional Select All in Cards view + Group + Sort + Level chips + Add level); wraps cleanly when narrow.
+    // Left controls (optional Select All in Cards view + Group + Sort + Level chips + Add level). Only these wrap: what
+    // is at the end of the bar stays on the first line.
     let mut left_controls = div()
         .flex_row_dir(theme.dir)
         .flex_wrap()
+        .flex_1()
         .min_w_0()
         .items_center()
         .gap_x(px(gap_x))
@@ -1051,7 +1053,7 @@ pub fn render_sort_bar(
         })
         .child(gpui::canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(icon("settings-2", 14., theme.muted_foreground));
-    let right_controls = div().flex().flex_none().items_center();
+    let right_controls = div().flex().flex_none().h(px(26.)).items_center();
     let right_controls = match &this.new_tab {
         Some(page) => {
             let count = crate::scrollbar::items_phrase(page.count(page.scope) as i64);
@@ -1075,14 +1077,11 @@ pub fn render_sort_bar(
         .id("items-sort-bar")
         .debug_selector(|| "items-sort-bar".into())
         .flex_row_dir(theme.dir)
-        .flex_wrap()
         .flex_none()
         .w_full()
         .min_w_0()
-        .items_center()
-        .justify_between()
-        .gap_x(px(8.))
-        .gap_y(px(5.))
+        .items_start()
+        .gap(px(8.))
         .border_b_1()
         .border_color(theme.border)
         .px(px(pad_x))

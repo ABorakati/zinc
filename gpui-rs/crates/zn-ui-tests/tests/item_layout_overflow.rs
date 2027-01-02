@@ -15,7 +15,7 @@ use zn_ui_list::{
     card_action_button_width, fit_card_actions, fit_tag_pills, sort_bar_mode_for_width,
     tag_overflow_chip_width, tag_pill_width, tags_row_width, toolbar_mode_for_width,
 };
-use zn_ui_state::{AppState, CardDensity, GroupBy, ViewMode};
+use zn_ui_state::{SortLevel, AppState, CardDensity, GroupBy, ViewMode};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn close(a: f32, b: f32) -> bool {
@@ -202,6 +202,10 @@ fn narrow_list_toolbar_and_sort_bar_stay_within_bounds_and_never_clip(cx: &mut T
     let mut app =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
     app.group_by = GroupBy::Year;
+    // With three levels the chips need more than one line.
+    app.sort_levels = ["year", "dateAdded", "creator"]
+        .map(|key| SortLevel { key: key.to_owned(), dir: SortLevel::default_dir_for(key) })
+        .to_vec();
     app.reload_all_sync();
     cx.update(|cx| cx.set_global(app.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app));
@@ -274,6 +278,12 @@ fn narrow_list_toolbar_and_sort_bar_stay_within_bounds_and_never_clip(cx: &mut T
                 "{name} right edge {right} clipped past {pane_w}px"
             );
         }
+
+        assert!(
+            customise.right() > sort_bar.right() - px(24.) && customise.top() < group_chip.bottom(),
+            "customise stays at the end of the first line at {pane_w}px: {customise:?} in {sort_bar:?}"
+        );
+        assert!(add_level.right() <= customise.left(), "the chips stay beside it at {pane_w}px");
 
         // Verify the expected toolbar collapse tier fired at each width.
         if pane_w >= 660.0 {
