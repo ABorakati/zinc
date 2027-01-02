@@ -6,8 +6,8 @@
 //! - the converter does not emit the deprecated CSL `event` variable (only `event-title`).
 
 use super::{
-    parse_extra_field, to_csl_date, zotero_item_to_csl_json, zotero_item_to_csl_json_with,
-    zotero_type_to_csl,
+    normalize_item_for_bbt, parse_extra_field, to_csl_date, zotero_item_to_csl_json,
+    zotero_item_to_csl_json_with, zotero_type_to_csl,
 };
 use serde_json::{json, Value};
 
@@ -344,4 +344,127 @@ fn to_csl_date_formats() {
     );
     assert_eq!(to_csl_date("n.d."), Some(json!({ "literal": "n.d." })));
     assert_eq!(to_csl_date("  "), None);
+}
+
+#[test]
+fn to_csl_date_preserves_ranges_circa_ancient_and_multipart_dates() {
+    assert_eq!(
+        to_csl_date("2019/2021"),
+        Some(json!({ "date-parts": [[2019], [2021]] }))
+    );
+    assert_eq!(
+        to_csl_date("2019-05/2021-06"),
+        Some(json!({ "date-parts": [[2019, 5], [2021, 6]] }))
+    );
+    assert_eq!(
+        to_csl_date("1850~"),
+        Some(json!({ "date-parts": [[1850]], "circa": true }))
+    );
+    assert_eq!(
+        to_csl_date("c. 1890"),
+        Some(json!({ "date-parts": [[1890]], "circa": true }))
+    );
+    assert_eq!(
+        to_csl_date("2019~/2021~"),
+        Some(json!({ "date-parts": [[2019], [2021]], "circa": true }))
+    );
+    assert_eq!(
+        to_csl_date("-0429"),
+        Some(json!({ "date-parts": [[-429]] }))
+    );
+    assert_eq!(
+        to_csl_date("429 BCE"),
+        Some(json!({ "date-parts": [[-429]] }))
+    );
+    assert_eq!(
+        to_csl_date("January 10, 200 BCE"),
+        Some(json!({ "date-parts": [[-200, 1, 10]] }))
+    );
+    assert_eq!(
+        to_csl_date("1000-900 BCE"),
+        Some(json!({ "date-parts": [[-1000], [-900]] }))
+    );
+    assert_eq!(
+        to_csl_date("2021-00-00 2021/2026"),
+        Some(json!({ "date-parts": [[2021], [2026]] }))
+    );
+    assert_eq!(
+        to_csl_date("1900-00-00 ca. 1900"),
+        Some(json!({ "date-parts": [[1900]], "circa": true }))
+    );
+    assert_eq!(
+        to_csl_date("08/2020"),
+        Some(json!({ "date-parts": [[2020, 8]] }))
+    );
+    assert_eq!(
+        to_csl_date("\"Spring 2020\""),
+        Some(json!({ "literal": "Spring 2020" }))
+    );
+    assert_eq!(
+        to_csl_date("\u{201c}c. 1850\u{201d}"),
+        Some(json!({ "literal": "c. 1850" }))
+    );
+    assert_eq!(
+        to_csl_date("2020-02-31"),
+        Some(json!({ "raw": "2020-02-31" }))
+    );
+    assert_eq!(
+        to_csl_date("2021-02-29"),
+        Some(json!({ "raw": "2021-02-29" }))
+    );
+    assert_eq!(
+        to_csl_date("2020-04-31"),
+        Some(json!({ "raw": "2020-04-31" }))
+    );
+    assert_eq!(
+        to_csl_date("February 30, 2020"),
+        Some(json!({ "raw": "February 30, 2020" }))
+    );
+    let quoted_item = zotero_item_to_csl_json(&d(json!({
+        "itemType": "book",
+        "title": "Quoted Date",
+        "date": "\"2020-05-01\""
+    })));
+    assert_eq!(quoted_item["issued"], json!({ "literal": "2020-05-01" }));
+}
+
+#[test]
+fn normalize_item_for_bbt_and_citation_preserve_range_circa_and_negative_years() {
+    for (issued, expected) in [
+        (json!({ "date-parts": [[2019], [2021]] }), "2019/2021"),
+        (
+            json!({ "date-parts": [[2019, 5], [2021, 6]] }),
+            "2019-05/2021-06",
+        ),
+        (json!({ "date-parts": [[1850]], "circa": true }), "c. 1850"),
+        (
+            json!({ "date-parts": [[2019], [2021]], "circa": true }),
+            "c. 2019/2021",
+        ),
+        (json!({ "date-parts": [[-50]] }), "-0050"),
+        (json!({ "date-parts": [[-500], [-400]] }), "-0500/-0400"),
+    ] {
+        let norm = normalize_item_for_bbt(&json!({
+            "id": "k1",
+            "type": "book",
+            "title": "Test",
+            "issued": issued
+        }));
+        assert_eq!(norm["date"], expected, "normalize {issued}");
+        assert_eq!(to_csl_date(expected), Some(issued.clone()));
+    }
+
+    let patent = zotero_item_to_csl_json(&d(json!({
+        "itemType": "patent",
+        "title": "Sensor",
+        "issueDate": "2021/2022",
+        "filingDate": "2019-01-10",
+        "priorityDate": "c. 2018-05"
+    })));
+    assert_eq!(patent["issued"], json!({ "date-parts": [[2021], [2022]] }));
+    assert_eq!(patent["submitted"], json!({ "date-parts": [[2019, 1, 10]] }));
+    assert_eq!(
+        patent["original-date"],
+        json!({ "date-parts": [[2018, 5]], "circa": true })
+    );
 }

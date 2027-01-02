@@ -13,7 +13,23 @@ const RAW_SCHEMA_JSON: &str = include_str!("../schema/schema.json");
 struct RawSchema {
     version: u32,
     item_types: Vec<RawItemType>,
+    #[serde(default)]
+    meta: RawSchemaMeta,
     locales: HashMap<String, RawLocale>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSchemaMeta {
+    #[serde(default)]
+    fields: HashMap<String, RawFieldMeta>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFieldMeta {
+    #[serde(rename = "type", default)]
+    field_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,6 +112,7 @@ struct SchemaCache {
     api_schema: ZoteroSchema,
     lookup: HashMap<String, ItemTypeSchema>,
     canonical_fields: HashMap<String, String>,
+    date_fields: HashSet<String>,
 }
 
 static CACHE: OnceLock<SchemaCache> = OnceLock::new();
@@ -112,10 +129,26 @@ fn cache() -> &'static SchemaCache {
         let mut api_types = Vec::with_capacity(raw.item_types.len());
         let mut lookup = HashMap::with_capacity(raw.item_types.len());
         let mut canonical_fields = HashMap::with_capacity(loc.fields.len() + 8);
+        let mut date_fields: HashSet<String> = raw
+            .meta
+            .fields
+            .iter()
+            .filter(|(_, m)| m.field_type.as_deref() == Some("date"))
+            .map(|(k, _)| k.clone())
+            .collect();
 
         for t in &raw.item_types {
             for f in &t.fields {
                 canonical_fields.insert(f.field.to_ascii_lowercase(), f.field.clone());
+                if f.base_field.as_deref().is_some_and(|bf| {
+                    raw.meta
+                        .fields
+                        .get(bf)
+                        .and_then(|m| m.field_type.as_deref())
+                        == Some("date")
+                }) {
+                    date_fields.insert(f.field.clone());
+                }
             }
             if t.item_type == "annotation" {
                 continue;
@@ -210,12 +243,20 @@ fn cache() -> &'static SchemaCache {
             api_schema,
             lookup,
             canonical_fields,
+            date_fields,
         }
     })
 }
 
 pub fn schema_version() -> u32 {
     cache().api_schema.version
+}
+
+/// True for bibliographic date fields stored in Zotero's multipart format
+/// (`date`, `filingDate`, `originalDate`, and any type-specific field mapped to them).
+/// False for timestamps such as `accessDate`, `dateAdded`, and `dateModified`.
+pub fn is_date_field(field: &str) -> bool {
+    cache().date_fields.contains(field)
 }
 
 pub fn get_schema() -> &'static ZoteroSchema {
@@ -385,6 +426,31 @@ mod tests {
             canonical_field("publicationtitle"),
             Some("publicationTitle")
         );
+    }
+
+    #[test]
+    fn date_fields_come_from_schema_meta_and_base_mappings() {
+        for field in [
+            "date",
+            "filingDate",
+            "originalDate",
+            "dateDecided",
+            "dateEnacted",
+            "issueDate",
+            "priorityDate",
+        ] {
+            assert!(is_date_field(field), "expected {field} to be a date field");
+        }
+        for field in [
+            "accessDate",
+            "dateAdded",
+            "dateModified",
+            "title",
+            "extra",
+            "unknownField",
+        ] {
+            assert!(!is_date_field(field), "expected {field} not to be a date field");
+        }
     }
 
     #[test]

@@ -390,3 +390,72 @@ fn import_keeps_valid_records_alongside_shape_errors() {
         assert_eq!(rejected["errors"].as_array().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn date_ranges_circa_and_negative_years_survive_csl_json_round_trip() {
+    for (issued, expected_field) in [
+        (json!({"date-parts": [[2019], [2021]]}), "2019/2021"),
+        (
+            json!({"date-parts": [[2019, 5], [2021, 6]]}),
+            "2019-05/2021-06",
+        ),
+        (json!({"date-parts": [[1850]], "circa": true}), "c. 1850"),
+        (
+            json!({"date-parts": [[2019], [2021]], "circa": true}),
+            "c. 2019/2021",
+        ),
+        (json!({"date-parts": [[-429]]}), "-0429"),
+        (json!({"date-parts": [[-50]]}), "-0050"),
+        (json!({"date-parts": [[-500], [-400]]}), "-0500/-0400"),
+        (
+            json!({"date-parts": [[-500], [-400]], "circa": true}),
+            "c. -0500/-0400",
+        ),
+    ] {
+        let item = import_one(json!({
+            "type": "book",
+            "title": "Chronicle of Ranges",
+            "issued": issued
+        }));
+        assert_eq!(item["date"], expected_field, "import {issued}");
+        let back = export_one(item);
+        assert_eq!(back["issued"], issued, "export {expected_field}");
+    }
+
+    let patent = import_one(json!({
+        "type": "patent",
+        "title": "Optical Sensor",
+        "issued": {"date-parts": [[2021, 6, 15]]},
+        "submitted": {"date-parts": [[2019, 1, 10]]},
+        "original-date": {"date-parts": [[2018, 5], [2018, 6]], "circa": true}
+    }));
+    assert_eq!(patent["issueDate"], "2021-06-15");
+    assert_eq!(patent["filingDate"], "2019-01-10");
+    assert_eq!(patent["priorityDate"], "c. 2018-05/2018-06");
+    let patent_back = export_one(patent);
+    assert_eq!(patent_back["issued"], json!({"date-parts": [[2021, 6, 15]]}));
+    assert_eq!(patent_back["submitted"], json!({"date-parts": [[2019, 1, 10]]}));
+    assert_eq!(
+        patent_back["original-date"],
+        json!({"date-parts": [[2018, 5], [2018, 6]], "circa": true})
+    );
+
+    // Non-patent items preserve `submitted` via `Extra: Submitted: ...` and round-trip it.
+    let article = import_one(json!({
+        "type": "article-journal",
+        "title": "Submitted Preprint",
+        "issued": {"date-parts": [[2024]]},
+        "submitted": {"date-parts": [[2023, 11, 12]]}
+    }));
+    assert!(
+        article["extra"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Submitted: 2023-11-12")
+    );
+    let article_back = export_one(article);
+    assert_eq!(
+        article_back["submitted"],
+        json!({"date-parts": [[2023, 11, 12]]})
+    );
+}

@@ -134,6 +134,10 @@ fn str_val(v: Option<&Value>) -> Option<String> {
     }
 }
 
+fn first_raw_str(obj: &Map<String, Value>, fields: &[&str]) -> Option<String> {
+    fields.iter().find_map(|&field| str_val(obj.get(field)))
+}
+
 fn first_str(obj: &Map<String, Value>, fields: &[&str]) -> Option<String> {
     for &field in fields {
         if let Some(mut s) = str_val(obj.get(field)) {
@@ -160,199 +164,10 @@ fn first_isbn(raw: &str) -> String {
         .to_owned()
 }
 
-fn month_number(s: &str) -> Option<i32> {
-    let lower = s.trim_end_matches('.').to_ascii_lowercase();
-    match lower.as_str() {
-        "jan" | "january" => Some(1),
-        "feb" | "february" => Some(2),
-        "mar" | "march" => Some(3),
-        "apr" | "april" => Some(4),
-        "may" => Some(5),
-        "jun" | "june" => Some(6),
-        "jul" | "july" => Some(7),
-        "aug" | "august" => Some(8),
-        "sep" | "sept" | "september" => Some(9),
-        "oct" | "october" => Some(10),
-        "nov" | "november" => Some(11),
-        "dec" | "december" => Some(12),
-        _ => None,
-    }
-}
-
-fn strip_ordinal_suffix(tok: &str) -> &str {
-    for suffix in ["st", "nd", "rd", "th", "ST", "ND", "RD", "TH"] {
-        if let Some(rest) = tok.strip_suffix(suffix) {
-            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-                return rest;
-            }
-        }
-    }
-    tok
-}
-
-fn parse_single_date(raw: &str) -> Option<Vec<i32>> {
-    let cleaned = raw.trim().replace(',', " ");
-    let s = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.is_empty() {
-        return None;
-    }
-
-    // Zotero multipart "YYYY-MM-DD <original text>" or ISO timestamp "YYYY-MM-DDTHH:MM:SSZ"
-    let iso_head = s.split(['T', ' ']).next().unwrap_or(s.as_str());
-    if let Some(parts) = parse_iso_date(iso_head) {
-        if iso_head.len() == s.len()
-            || s.as_bytes().get(iso_head.len()) == Some(&b'T')
-            || (iso_head.len() == 10 && s.as_bytes().get(10) == Some(&b' '))
-        {
-            return Some(parts);
-        }
-    }
-
-    // Slash or dot numeric: MM/DD/YYYY or DD/MM/YYYY
-    let sep_tokens: Vec<&str> = s.split(['/', '.']).collect();
-    if sep_tokens.len() == 3
-        && sep_tokens
-            .iter()
-            .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-    {
-        if sep_tokens[2].len() == 4 {
-            let a: i32 = sep_tokens[0].parse().ok()?;
-            let b: i32 = sep_tokens[1].parse().ok()?;
-            let y: i32 = sep_tokens[2].parse().ok()?;
-            if a > 12 && (1..=12).contains(&b) && (1..=31).contains(&a) {
-                return Some(vec![y, b, a]);
-            }
-            if (1..=12).contains(&a) && (1..=31).contains(&b) {
-                return Some(vec![y, a, b]);
-            }
-        }
-    }
-
-    // Space-separated text dates: "May 4 2020", "4 May 2020", "May 2020"
-    let words: Vec<&str> = s.split_whitespace().collect();
-    match words.as_slice() {
-        [m_tok, d_tok, y_tok] => {
-            if let (Some(mo), Ok(day), Ok(yr)) = (
-                month_number(m_tok),
-                strip_ordinal_suffix(d_tok).parse::<i32>(),
-                y_tok.parse::<i32>(),
-            ) {
-                if (1..=31).contains(&day) {
-                    return Some(vec![yr, mo, day]);
-                }
-            }
-            if let (Ok(day), Some(mo), Ok(yr)) = (
-                strip_ordinal_suffix(m_tok).parse::<i32>(),
-                month_number(d_tok),
-                y_tok.parse::<i32>(),
-            ) {
-                if (1..=31).contains(&day) {
-                    return Some(vec![yr, mo, day]);
-                }
-            }
-        }
-        [m_tok, y_tok] => {
-            if let (Some(mo), Ok(yr)) = (month_number(m_tok), y_tok.parse::<i32>()) {
-                return Some(vec![yr, mo]);
-            }
-        }
-        _ => {}
-    }
-
-    None
-}
-
-fn parse_iso_date(s: &str) -> Option<Vec<i32>> {
-    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, s)
-    };
-    let parts: Vec<&str> = body.split(['-', '/', '.']).collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    if parts[0].is_empty() || parts[0].len() > 4 || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut year: i32 = parts[0].parse().ok()?;
-    if neg {
-        year = -year;
-    }
-    let mut out = vec![year];
-    if let Some(m_str) = parts.get(1) {
-        if m_str.is_empty() || m_str.len() > 2 || !m_str.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let m: i32 = m_str.parse().ok()?;
-        if m == 0 {
-            return Some(out);
-        }
-        if !(1..=12).contains(&m) {
-            return None;
-        }
-        out.push(m);
-        if let Some(d_str) = parts.get(2) {
-            if d_str.is_empty() || d_str.len() > 2 || !d_str.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let d: i32 = d_str.parse().ok()?;
-            if d == 0 {
-                return Some(out);
-            }
-            if !(1..=31).contains(&d) {
-                return None;
-            }
-            out.push(d);
-        }
-    }
-    Some(out)
-}
-
-/// Convert a Zotero date string into a CSL-JSON date object (`{"date-parts": ...}`, `{"raw": ...}`, or `{"literal": ...}`).
+/// Convert a Zotero date string into a CSL-JSON date object (`{"date-parts": ...}`,
+/// optionally with `"circa": true`, or `{"raw": ...}` / `{"literal": ...}`).
 pub fn to_csl_date(raw: &str) -> Option<Value> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    if let Some(single) = parse_single_date(s) {
-        return Some(json!({ "date-parts": [single] }));
-    }
-
-    // Range like "2019-2020", "2019/2020", "2019–2020", "May 3 - May 5, 2020"
-    for sep in [" - ", " – ", " — ", "–", "—", "/"] {
-        if let Some((left, right)) = s.split_once(sep) {
-            if let (Some(a), Some(b)) = (parse_single_date(left), parse_single_date(right)) {
-                return Some(json!({ "date-parts": [a, b] }));
-            }
-        }
-    }
-    // Tight hyphen year range "2019-2020"
-    if let Some((left, right)) = s.split_once('-') {
-        if left.trim().len() == 4
-            && right.trim().len() == 4
-            && left.trim().bytes().all(|b| b.is_ascii_digit())
-            && right.trim().bytes().all(|b| b.is_ascii_digit())
-        {
-            if let (Ok(y1), Ok(y2)) = (left.trim().parse::<i32>(), right.trim().parse::<i32>()) {
-                return Some(json!({ "date-parts": [[y1], [y2]] }));
-            }
-        }
-    }
-
-    // Contains a 4-digit year somewhere (e.g. "Spring 2020"): let citeproc/Hayagriva parse `raw`,
-    // or fall back to extracting the year if needed.
-    if has_four_digit_year(s) {
-        return Some(json!({ "raw": s }));
-    }
-
-    Some(json!({ "literal": s }))
-}
-
-fn has_four_digit_year(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.windows(4).any(|w| w.iter().all(|c| c.is_ascii_digit()))
+    zn_base::date::to_csl_date(raw)
 }
 
 // ---- CSL 1.0.2 name-particle and suffix parsing --------------------------------------------------
@@ -1320,11 +1135,11 @@ pub fn zotero_item_to_csl_json_with(item: &Value, include_paper_urls: bool) -> V
         ),
         ("accessed", &["accessDate"]),
         ("submitted", &["filingDate"]),
-        ("original-date", &["originalDate"]),
+        ("original-date", &["originalDate", "priorityDate"]),
     ];
 
     for &(csl_date_var, zotero_fields) in DATE_MAPPINGS {
-        if let Some(raw_date) = first_str(obj, zotero_fields) {
+        if let Some(raw_date) = first_raw_str(obj, zotero_fields) {
             if let Some(parsed) = to_csl_date(&raw_date) {
                 out.insert(csl_date_var.to_owned(), parsed);
             }
@@ -1437,27 +1252,10 @@ pub(crate) fn normalize_item_for_bbt(item: &Value) -> Value {
 
     // If CSL-JSON `issued` was provided without Zotero `date`, synthesize `date`.
     if !obj.contains_key("date") {
-        if let Some(issued) = obj.get("issued").and_then(Value::as_object) {
-            if let Some(first_part) = issued
-                .get("date-parts")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_array)
-            {
-                let nums: Vec<i64> = first_part.iter().filter_map(Value::as_i64).collect();
-                let formatted = match nums.as_slice() {
-                    [y] => Some(format!("{y:04}")),
-                    [y, m] => Some(format!("{y:04}-{m:02}")),
-                    [y, m, d, ..] => Some(format!("{y:04}-{m:02}-{d:02}")),
-                    _ => None,
-                };
-                if let Some(date_str) = formatted {
-                    obj.insert("date".to_owned(), Value::String(date_str));
-                }
-            } else if let Some(raw) =
-                str_val(issued.get("raw")).or_else(|| str_val(issued.get("literal")))
-            {
-                obj.insert("date".to_owned(), Value::String(raw));
+        if let Some(issued) = obj.get("issued") {
+            let date_str = zn_base::date::csl_date_to_string(issued);
+            if !date_str.is_empty() {
+                obj.insert("date".to_owned(), Value::String(date_str));
             }
         }
     }

@@ -659,7 +659,11 @@ pub(crate) fn derive_columns(data: &Map<String, Value>) -> DerivedColumns {
         }
     }
     let creators = data.get("creators").and_then(Value::as_array).map(Vec::as_slice);
-    let date = data.get("date").and_then(Value::as_str);
+    let date_field = zn_base::schema::field_for(item_type, "date").unwrap_or("date");
+    let date = data
+        .get(date_field)
+        .or_else(|| data.get("date"))
+        .and_then(Value::as_str);
     DerivedColumns {
         title,
         creators_summary: creators_summary(creators),

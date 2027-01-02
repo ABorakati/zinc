@@ -982,8 +982,13 @@ impl<'a> Session<'a> {
             for k in all_keys {
                 let a = cur_fields.and_then(|cf| cf.get(k));
                 let b = fields_in.get(k);
+                let is_date = self.lk.is_date_field(k);
                 let eq = match (a, b) {
-                    (Some(av), Some(bv)) if k == "date" => date_for_api(av) == *bv,
+                    (Some(av), Some(bv)) if is_date => {
+                        av == bv
+                            || date_for_api(av) == *bv
+                            || av.as_str() == zn_base::date::strip_verified_multipart_prefix(bv)
+                    }
                     (Some(av), Some(bv)) => av == bv,
                     (None, None) => true,
                     _ => false,
@@ -1193,7 +1198,8 @@ impl<'a> Session<'a> {
         if cur.is_none() || flag_fields || flag_item_type {
             let cur_fields = cur.as_ref().and_then(|c| c.input.as_ref()).map(|i| &i.fields);
             for (k, v) in &fields_in {
-                let stored = if k == "date" {
+                let is_date = self.lk.is_date_field(k);
+                let stored = if is_date {
                     date_to_multipart(v, self.current_year)
                 } else {
                     v.clone()
@@ -1201,7 +1207,11 @@ impl<'a> Session<'a> {
                 if let Some(cf) = cur_fields
                     && let Some(existing_val) = cf.get(k)
                     && (existing_val == &stored
-                        || (k == "date" && date_for_api(existing_val) == *v))
+                        || (is_date
+                            && (existing_val == v
+                                || date_for_api(existing_val) == *v
+                                || existing_val.as_str()
+                                    == zn_base::date::strip_verified_multipart_prefix(v))))
                 {
                     continue;
                 }

@@ -27,6 +27,21 @@ pub struct Lookups {
     pub charset_id: HashMap<String, i64>,
 }
 
+impl Lookups {
+    /// True for bibliographic date fields stored in Zotero's multipart format
+    /// (`date`, `filingDate`, `originalDate`, and any type-specific alias mapped to them).
+    pub fn is_date_field(&self, field_name: &str) -> bool {
+        if zn_base::schema::is_date_field(field_name) {
+            return true;
+        }
+        self.field_id
+            .get(field_name)
+            .and_then(|fid| self.base_of_field.get(fid))
+            .and_then(|bfid| self.field_name.get(bfid))
+            .is_some_and(|base| zn_base::schema::is_date_field(base))
+    }
+}
+
 fn try_all(db: &dyn SqlBackend, sql: &str) -> Vec<SqlRow> {
     db.query_rows(sql, &[]).unwrap_or_default()
 }

@@ -12,7 +12,7 @@ use zn_base::util::platform_dirs::join_path;
 use crate::websync::convert::annotation_from_remote;
 use crate::zotero_db::load::{LoadedItem, load_items, load_lookups, user_library_id};
 use crate::zotero_db::names::{
-    AttachmentInput, ItemInput, build_annotation_data, build_item_data,
+    AttachmentInput, ItemInput, build_annotation_data, build_item_data_with_lookups,
     from_relative_attachment_path, iso_to_sql, to_iso,
 };
 
@@ -177,7 +177,7 @@ pub fn read_changes_since(
             }),
             ..input.clone()
         };
-        let mut data = build_item_data(&item_input);
+        let mut data = build_item_data_with_lookups(&item_input, Some(&lk));
         data.insert("synced".to_owned(), Value::from(synced));
         // Reader contract: attachments carry the resolved absolute file path in data.path.
         if input.attachment.is_some()

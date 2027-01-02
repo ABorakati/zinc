@@ -284,20 +284,23 @@ pub struct DerivedColumns {
 
 /// Derive searchable/indexed columns from a Zotero item `data` JSON object.
 pub fn derive_columns(data: &Map<String, Value>) -> DerivedColumns {
+    let item_type = data.get("itemType").and_then(Value::as_str).unwrap_or("");
     let mut title = data
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    if title.is_empty() && data.get("itemType").and_then(Value::as_str) == Some("note") {
+    if title.is_empty() && item_type == "note" {
         if let Some(note) = data.get("note").and_then(Value::as_str) {
             title = strip_html_basic(note).chars().take(120).collect();
         }
     }
+    let date_field = zn_base::schema::field_for(item_type, "date").unwrap_or("date");
+    let date_val = data.get(date_field).or_else(|| data.get("date"));
     DerivedColumns {
         title,
         creators_summary: creators_summary_value(data.get("creators")),
-        year: parse_year_value(data.get("date")),
+        year: parse_year_value(date_val),
         publication: venue_of(data, None),
     }
 }
@@ -430,5 +433,16 @@ mod tests {
         });
         let utf8_cols = derive_columns(utf8_note.as_object().unwrap());
         assert_eq!(utf8_cols.title.chars().count(), 120);
+
+        // Schema date aliases (case, statute, patent) populate `year`.
+        for (item_type, field, date, expected) in [
+            ("case", "dateDecided", "May 17, 2016", Some(2016)),
+            ("statute", "dateEnacted", "1998-07-01", Some(1998)),
+            ("patent", "issueDate", "June 15, 2021", Some(2021)),
+        ] {
+            let item = json!({ "itemType": item_type, field: date });
+            let cols = derive_columns(item.as_object().unwrap());
+            assert_eq!(cols.year, expected, "{item_type}.{field}");
+        }
     }
 }

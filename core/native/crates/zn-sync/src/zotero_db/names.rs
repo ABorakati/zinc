@@ -261,19 +261,7 @@ pub fn sql_now_from_clock(clock: &dyn Clock) -> String {
 
 /// Zotero stores dates as `"YYYY-MM-DD original text"`; the API returns the original text.
 pub fn date_for_api(v: &str) -> String {
-    let b = v.as_bytes();
-    if b.len() >= 11
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[7] == b'-'
-        && b[8..10].iter().all(u8::is_ascii_digit)
-        && b[10] == b' '
-    {
-        v[11..].to_owned()
-    } else {
-        v.to_owned()
-    }
+    zn_base::date::multipart_to_str(v).to_owned()
 }
 
 pub fn parse_year(raw: Option<&str>) -> Option<i64> {
@@ -750,6 +738,13 @@ pub struct ItemInput {
 }
 
 pub fn build_item_data(it: &ItemInput) -> Map<String, Value> {
+    build_item_data_with_lookups(it, None)
+}
+
+pub fn build_item_data_with_lookups(
+    it: &ItemInput,
+    lk: Option<&super::load::Lookups>,
+) -> Map<String, Value> {
     let f = &it.fields;
     let mut data = Map::new();
     data.insert("key".to_owned(), Value::String(it.key.clone()));
@@ -817,7 +812,11 @@ pub fn build_item_data(it: &ItemInput) -> Map<String, Value> {
         );
     } else {
         for (k, v) in f {
-            let val = if k == "date" {
+            let is_date = lk.map_or_else(
+                || zn_base::schema::is_date_field(k),
+                |l| l.is_date_field(k),
+            );
+            let val = if is_date {
                 date_for_api(v)
             } else {
                 v.clone()
@@ -1176,6 +1175,55 @@ mod tests {
             assert_eq!(date_to_multipart(raw, 2026), stored);
             assert_eq!(date_for_api(stored), raw);
         }
+    }
+
+    #[test]
+    fn build_item_data_strips_multipart_for_all_schema_date_fields_only() {
+        let mut fields = BTreeMap::new();
+        fields.insert("title".to_owned(), "Patent & Case".to_owned());
+        fields.insert("dateDecided".to_owned(), "2016-05-17 May 17, 2016".to_owned());
+        fields.insert("dateEnacted".to_owned(), "1998-00-00 1998".to_owned());
+        fields.insert("issueDate".to_owned(), "2021-06-15 June 15, 2021".to_owned());
+        fields.insert("filingDate".to_owned(), "2019-01-10 2019-01-10".to_owned());
+        fields.insert("originalDate".to_owned(), "1859-00-00 1859".to_owned());
+        fields.insert("priorityDate".to_owned(), "2018-05-01 May 1, 2018".to_owned());
+        fields.insert("accessDate".to_owned(), "2024-04-16 12:34:56".to_owned());
+
+        let input = ItemInput {
+            key: "PATENT01".to_owned(),
+            version: 1,
+            item_type: "patent".to_owned(),
+            parent_key: None,
+            fields,
+            creators: Vec::new(),
+            tags: Vec::new(),
+            collections: Vec::new(),
+            relations: BTreeMap::new(),
+            date_added: "2024-01-01T00:00:00Z".to_owned(),
+            date_modified: "2024-01-01T00:00:00Z".to_owned(),
+            note_text: None,
+            in_publications: false,
+            attachment: None,
+        };
+        let data = build_item_data(&input);
+        assert_eq!(data["dateDecided"], "May 17, 2016");
+        assert_eq!(data["dateEnacted"], "1998");
+        assert_eq!(data["issueDate"], "June 15, 2021");
+        assert_eq!(data["filingDate"], "2019-01-10");
+        assert_eq!(data["originalDate"], "1859");
+        assert_eq!(data["priorityDate"], "May 1, 2018");
+        assert_eq!(data["accessDate"], "2024-04-16 12:34:56");
+
+        // Plain Zotero 10 values without multipart prefix still read verbatim.
+        let mut z10_fields = BTreeMap::new();
+        z10_fields.insert("originalDate".to_owned(), "1859".to_owned());
+        z10_fields.insert("priorityDate".to_owned(), "May 1, 2018".to_owned());
+        let z10 = build_item_data(&ItemInput {
+            fields: z10_fields,
+            ..input
+        });
+        assert_eq!(z10["originalDate"], "1859");
+        assert_eq!(z10["priorityDate"], "May 1, 2018");
     }
 
     #[test]

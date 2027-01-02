@@ -1772,3 +1772,217 @@ fn an_annotation_of_the_pdf_stored_by_an_older_version_is_put_right() {
     assert_eq!((&pair.here()["isExternal"], &pair.here()["comment"]), (&json!(true), &json!("first")));
     assert_eq!((pair.waiting("zotero_outbox"), pair.waiting("sync_outbox")), (0, 0));
 }
+
+#[test]
+fn all_schema_date_fields_round_trip_as_multipart_and_access_date_stays_timestamp() {
+    let dir = create_minimal_zotero_dir();
+    let writer = ZoteroDbWriter::new(opts(&dir));
+
+    let book = json!({
+        "itemType": "book",
+        "title": "Reprint Monograph",
+        "date": "2024",
+        "originalDate": "May 17, 1859",
+        "accessDate": "2024-04-16T12:34:56Z"
+    });
+    let case_item = json!({
+        "itemType": "case",
+        "caseName": "R v Example",
+        "dateDecided": "May 17, 2016"
+    });
+    let statute = json!({
+        "itemType": "statute",
+        "nameOfAct": "Sample Act",
+        "dateEnacted": "1998-07-01"
+    });
+    let patent = json!({
+        "itemType": "patent",
+        "title": "Optical Sensor",
+        "filingDate": "2019-01-10",
+        "issueDate": "June 15, 2021",
+        "priorityDate": "May 1, 2018",
+        "accessDate": "2024-05-01T08:00:00Z"
+    });
+
+    let res = apply_ok(
+        &writer,
+        vec![
+            wi("BOOK0001", book.clone()),
+            wi("CASE0001", case_item.clone()),
+            wi("STAT0001", statute.clone()),
+            wi("PATN0001", patent.clone()),
+        ],
+    );
+    assert!(res.iter().all(|r| r.ok && r.changed == Some(true)));
+
+    assert_eq!(item_fields(&dir, "BOOK0001")["date"], "2024-00-00 2024");
+    assert_eq!(
+        item_fields(&dir, "BOOK0001")["originalDate"],
+        "1859-05-17 May 17, 1859"
+    );
+    assert_eq!(
+        item_fields(&dir, "BOOK0001")["accessDate"],
+        "2024-04-16 12:34:56"
+    );
+    assert_eq!(
+        item_fields(&dir, "CASE0001")["dateDecided"],
+        "2016-05-17 May 17, 2016"
+    );
+    assert_eq!(
+        item_fields(&dir, "STAT0001")["dateEnacted"],
+        "1998-07-01 1998-07-01"
+    );
+    assert_eq!(
+        item_fields(&dir, "PATN0001")["filingDate"],
+        "2019-01-10 2019-01-10"
+    );
+    assert_eq!(
+        item_fields(&dir, "PATN0001")["issueDate"],
+        "2021-06-15 June 15, 2021"
+    );
+    assert_eq!(
+        item_fields(&dir, "PATN0001")["priorityDate"],
+        "2018-05-01 May 1, 2018"
+    );
+    assert_eq!(
+        item_fields(&dir, "PATN0001")["accessDate"],
+        "2024-05-01 08:00:00"
+    );
+
+    // Reader returns plain display text for every date field and leaves accessDate intact.
+    let read_book = reader_data(&dir, EntityType::Item, "BOOK0001");
+    assert_eq!(read_book["date"], "2024");
+    assert_eq!(read_book["originalDate"], "May 17, 1859");
+    assert_eq!(read_book["accessDate"], "2024-04-16 12:34:56");
+    assert_eq!(
+        reader_data(&dir, EntityType::Item, "CASE0001")["dateDecided"],
+        "May 17, 2016"
+    );
+    assert_eq!(
+        reader_data(&dir, EntityType::Item, "STAT0001")["dateEnacted"],
+        "1998-07-01"
+    );
+    let read_patent = reader_data(&dir, EntityType::Item, "PATN0001");
+    assert_eq!(read_patent["filingDate"], "2019-01-10");
+    assert_eq!(read_patent["issueDate"], "June 15, 2021");
+    assert_eq!(read_patent["priorityDate"], "May 1, 2018");
+    assert_eq!(read_patent["accessDate"], "2024-05-01 08:00:00");
+
+    // Re-applying unchanged data is a no-op.
+    let res = apply_ok(
+        &writer,
+        vec![
+            wi("BOOK0001", book),
+            wi("CASE0001", case_item),
+            wi("STAT0001", statute),
+            wi("PATN0001", patent),
+        ],
+    );
+    assert!(res.iter().all(|r| r.ok && r.changed == Some(false)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zotero10_plain_text_original_and_priority_dates_read_and_are_not_rewritten_unchanged() {
+    let dir = create_minimal_zotero_dir();
+    let writer = ZoteroDbWriter::new(opts(&dir));
+
+    let book = json!({
+        "itemType": "book",
+        "title": "Origin",
+        "date": "2009",
+        "originalDate": "1859"
+    });
+    let patent = json!({
+        "itemType": "patent",
+        "title": "Sensor",
+        "priorityDate": "May 1, 2018"
+    });
+    apply_ok(
+        &writer,
+        vec![wi("Z10BOOK1", book.clone()), wi("Z10PAT01", patent.clone())],
+    );
+
+    // Replace stored multipart rows with Zotero 10 plain-text values.
+    {
+        let conn = raw(&dir);
+        for (key, field, plain) in [
+            ("Z10BOOK1", "originalDate", "1859"),
+            ("Z10PAT01", "priorityDate", "May 1, 2018"),
+        ] {
+            conn.execute(
+                "INSERT OR IGNORE INTO itemDataValues (value) VALUES (?)",
+                [plain],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE itemData SET valueID = (SELECT valueID FROM itemDataValues WHERE value = ?)
+                 WHERE itemID = (SELECT itemID FROM items WHERE key = ?)
+                   AND fieldID = (SELECT fieldID FROM fieldsCombined WHERE fieldName = ?)",
+                [plain, key, field],
+            )
+            .unwrap();
+        }
+    }
+
+    assert_eq!(
+        reader_data(&dir, EntityType::Item, "Z10BOOK1")["originalDate"],
+        "1859"
+    );
+    assert_eq!(
+        reader_data(&dir, EntityType::Item, "Z10PAT01")["priorityDate"],
+        "May 1, 2018"
+    );
+
+    // Unchanged re-apply must be a no-op and keep Zotero 10's plain storage untouched.
+    let noop = apply_ok(
+        &writer,
+        vec![wi("Z10BOOK1", book.clone()), wi("Z10PAT01", patent.clone())],
+    );
+    assert!(noop.iter().all(|r| r.ok && r.changed == Some(false)));
+    assert_eq!(item_fields(&dir, "Z10BOOK1")["originalDate"], "1859");
+    assert_eq!(item_fields(&dir, "Z10PAT01")["priorityDate"], "May 1, 2018");
+
+    // Editing another field must still leave the unchanged plain-text date untouched.
+    let mut edited_book = book.clone();
+    edited_book["title"] = json!("Origin (edited)");
+    let res = apply_ok(&writer, vec![wi("Z10BOOK1", edited_book.clone())]);
+    assert!(res[0].ok && res[0].changed == Some(true));
+    assert_eq!(item_fields(&dir, "Z10BOOK1")["title"], "Origin (edited)");
+    assert_eq!(item_fields(&dir, "Z10BOOK1")["originalDate"], "1859");
+
+    // Actually editing originalDate writes Zotero's multipart format.
+    edited_book["originalDate"] = json!("1860");
+    let res = apply_ok(&writer, vec![wi("Z10BOOK1", edited_book)]);
+    assert!(res[0].ok && res[0].changed == Some(true));
+    assert_eq!(
+        item_fields(&dir, "Z10BOOK1")["originalDate"],
+        "1860-00-00 1860"
+    );
+
+    // User display dates starting with "YYYY-MM-DD " are still encoded with a multipart prefix
+    // so reading back never strips the start date.
+    let ranged = json!({
+        "itemType": "book",
+        "title": "Conference Proceedings",
+        "date": "2020-05-04 - 2020-05-06",
+        "originalDate": "2020-05-04 (revised)"
+    });
+    apply_ok(&writer, vec![wi("RNGDATE1", ranged.clone())]);
+    assert_eq!(
+        item_fields(&dir, "RNGDATE1")["date"],
+        "2020-05-04 2020-05-04 - 2020-05-06"
+    );
+    assert_eq!(
+        item_fields(&dir, "RNGDATE1")["originalDate"],
+        "2020-05-04 2020-05-04 (revised)"
+    );
+    let read_ranged = reader_data(&dir, EntityType::Item, "RNGDATE1");
+    assert_eq!(read_ranged["date"], "2020-05-04 - 2020-05-06");
+    assert_eq!(read_ranged["originalDate"], "2020-05-04 (revised)");
+    let noop_ranged = apply_ok(&writer, vec![wi("RNGDATE1", ranged)]);
+    assert!(noop_ranged[0].ok && noop_ranged[0].changed == Some(false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

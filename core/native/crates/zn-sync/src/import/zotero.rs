@@ -54,19 +54,7 @@ pub fn to_iso(s: Option<&str>) -> String {
 }
 
 pub fn date_for_api(v: &str) -> String {
-    let b = v.as_bytes();
-    if b.len() >= 11
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[7] == b'-'
-        && b[8..10].iter().all(u8::is_ascii_digit)
-        && b[10] == b' '
-    {
-        v[11..].to_owned()
-    } else {
-        v.to_owned()
-    }
+    zn_base::date::multipart_to_str(v).to_owned()
 }
 
 pub fn parse_year(raw: Option<&str>) -> Option<i64> {
@@ -353,7 +341,7 @@ fn build_item_data(
         data.insert("note".to_owned(), Value::String(note_text.to_owned()));
     } else {
         for (k, v) in fields {
-            let val = if k == "date" {
+            let val = if zn_base::schema::is_date_field(k) {
                 date_for_api(v)
             } else {
                 v.clone()
@@ -902,7 +890,12 @@ pub fn import_zotero_backends(
         };
         let publication = venue_of(&Map::from_iter(f.iter().map(|(k, v)| (k.clone(), Value::String(v.clone())))), Some(&it.item_type));
         let deleted = if trashed.contains(&it.item_id) { 1 } else { 0 };
-        let year = parse_year(f.get("date").map(String::as_str));
+        let date_field = zn_base::schema::field_for(&it.item_type, "date").unwrap_or("date");
+        let year = parse_year(
+            f.get(date_field)
+                .or_else(|| f.get("date"))
+                .map(String::as_str),
+        );
 
         out.execute(
             "INSERT INTO items (key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, version, deleted)
@@ -1739,6 +1732,88 @@ pub(crate) mod tests {
             })
             .collect();
         assert!(stray.is_empty());
+    }
+
+    #[test]
+    fn import_strips_multipart_from_all_schema_date_fields_and_keeps_access_date() {
+        let tmp = TempDir::new("zn-zimp-dates");
+        let (zdir, base, target) = build_zotero_fixture(&tmp.0);
+        let zdb = RusqliteBackend::open_file(
+            &Path::new(&zdir)
+                .join("zotero.sqlite")
+                .to_string_lossy(),
+        )
+        .unwrap();
+        zdb.execute_batch(
+            "BEGIN;
+             INSERT INTO itemTypesCombined VALUES (7,'book'),(9,'case'),(29,'patent');
+             INSERT INTO fieldsCombined VALUES
+              (10,'originalDate'),(11,'dateDecided'),(12,'filingDate'),
+              (13,'issueDate'),(14,'priorityDate'),(15,'accessDate'),(16,'caseName');
+             INSERT INTO items VALUES
+              (20,7,'2020-01-01 00:00:00','2020-01-01 00:00:00',1,'BOOKZ11A',1),
+              (21,9,'2020-01-01 00:00:00','2020-01-01 00:00:00',1,'CASEZ11A',1),
+              (22,29,'2020-01-01 00:00:00','2020-01-01 00:00:00',1,'PATNZ11A',1),
+              (23,7,'2020-01-01 00:00:00','2020-01-01 00:00:00',1,'BOOKZ10A',1);
+             INSERT INTO itemDataValues VALUES
+              (20,'Reprint Book'),(21,'1859-05-17 May 17, 1859'),(22,'2024-04-16 12:34:56'),
+              (23,'R v Example'),(24,'2016-05-17 May 17, 2016'),
+              (25,'Optical Patent'),(26,'2019-01-10 2019-01-10'),(27,'2021-06-15 June 15, 2021'),(28,'2018-05-01 May 1, 2018'),
+              (29,'Zotero 10 Book'),(30,'1859');
+             INSERT INTO itemData VALUES
+              (20,1,20),(20,10,21),(20,15,22),
+              (21,16,23),(21,11,24),
+              (22,1,25),(22,12,26),(22,13,27),(22,14,28),(22,15,22),
+              (23,1,29),(23,10,30);
+             COMMIT;",
+        )
+        .unwrap();
+        drop(zdb);
+
+        import_zotero(
+            &ImportOptions {
+                zotero_dir: zdir,
+                target_db_path: target.clone(),
+                base_attachment_path: Some(base.clone()),
+                search_roots: Some(vec![base]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let db = RusqliteBackend::open_file(&target).unwrap();
+        let read_item = |key: &str| {
+            let row = db
+                .query_rows(
+                    "SELECT year, data FROM items WHERE key = ?",
+                    &[SqlValue::Text(key.to_owned())],
+                )
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            let data: Value = serde_json::from_str(row.get_str("data").unwrap()).unwrap();
+            (row.get_i64("year"), data)
+        };
+
+        let (_, book11) = read_item("BOOKZ11A");
+        assert_eq!(book11["originalDate"], "May 17, 1859");
+        assert_eq!(book11["accessDate"], "2024-04-16 12:34:56");
+
+        let (case_year, case11) = read_item("CASEZ11A");
+        assert_eq!(case11["dateDecided"], "May 17, 2016");
+        assert_eq!(case_year, Some(2016));
+
+        let (patent_year, patent11) = read_item("PATNZ11A");
+        assert_eq!(patent11["filingDate"], "2019-01-10");
+        assert_eq!(patent11["issueDate"], "June 15, 2021");
+        assert_eq!(patent11["priorityDate"], "May 1, 2018");
+        assert_eq!(patent11["accessDate"], "2024-04-16 12:34:56");
+        assert_eq!(patent_year, Some(2021));
+
+        let (_, book10) = read_item("BOOKZ10A");
+        assert_eq!(book10["originalDate"], "1859");
     }
 
     include!("zotero_parity_tests.rs");

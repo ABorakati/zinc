@@ -6,7 +6,7 @@ use zn_base::error::CoreResult;
 use zn_base::schema::{get_schema as get_api_schema, item_type_schemas};
 
 use super::common::{
-    CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, creator_type_for, get_schema, iso_date, month_num,
+    CreatorEntry, FieldVal, ItemFields, ItemTypeSchema, creator_type_for, get_schema,
     normalize_date, strip_doi_prefix, text_to_note_html, write_json_str, write_parsed_item_json,
 };
 use super::export::{citation_keys, parse_export_items};
@@ -188,29 +188,6 @@ fn csl_names(
     out
 }
 
-fn js_number(v: &Value) -> Option<i64> {
-    match v {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                Some(0)
-            } else {
-                t.parse::<i64>().ok().or_else(|| {
-                    t.parse::<f64>()
-                        .ok()
-                        .filter(|f| f.is_finite())
-                        .map(|f| f as i64)
-                })
-            }
-        }
-        Value::Null => Some(0),
-        Value::Bool(true) => Some(1),
-        Value::Bool(false) => Some(0),
-        _ => None,
-    }
-}
-
 fn csl_date(v: Option<&Value>) -> String {
     let Some(val) = v else {
         return String::new();
@@ -221,34 +198,17 @@ fn csl_date(v: Option<&Value>) -> String {
     if let Some(s) = val.as_str() {
         return normalize_date(s);
     }
-    let Some(obj) = val.as_object() else {
-        return String::new();
-    };
-    if let Some(Value::Array(dp)) = obj.get("date-parts") {
-        if let Some(Value::Array(p)) = dp.first() {
-            if !p.is_empty() {
-                if let Some(y) = p.first().and_then(js_number) {
-                    let m = p.get(1).and_then(js_number).and_then(|n| u32::try_from(n).ok());
-                    let d = p.get(2).and_then(js_number).and_then(|n| u32::try_from(n).ok());
-                    if let Ok(yu) = u32::try_from(y) {
-                        return iso_date(yu, m, d);
-                    } else {
-                        // negative year fallback matching String(y).padStart(4, "0")
-                        let ys = format!("{y:04}");
-                        return match (m, d) {
-                            (Some(mo), Some(day)) if mo > 0 && day > 0 => format!("{ys}-{mo:02}-{day:02}"),
-                            (Some(mo), _) if mo > 0 => format!("{ys}-{mo:02}"),
-                            _ => ys,
-                        };
-                    }
-                }
-            }
-        }
+    let formatted = zn_base::date::csl_date_to_string(val);
+    if val
+        .as_object()
+        .and_then(|o| o.get("date-parts"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        && !formatted.is_empty()
+    {
+        return formatted;
     }
-    let fallback = nullish_or(obj.get("raw"), obj.get("literal"))
-        .map(js_to_string)
-        .unwrap_or_default();
-    normalize_date(&fallback)
+    normalize_date(&formatted)
 }
 
 pub(crate) fn csl_to_item(
@@ -335,6 +295,14 @@ pub(crate) fn csl_to_item(
     let accessed = csl_date(c.get("accessed"));
     if !accessed.is_empty() {
         data.set_base(schema, "accessDate", &accessed, false);
+    }
+    let original_date = csl_date(c.get("original-date"));
+    if !original_date.is_empty() && !data.set_base(schema, "originalDate", &original_date, false) {
+        data.append_extra(&format!("Original Date: {original_date}"));
+    }
+    let submitted = csl_date(c.get("submitted"));
+    if !submitted.is_empty() && !data.set_base(schema, "filingDate", &submitted, false) {
+        data.append_extra(&format!("Submitted: {submitted}"));
     }
     if is_js_truthy(c.get("PMID")) {
         let pmid = val_str(c.get("PMID"));
@@ -903,308 +871,8 @@ fn lookup_extra_var(key: &str) -> Option<(&'static str, ExtraVarKind)> {
     None
 }
 
-fn parse_signed_digits(s: &str) -> Option<i32> {
-    if s.is_empty() {
-        return None;
-    }
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn parse_1_2_digits(s: &str) -> Option<i32> {
-    if (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) {
-        s.parse().ok()
-    } else {
-        None
-    }
-}
-
-fn parse_single_date(s: &str) -> Option<Vec<i32>> {
-    // s.trim().replace(/,/g, " ").replace(/\s+/g, " ")
-    let mut t = String::with_capacity(s.len());
-    let mut in_ws = false;
-    for ch in s.trim().chars() {
-        if ch == ',' || ch.is_whitespace() || ch == '\u{FEFF}' {
-            if !t.is_empty() {
-                in_ws = true;
-            }
-        } else {
-            if in_ws {
-                t.push(' ');
-                in_ws = false;
-            }
-            t.push(ch);
-        }
-    }
-    if t.is_empty() {
-        return None;
-    }
-
-    // 1. ^(-?\d{1,4})(?:[-/.](\d{1,2})(?:[-/.](\d{1,2}))?)?$
-    {
-        let parts: Vec<&str> = if let Some(rest) = t.strip_prefix('-') {
-            let mut v: Vec<&str> = rest.split(['-', '/', '.']).collect();
-            if !v.is_empty() {
-                // Handle negative year separately
-                let y_len = v[0].len() + 1;
-                v[0] = &t[..y_len];
-            }
-            v
-        } else {
-            t.split(['-', '/', '.']).collect()
-        };
-        if (1..=3).contains(&parts.len()) {
-            if let Some(y) = parse_signed_digits(parts[0]) {
-                let mut out = vec![y];
-                let mut ok = true;
-                if let Some(m_s) = parts.get(1) {
-                    if let Some(m) = parse_1_2_digits(m_s).filter(|&m| (1..=12).contains(&m)) {
-                        out.push(m);
-                    } else {
-                        ok = false;
-                    }
-                }
-                if ok {
-                    if let Some(d_s) = parts.get(2) {
-                        if let Some(d) = parse_1_2_digits(d_s).filter(|&d| (1..=31).contains(&d)) {
-                            out.push(d);
-                        } else {
-                            ok = false;
-                        }
-                    }
-                }
-                if ok {
-                    return Some(out);
-                }
-            }
-        }
-    }
-
-    // 2. ^(\d{4})-(\d{2})-(\d{2}) <space>
-    {
-        let b = t.as_bytes();
-        if b.len() >= 11
-            && b[0..4].iter().all(|c| c.is_ascii_digit())
-            && b[4] == b'-'
-            && b[5..7].iter().all(|c| c.is_ascii_digit())
-            && b[7] == b'-'
-            && b[8..10].iter().all(|c| c.is_ascii_digit())
-            && b[10] == b' '
-        {
-            let y: i32 = t[0..4].parse().unwrap();
-            let mo: i32 = t[5..7].parse().unwrap();
-            let d: i32 = t[8..10].parse().unwrap();
-            let mut out = vec![y];
-            if mo != 0 {
-                out.push(mo);
-                if d != 0 {
-                    out.push(d);
-                }
-            }
-            return Some(out);
-        }
-    }
-
-    let tokens: Vec<&str> = t.split(' ').collect();
-    // 3. ^([A-Za-z]{3,9})\.? (\d{1,2})(?:st|nd|rd|th)? (-?\d{1,4})$
-    if tokens.len() == 3 {
-        let m_tok = tokens[0].strip_suffix('.').unwrap_or(tokens[0]);
-        if (3..=9).contains(&m_tok.len()) && m_tok.bytes().all(|b| b.is_ascii_alphabetic()) {
-            if let Some(mo) = month_num(m_tok) {
-                let d_tok = strip_ordinal_suffix(tokens[1]);
-                if let (Some(day), Some(y)) = (parse_1_2_digits(d_tok), parse_signed_digits(tokens[2])) {
-                    return Some(vec![y, mo as i32, day]);
-                }
-            }
-        }
-        // 4. ^(\d{1,2})(?:st|nd|rd|th)? ([A-Za-z]{3,9})\.? (-?\d{1,4})$
-        let d_tok = strip_ordinal_suffix(tokens[0]);
-        let m_tok2 = tokens[1].strip_suffix('.').unwrap_or(tokens[1]);
-        if (3..=9).contains(&m_tok2.len()) && m_tok2.bytes().all(|b| b.is_ascii_alphabetic()) {
-            if let Some(mo) = month_num(m_tok2) {
-                if let (Some(day), Some(y)) = (parse_1_2_digits(d_tok), parse_signed_digits(tokens[2])) {
-                    return Some(vec![y, mo as i32, day]);
-                }
-            }
-        }
-    }
-
-    // 5. ^([A-Za-z]{3,9})\.? (-?\d{1,4})$
-    if tokens.len() == 2 {
-        let m_tok = tokens[0].strip_suffix('.').unwrap_or(tokens[0]);
-        if (3..=9).contains(&m_tok.len()) && m_tok.bytes().all(|b| b.is_ascii_alphabetic()) {
-            if let Some(mo) = month_num(m_tok) {
-                if let Some(y) = parse_signed_digits(tokens[1]) {
-                    return Some(vec![y, mo as i32]);
-                }
-            }
-        }
-    }
-
-    // 6. ^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$
-    {
-        let parts: Vec<&str> = t.split(['/', '.', '-']).collect();
-        if parts.len() == 3
-            && parts[2].len() == 4
-            && parts[2].bytes().all(|b| b.is_ascii_digit())
-        {
-            if let (Some(a), Some(b), Ok(y)) = (
-                parse_1_2_digits(parts[0]),
-                parse_1_2_digits(parts[1]),
-                parts[2].parse::<i32>(),
-            ) {
-                if a > 12 && b <= 12 {
-                    return Some(vec![y, b, a]);
-                }
-                if a <= 12 && b <= 31 {
-                    return Some(vec![y, a, b]);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-fn strip_ordinal_suffix(s: &str) -> &str {
-    for sfx in ["st", "nd", "rd", "th"] {
-        if let Some(prefix) = s.strip_suffix(sfx) {
-            return prefix;
-        }
-    }
-    s
-}
-
-fn split_range_once(s: &str) -> Option<(&str, &str)> {
-    // Matches `/\s+[-–—]\s+|(?<=\d)[–—](?=\d)/`
-    let mut parts = Vec::new();
-    let mut last = 0;
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let (byte_idx, ch) = chars[i];
-        // Check `(?<=\d)[–—](?=\d)`
-        if (ch == '\u{2013}' || ch == '\u{2014}')
-            && i > 0
-            && chars[i - 1].1.is_ascii_digit()
-            && i + 1 < chars.len()
-            && chars[i + 1].1.is_ascii_digit()
-        {
-            parts.push(&s[last..byte_idx]);
-            last = byte_idx + ch.len_utf8();
-            i += 1;
-            continue;
-        }
-        // Check `\s+[-–—]\s+`
-        if ch.is_whitespace() || ch == '\u{FEFF}' {
-            let ws1_start = byte_idx;
-            let mut j = i + 1;
-            while j < chars.len() && (chars[j].1.is_whitespace() || chars[j].1 == '\u{FEFF}') {
-                j += 1;
-            }
-            if j < chars.len() && matches!(chars[j].1, '-' | '\u{2013}' | '\u{2014}') {
-                let mut k = j + 1;
-                let ws2_start = k;
-                while k < chars.len() && (chars[k].1.is_whitespace() || chars[k].1 == '\u{FEFF}') {
-                    k += 1;
-                }
-                if k > ws2_start {
-                    parts.push(&s[last..ws1_start]);
-                    last = if k < chars.len() { chars[k].0 } else { s.len() };
-                    i = k;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    parts.push(&s[last..]);
-    if parts.len() == 2 {
-        Some((parts[0], parts[1]))
-    } else {
-        None
-    }
-}
-
-fn has_four_digits(s: &str) -> bool {
-    let mut run = 0usize;
-    for b in s.bytes() {
-        if b.is_ascii_digit() {
-            run += 1;
-            if run >= 4 {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
-}
-
-/// Exact port of `toCslDate` in `core/src/cite/csl.ts`.
 pub(crate) fn to_csl_date(raw: &str) -> Option<Value> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(single) = parse_single_date(s) {
-        let mut obj = Map::new();
-        obj.insert(
-            "date-parts".to_owned(),
-            Value::Array(vec![Value::Array(single.into_iter().map(Value::from).collect())]),
-        );
-        return Some(Value::Object(obj));
-    }
-    if let Some((left, right)) = split_range_once(s) {
-        if let (Some(a), Some(b)) = (parse_single_date(left), parse_single_date(right)) {
-            let mut obj = Map::new();
-            obj.insert(
-                "date-parts".to_owned(),
-                Value::Array(vec![
-                    Value::Array(a.into_iter().map(Value::from).collect()),
-                    Value::Array(b.into_iter().map(Value::from).collect()),
-                ]),
-            );
-            return Some(Value::Object(obj));
-        }
-    }
-    // Year range: /^(\d{4})\s*[-/–—]\s*(\d{4})$/
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() >= 9
-        && chars[0..4].iter().all(|c| c.is_ascii_digit())
-        && chars[chars.len() - 4..].iter().all(|c| c.is_ascii_digit())
-    {
-        let mid = &chars[4..chars.len() - 4];
-        let trimmed_mid: Vec<char> = mid
-            .iter()
-            .copied()
-            .filter(|c| !c.is_whitespace() && *c != '\u{FEFF}')
-            .collect();
-        if trimmed_mid.len() == 1 && matches!(trimmed_mid[0], '-' | '/' | '\u{2013}' | '\u{2014}') {
-            let y1: i32 = chars[0..4].iter().collect::<String>().parse().unwrap();
-            let y2: i32 = chars[chars.len() - 4..].iter().collect::<String>().parse().unwrap();
-            let mut obj = Map::new();
-            obj.insert(
-                "date-parts".to_owned(),
-                Value::Array(vec![
-                    Value::Array(vec![Value::from(y1)]),
-                    Value::Array(vec![Value::from(y2)]),
-                ]),
-            );
-            return Some(Value::Object(obj));
-        }
-    }
-
-    let mut obj = Map::new();
-    if has_four_digits(s) {
-        obj.insert("raw".to_owned(), Value::String(s.to_owned()));
-    } else {
-        obj.insert("literal".to_owned(), Value::String(s.to_owned()));
-    }
-    Some(Value::Object(obj))
+    zn_base::date::to_csl_date(raw)
 }
 
 pub(crate) fn to_csl_date_parts(raw: &str) -> Option<Vec<i32>> {
