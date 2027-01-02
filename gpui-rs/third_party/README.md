@@ -67,6 +67,9 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
 - **A held key is marked as held (`is_held`).** X11 repeats the press of a held key and, unless
   asked not to, sends a release before each. Zinc asks for repeats without releases, and keeps
   the keys that are down. Without it, a held Delete key emptied the list.
+- **A keyboard grab is not a loss of focus.** X11 sends `FocusOut` (mode `Grab`) when another program, or
+  a shortcut that works everywhere, grabs the keyboard. Upstream marks the window inactive then. Zinc
+  ignores it, so that the Citation Manager knows that it was called from Zinc.
 - **Frames at the rate of the screen that shows the window (`ScreenRefresh`).** Upstream takes the rate of the
   first screen once, so a window on a 120 Hz screen next to a 60 Hz one drew 60 frames a second. Covered by
   `a_window_follows_the_rate_of_the_screen_that_shows_most_of_it`.

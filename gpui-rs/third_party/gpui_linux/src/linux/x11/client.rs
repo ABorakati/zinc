@@ -1108,6 +1108,13 @@ impl X11Client {
                     .context("X11: Failed to handle property notify")
                     .log_err();
             }
+            // A program that grabs the keyboard, for example for a shortcut that works everywhere,
+            // does not take the focus: the window stays the active one.
+            Event::FocusIn(event) if event.mode == xproto::NotifyMode::UNGRAB => {}
+            Event::FocusOut(event) if event.mode == xproto::NotifyMode::GRAB => {
+                // The grab gets the releases of the keys that are down now.
+                self.0.borrow_mut().held_keys.clear();
+            }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
                 window.set_active(true);
