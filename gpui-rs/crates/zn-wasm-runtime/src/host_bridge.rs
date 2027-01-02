@@ -3828,18 +3828,53 @@ fn mac_clipboard_command(program: &str) -> std::process::Command {
     command
 }
 
+/// The text of the clipboard. PowerShell reads and writes in the code page of the console, which has no "ü" or other
+/// letters in many countries, so the text goes through it as Base64.
+#[cfg(target_os = "windows")]
+fn windows_clipboard_read() -> Result<String, String> {
+    let script = "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string](Get-Clipboard -Raw)))";
+    let out = windows_powershell(script, "").map_err(|e| format!("clipboard read failed: {e}"))?;
+    if !out.status.success() {
+        return Err("clipboard is not available".to_owned());
+    }
+    let encoded = String::from_utf8_lossy(&out.stdout);
+    let bytes = zn_base::util::base64::decode_base64(encoded.trim()).map_err(|e| format!("clipboard read failed: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_clipboard_write(text: &str) -> Result<(), String> {
+    let script = "Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((-join $input))))";
+    let out = windows_powershell(script, &zn_base::util::base64::encode_base64(text.as_bytes()))
+        .map_err(|e| format!("clipboard write failed: {e}"))?;
+    out.status.success().then_some(()).ok_or_else(|| "clipboard write failed".to_owned())
+}
+
+/// Runs `script` without showing a window.
+#[cfg(target_os = "windows")]
+fn windows_powershell(script: &str, input: &str) -> std::io::Result<std::process::Output> {
+    use std::io::Write as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes())?;
+    }
+    child.wait_with_output()
+}
+
 #[cfg(not(test))]
 fn native_clipboard_read() -> Result<ClipboardContent, String> {
     #[cfg(target_os = "windows")]
     {
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
-            .output()
-            .map_err(|e| format!("clipboard read failed: {e}"))?;
-        if !out.status.success() {
-            return Err("clipboard is not available".to_owned());
-        }
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let text = windows_clipboard_read()?;
         let text = text.trim_end_matches(['\r', '\n']).to_owned();
         return Ok(ClipboardContent {
             text: (!text.is_empty()).then_some(text),
@@ -3887,30 +3922,14 @@ fn native_clipboard_read() -> Result<ClipboardContent, String> {
 
 #[cfg(not(test))]
 fn native_clipboard_write(content: &ClipboardContent) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
     use std::io::Write as _;
     let Some(text) = content.text.as_deref().or(content.html.as_deref()) else {
         return Err("writing image-only clipboard content requires a UI clipboard backend".to_owned());
     };
     #[cfg(target_os = "windows")]
     {
-        let mut child = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "$input | Set-Clipboard"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("clipboard write failed: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("clipboard write failed: {e}"))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| format!("clipboard write failed: {e}"))?;
-        return if status.success() {
-            Ok(())
-        } else {
-            Err("clipboard write failed".to_owned())
-        };
+        return windows_clipboard_write(text);
     }
     #[cfg(target_os = "macos")]
     {
@@ -5304,6 +5323,19 @@ mod tests {
         });
         let formatted = host.call("cite", "format", json!([request])).unwrap();
         assert!(formatted["text"].as_str().unwrap().contains("[1]"), "{formatted}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn umlauts_reach_the_clipboard_of_windows_and_come_back() {
+        // There is only one clipboard, and it belongs to the user.
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return;
+        }
+        for text in ["Müller – α 漢字 😀", "two\r\nlines, \"quotes\" and $dollars"] {
+            windows_clipboard_write(text).unwrap();
+            assert_eq!(windows_clipboard_read().unwrap(), text);
+        }
     }
 
     #[cfg(target_os = "macos")]
