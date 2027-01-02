@@ -65,7 +65,7 @@ use gpui::{
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
     RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    WindowVisibility, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -115,12 +115,32 @@ impl Deref for WindowRef {
 
 enum RefreshState {
     Hidden {
-        refresh_rate: Duration,
+        screen: ScreenRefresh,
     },
     PeriodicRefresh {
-        refresh_rate: Duration,
+        screen: ScreenRefresh,
         event_loop_token: RegistrationToken,
     },
+}
+
+/// Zinc: how often a screen shows a new picture, and the part of the desktop it shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScreenRefresh {
+    area: Bounds<i32>,
+    refresh_rate: Duration,
+}
+
+/// The screen that shows most of `window`, or the first one when none does.
+fn screen_of(window: Bounds<i32>, screens: &[ScreenRefresh]) -> Option<ScreenRefresh> {
+    let shared = |screen: &ScreenRefresh| {
+        let part = screen.area.intersect(&window);
+        i64::from(part.size.width.max(0)) * i64::from(part.size.height.max(0))
+    };
+    screens
+        .iter()
+        .rev()
+        .max_by_key(|screen| shared(screen))
+        .copied()
 }
 
 #[derive(Debug)]
@@ -1075,6 +1095,11 @@ impl X11Client {
                     .set_bounds(bounds)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+                // Only an event that the window manager sends gives the place on the desktop; the X server's own are
+                // relative to the frame around the window.
+                if event.response_type & 0x80 != 0 {
+                    self.0.borrow_mut().follow_screen(event.window, bounds);
+                }
             }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
@@ -2009,78 +2034,105 @@ impl X11ClientState {
             (
                 false,
                 Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
+                    screen,
                     event_loop_token,
                 }),
             ) => {
                 self.loop_handle.remove(event_loop_token);
-                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
+                window_ref.refresh_state = Some(RefreshState::Hidden { screen });
             }
-            (true, Some(RefreshState::Hidden { refresh_rate })) => {
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
-            }
-            (true, None) => {
-                let Some(screen_resources) = get_reply(
-                    || "Failed to get screen resources",
-                    self.xcb_connection
-                        .randr_get_screen_resources_current(x_window),
-                )
-                .log_err() else {
-                    return;
-                };
-
-                // Ideally this would be re-queried when the window changes screens, but there
-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
-                // updated when screen configurations change.
-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
-                    let crtc_info = self
-                        .xcb_connection
-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                        .ok()?
-                        .reply()
-                        .ok()?;
-
-                    screen_resources
-                        .modes
-                        .iter()
-                        .find(|m| m.id == crtc_info.mode)
-                });
-                let refresh_rate = match mode_info {
-                    Some(mode_info) => mode_refresh_rate(mode_info),
-                    None => {
+            (true, hidden) => {
+                let screen = match hidden {
+                    Some(RefreshState::Hidden { screen }) => screen,
+                    _ => self.screen_of_window(x_window).unwrap_or_else(|| {
                         log::error!(
                             "Failed to get screen mode info from xrandr, \
                             defaulting to 60hz refresh rate."
                         );
-                        Duration::from_micros(1_000_000 / 60)
-                    }
+                        ScreenRefresh {
+                            area: Bounds::default(),
+                            refresh_rate: Duration::from_micros(1_000_000 / 60),
+                        }
+                    }),
                 };
-
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+                let event_loop_token = self.start_refresh_loop(x_window);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
                 window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
+                    screen,
                     event_loop_token,
                 });
             }
         }
     }
 
+    /// Zinc: asks the X server which screen shows most of the window, and how often that screen shows a new picture.
+    fn screen_of_window(&self, x_window: xproto::Window) -> Option<ScreenRefresh> {
+        let connection = &self.xcb_connection;
+        let geometry = connection.get_geometry(x_window).ok()?.reply().ok()?;
+        let origin = connection
+            .translate_coordinates(x_window, geometry.root, 0, 0)
+            .ok()?
+            .reply()
+            .ok()?;
+        let window = Bounds {
+            origin: point(origin.dst_x.into(), origin.dst_y.into()),
+            size: size(geometry.width.into(), geometry.height.into()),
+        };
+        let resources = connection
+            .randr_get_screen_resources_current(x_window)
+            .ok()?
+            .reply()
+            .ok()?;
+        let screens: Vec<ScreenRefresh> = resources
+            .crtcs
+            .iter()
+            .filter_map(|crtc| {
+                let crtc = connection
+                    .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+                let mode = resources.modes.iter().find(|mode| mode.id == crtc.mode)?;
+                Some(ScreenRefresh {
+                    area: Bounds {
+                        origin: point(crtc.x.into(), crtc.y.into()),
+                        size: size(crtc.width.into(), crtc.height.into()),
+                    },
+                    refresh_rate: mode_refresh_rate(mode),
+                })
+            })
+            .collect();
+        screen_of(window, &screens)
+    }
+
+    /// Zinc: a window moved to `bounds` of the desktop. Asks for its screen again only once its middle has left the
+    /// screen it was on.
+    fn follow_screen(&mut self, x_window: xproto::Window, bounds: Bounds<i32>) {
+        let left_screen = match self
+            .windows
+            .get(&x_window)
+            .and_then(|window| window.refresh_state.as_ref())
+        {
+            Some(
+                RefreshState::Hidden { screen } | RefreshState::PeriodicRefresh { screen, .. },
+            ) => !screen.area.contains(&bounds.center()),
+            None => false,
+        };
+        if left_screen
+            && let Some(new_screen) = self.screen_of_window(x_window)
+            && let Some(window) = self.windows.get_mut(&x_window)
+            && let Some(
+                RefreshState::Hidden { screen } | RefreshState::PeriodicRefresh { screen, .. },
+            ) = window.refresh_state.as_mut()
+        {
+            *screen = new_screen;
+        }
+    }
+
     #[must_use]
-    fn start_refresh_loop(
-        &self,
-        x_window: xproto::Window,
-        refresh_rate: Duration,
-    ) -> RegistrationToken {
+    fn start_refresh_loop(&self, x_window: xproto::Window) -> RegistrationToken {
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
                 let this = self.this.clone();
@@ -2104,6 +2156,22 @@ impl X11ClientState {
                         xcb_connection
                     };
                     client.process_x11_events(&xcb_connection).log_err();
+
+                    // The events may have moved the window to another screen.
+                    let refresh_rate = {
+                        let state = client.0.borrow();
+                        match state
+                            .windows
+                            .get(&x_window)
+                            .and_then(|window| window.refresh_state.as_ref())
+                        {
+                            Some(
+                                RefreshState::Hidden { screen }
+                                | RefreshState::PeriodicRefresh { screen, .. },
+                            ) => screen.refresh_rate,
+                            None => return calloop::timer::TimeoutAction::Drop,
+                        }
+                    };
 
                     // Take into account that some frames have been skipped
                     let now = Instant::now();
@@ -2927,6 +2995,33 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_follows_the_rate_of_the_screen_that_shows_most_of_it() {
+        let screen = |x, hz: u64| ScreenRefresh {
+            area: Bounds {
+                origin: point(x, 0),
+                size: size(1920, 1080),
+            },
+            refresh_rate: Duration::from_micros(1_000_000 / hz),
+        };
+        let (left, right) = (screen(0, 60), screen(1920, 120));
+        let on = |x| {
+            screen_of(
+                Bounds {
+                    origin: point(x, 100),
+                    size: size(800, 600),
+                },
+                &[left, right],
+            )
+        };
+        assert_eq!(on(100), Some(left));
+        assert_eq!(on(1400), Some(left));
+        assert_eq!(on(1700), Some(right));
+        assert_eq!(on(2500), Some(right));
+        assert_eq!(on(9000), Some(left));
+        assert_eq!(screen_of(Bounds::default(), &[]), None);
+    }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
         test_keymap_with_variant(layouts, "")
