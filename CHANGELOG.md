@@ -6,6 +6,27 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **The page you are reading, when you cite:** if a paper is open in the PDF reader, the Citation Manager and the citation window for Word and LibreOffice offer its page beside **Page / Locator**. Click it to take it. Zinc uses the page number printed in the paper when the PDF has one, and says when it is only the page of the file. Before, Zinc filled in the page of the file without asking.
+- **Printed page numbers in the reader:** new highlights and notes made from highlights use the printed page number when the PDF has one.
+- **All windows come back:** with **Settings > General > Reopen windows and tabs at the start**, Zinc now reopens every library window in its place, with its tabs, collection, search and selected paper. `Ctrl+Shift+T` also brings back a window that you closed.
+
+### Changed
+
+- **Search while you type:** the quick search by title, creator and year shows results after every letter, and no longer waits for a pause in typing. The spinner only appears when a search takes longer. Common words such as "the" are found in about half the time.
+- **Less memory for large files:** Zinc sends files to zotero.org and gets them from there piece by piece. Before, it held the whole file in memory, twice for an upload.
+- **Less work when you sync with Zotero on the same computer:** for a few changed papers, Zinc no longer reads the whole Zotero library.
+
+### Fixed
+
+- **Ranges and approximate dates:** importing from CSL JSON kept only the first year of "2019–2021" and dropped "circa". Both stay now, also in citations, and so do years BC.
+- **Every date field of Zotero 11:** the original date of a reprint and the dates of patents and laws are read and written the way Zotero 11 stores them.
+- **References for other programs:** a program that asks Zinc for a reference in a style that is missing now gets a clear error, and not an empty text. The references no longer contain "(Version 0)". The colours of tags that a program sets are now the colours you see in Zinc.
+- **Syncing when a server does not answer:** Zinc stops after a few files, names the service and continues with the next sync.
+- **Linux (X11):** with several screens, Zinc draws at the rate of the screen it is on, and could stay at 60 pictures a second before. Windows open again where they were. **Copy** is now always the main button when you open the Citation Manager from Zinc with its keys.
+- **A second window** said "Browser & Word unavailable", and the first letters you typed there could be lost.
+
 ## [0.10.4] - 2027-01-02
 
 ### Added
