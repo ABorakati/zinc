@@ -391,6 +391,27 @@ fn a_move_takes_every_file_or_leaves_the_item_where_it_is() {
 }
 
 #[test]
+fn a_move_leaves_the_folder_of_a_linked_file_alone() {
+    let rig = Rig::new();
+    let paper = rig.paper();
+    let file = rig.file(Some(&paper), "paper.pdf", "application/pdf", "imported_file");
+    // A linked file can be in the storage of Zotero, in a folder with the same key.
+    let folder = rig.root.join("zotero").join(&file);
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in ["paper.pdf", "mine.txt"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    let linked = folder.join("paper.pdf").to_string_lossy().into_owned();
+    rig.db.execute(
+        "UPDATE attachments SET path = ?, link_mode = 'linked_file' WHERE item_key = ?",
+        &[SqlValue::Text(linked), SqlValue::Text(file)],
+    ).unwrap();
+    let group = rig.group(1, true, true).library_id;
+    assert_eq!(move_item_with_fs(&rig.db, &NativeFs, &paper, group, &rig.env).unwrap().len(), 2);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+}
+
+#[test]
 fn a_snapshot_keeps_its_pictures() {
     let rig = Rig::new();
     let paper = rig.paper();

@@ -472,7 +472,8 @@ impl<'a> Copier<'a> {
     fn erase(&self, key: &str) -> CoreResult<()> {
         for item in sources(self.db, "(i.key = ?1 OR i.parent_key = ?1)", key)? {
             let folder = path_dirname(item.path.as_deref().unwrap_or_default());
-            if path_basename(&folder) == item.key {
+            // Only a snapshot has more files than its own. The folder of a linked file belongs to another program.
+            if item.link_mode == "imported_url" && path_basename(&folder) == item.key {
                 for name in self.fs.read_dir(&folder).unwrap_or_default() {
                     self.fs.remove_file(&format!("{folder}/{name}"))?;
                 }
