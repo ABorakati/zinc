@@ -21,6 +21,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 
 - **Plugins copy text correctly (#149, @alberti42):** letters such as "ü" came out wrong when a plugin copied text, on a Mac with Zinc started from the Finder or the Dock, and on Windows. Plugins now also use the citation style you chose for copying instead of always APA, and can copy the same text as **Copy Reference**.
+- **Highlights in the PDF reader (#166, @alberti42):** in some PDFs, a highlight covered the text under it when the page was small, and single letters at its edge on a larger page. Now the text stays readable.
 
 ## [0.10.3] - 2027-01-02
 
